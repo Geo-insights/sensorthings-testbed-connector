@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -201,27 +203,55 @@ def _load_float(name: str, default: str) -> float:
         return float(default)
 
 
+def _base_urls_entries() -> list[Any]:
+    """The entries of ``SENSORTHINGS_BASE_URLS``: target objects (dicts) and plain URLs (strings).
+
+    Accepted: a JSON list of objects and/or strings, one JSON object, a JSON string
+    of comma-separated URLs, or plain comma-separated URLs.
+
+    A value that looks like JSON (it starts with ``[``, ``{`` or a quote) but does not
+    parse is refused: an error names the variable, never its value, and no extra
+    target is configured. Split at its commas, such a value became bogus "URLs"
+    made of JSON fragments, ``auth_password`` included, and target URLs and labels
+    are logged. ``docker run --env-file`` produces exactly that: it keeps the quotes
+    of SENSORTHINGS_BASE_URLS='[...]', which docker compose strips (2026-11-28).
+    """
+    raw = os.getenv("SENSORTHINGS_BASE_URLS", "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        if raw[0] in "[{'\"":
+            logging.getLogger(__name__).error(
+                "SENSORTHINGS_BASE_URLS looks like JSON but does not parse (quotes kept by an env file?); "
+                "it is ignored, only SENSORTHINGS_BASE_URL is used"
+            )
+            return []
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        return [parsed]
+    if isinstance(parsed, str):
+        return [item.strip() for item in parsed.split(",") if item.strip()]
+    logging.getLogger(__name__).error(
+        "SENSORTHINGS_BASE_URLS must be a JSON list, a JSON object or comma-separated URLs; it is ignored"
+    )
+    return []
+
+
 def _load_base_urls() -> tuple[str, ...]:
     raw_primary = os.getenv("SENSORTHINGS_BASE_URL", "").strip().rstrip("/")
-    raw_multi = os.getenv("SENSORTHINGS_BASE_URLS", "").strip()
 
     extras: list[str] = []
-    if raw_multi:
-        try:
-            parsed = json.loads(raw_multi)
-        except json.JSONDecodeError:
-            parsed = None
-
-        if isinstance(parsed, list):
-            for item in parsed:
-                if isinstance(item, dict):
-                    url = str(item.get("url", "")).strip().rstrip("/")
-                    if url:
-                        extras.append(url)
-                elif isinstance(item, str) and item.strip():
-                    extras.append(item.strip().rstrip("/"))
-        else:
-            extras = [item.strip().rstrip("/") for item in raw_multi.split(",") if item.strip()]
+    for item in _base_urls_entries():
+        if isinstance(item, dict):
+            url = str(item.get("url", "")).strip().rstrip("/")
+            if url:
+                extras.append(url)
+        elif isinstance(item, str) and item.strip():
+            extras.append(item.strip().rstrip("/"))
 
     ordered = [raw_primary] if raw_primary else []
     ordered.extend(extras)
@@ -254,24 +284,11 @@ def _load_frost_targets() -> tuple[FrostTarget, ...]:
     global_token = os.getenv("SENSORTHINGS_AUTH_TOKEN", "")
 
     raw_primary = os.getenv("SENSORTHINGS_BASE_URL", "").strip().rstrip("/")
-    raw_multi = os.getenv("SENSORTHINGS_BASE_URLS", "").strip()
-
-    items: list[dict | str] = []
-    if raw_multi:
-        try:
-            parsed = json.loads(raw_multi)
-        except json.JSONDecodeError:
-            parsed = None
-
-        if isinstance(parsed, list):
-            items = list(parsed)
-        else:
-            items = [item.strip() for item in raw_multi.split(",") if item.strip()]
 
     all_items: list[dict | str] = []
     if raw_primary:
         all_items.append(raw_primary)
-    all_items.extend(items)
+    all_items.extend(item for item in _base_urls_entries() if isinstance(item, (dict, str)))
 
     targets: list[FrostTarget] = []
     seen: set[str] = set()
