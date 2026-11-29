@@ -13,7 +13,9 @@ Design mirrors the monitoring module's webhook delivery
   Incoming Webhook renders it directly, alongside structured fields.
 
 A per-event-key cooldown (``settings.alert_min_interval_seconds``) prevents a
-persistent condition from spamming the webhook.
+persistent condition from spamming the webhook or the validation incidents log:
+the first alert of a key is recorded (and sent), repeats inside the cooldown are
+dropped, and one goes through again once the cooldown has passed.
 """
 
 from __future__ import annotations
@@ -67,13 +69,22 @@ def send_alert(
         level: ``info`` | ``warning`` | ``critical`` (affects the Slack prefix).
         context: Optional structured fields included in the payload.
         dedup_key: Cooldown key; defaults to ``event``. Repeated alerts with the
-            same key inside ``alert_min_interval_seconds`` are suppressed.
+            same key inside ``alert_min_interval_seconds`` are suppressed, in
+            the incidents log as well as at the webhook.
         force: Bypass the cooldown (use for resolved/recovery notices).
 
     Returns:
         True if a request was sent (regardless of HTTP status), False if the
         webhook is unconfigured or the alert was suppressed by cooldown.
     """
+    # The cooldown comes first: the Kafka stall watchdog calls this every poll
+    # while a topic is quiet, and each call used to write an incident (96 in
+    # two hours on 2026-11-27) because only the webhook was rate-limited.
+    key = dedup_key or event
+    if not force and not _should_send(key, max(0, settings.alert_min_interval_seconds)):
+        logger.debug("Alert '%s' suppressed by cooldown", key)
+        return False
+
     # Mirror the alert into the validation incidents log BEFORE the webhook
     # gate, so incidents are captured regardless of whether ALERT_WEBHOOK_URL
     # is configured. The 14-day run missed all alert.* incidents because the
@@ -91,11 +102,6 @@ def send_alert(
 
     url = settings.alert_webhook_url
     if not url:
-        return False
-
-    key = dedup_key or event
-    if not force and not _should_send(key, max(0, settings.alert_min_interval_seconds)):
-        logger.debug("Alert '%s' suppressed by cooldown", key)
         return False
 
     prefix = _LEVEL_EMOJI.get(level, "")
