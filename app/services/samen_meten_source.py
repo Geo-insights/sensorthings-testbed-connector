@@ -34,6 +34,10 @@ _DEFAULT_LOOKBACK_HOURS = 6
 
 # Seconds between batches when SAMEN_METEN_BATCH_SECONDS is not positive.
 _DEFAULT_BATCH_SECONDS = 300
+# A /Things page that fails (RIVM often times out) is requested this many times
+# in all, with this pause between attempts, before discovery gives up on it (#49).
+_DISCOVERY_PAGE_ATTEMPTS = 4
+_DISCOVERY_RETRY_SECONDS = 30.0
 
 
 class SamenMetenPollingSource(RestPollingSource):
@@ -51,6 +55,9 @@ class SamenMetenPollingSource(RestPollingSource):
         # Discovered Things: {thing_id: {"name": str, "lat": float, "lon": float,
         #                                "datastreams": [{"ds_id": int, "observed_property": str}]}}
         self._discovered_things: dict[int, dict[str, Any]] = {}
+        # True while the last discovery stopped at a page that kept failing: the
+        # Things found so far are polled, and the next cycle discovers again (#49).
+        self._discovery_partial = False
         # Last observation timestamp per Datastream id (for incremental fetch)
         self._last_ts: dict[int, datetime] = {}
         # Datastreams that returned errors — skipped until retry (1h cooldown)
@@ -119,8 +126,9 @@ class SamenMetenPollingSource(RestPollingSource):
     async def _do_fetch_reading_batches(self) -> AsyncGenerator[list[SensorReading], None]:
         """Fetch new observations from the Samen Meten STA API, in batches.
 
-        Step 1: if no Things discovered yet, paginate through /Things until all
-                Things are loaded (respects samen_meten_max_things cap).
+        Step 1: if no Things discovered yet, or the last discovery stopped at a
+                failing page, paginate through /Things until all Things are
+                loaded (respects samen_meten_max_things cap).
         Step 2: for each discovered Datastream, GET
                 /Datastreams({id})/Observations filtered to new data.
                 Uses concurrent fetches (20 at a time) and skips datastreams
@@ -130,8 +138,8 @@ class SamenMetenPollingSource(RestPollingSource):
                 datastreams and can take two hours; the fetches go on while the
                 polling loop pushes a batch.
         """
-        # Step 1: discover Things
-        if not self._discovered_things:
+        # Step 1: discover Things (again, after a partial discovery)
+        if not self._discovered_things or self._discovery_partial:
             await self._discover_things()
             if not self._discovered_things:
                 logger.warning("samen_meten: no Things discovered")
@@ -231,7 +239,14 @@ class SamenMetenPollingSource(RestPollingSource):
             logger.info("samen_meten: skipped %d blacklisted datastreams", skipped)
 
     async def _discover_things(self) -> None:
-        """Paginate through /Things until all are loaded (or optional cap is hit)."""
+        """Paginate through /Things until all are loaded (or optional cap is hit).
+
+        A page that fails is requested again after a pause, up to
+        ``_DISCOVERY_PAGE_ATTEMPTS`` times in all. When one still fails, the
+        Things found so far are kept and the discovery is marked partial: the
+        next cycle runs it again instead of polling part of the Things until
+        the process restarts (#49).
+        """
         max_things = settings.samen_meten_max_things  # 0 = no cap
 
         # First page URL — relative path; client will prepend base_url
@@ -240,19 +255,15 @@ class SamenMetenPollingSource(RestPollingSource):
             "?$expand=Locations,Datastreams($expand=ObservedProperty)"
             "&$top=100"
         )
+        pages = 0
+        self._discovery_partial = False
 
         while next_path:
-            try:
-                data = await self._client.get(next_path)
-            except Exception:
-                logger.exception("samen_meten: Things discovery page failed (%s)", next_path)
+            data = await self._discovery_page(next_path)
+            if data is None:
+                self._discovery_partial = True
                 break
-
-            if not isinstance(data, dict):
-                logger.warning(
-                    "samen_meten: Things response is not a dict (got %s)", type(data).__name__
-                )
-                break
+            pages += 1
 
             things = parse_things_response(data)
             for thing in things:
@@ -289,4 +300,34 @@ class SamenMetenPollingSource(RestPollingSource):
             else:
                 next_path = None
 
-        logger.info("samen_meten: %d Things discovered", len(self._discovered_things))
+        if self._discovery_partial:
+            logger.warning(
+                "samen_meten: Things discovery stopped at page %d (%s); polling the %d Things of the "
+                "pages before it and discovering again next cycle",
+                pages + 1, next_path, len(self._discovered_things),
+            )
+        else:
+            logger.info("samen_meten: %d Things discovered (%d pages)", len(self._discovered_things), pages)
+
+    async def _discovery_page(self, path: str) -> dict[str, Any] | None:
+        """One /Things page, requested up to ``_DISCOVERY_PAGE_ATTEMPTS`` times; None when every attempt failed."""
+        for attempt in range(1, _DISCOVERY_PAGE_ATTEMPTS + 1):
+            try:
+                data = await self._client.get(path)
+            except Exception as exc:  # the client's own retries are spent; httpx timeouts have empty str()
+                problem = f"{type(exc).__name__}: {exc}"
+            else:
+                if isinstance(data, dict):
+                    return data
+                problem = f"the response is a {type(data).__name__}, not an object"
+            if attempt < _DISCOVERY_PAGE_ATTEMPTS:
+                logger.warning(
+                    "samen_meten: Things page failed (attempt %d of %d, again in %gs): %s: %s",
+                    attempt, _DISCOVERY_PAGE_ATTEMPTS, _DISCOVERY_RETRY_SECONDS, path, problem,
+                )
+                await asyncio.sleep(_DISCOVERY_RETRY_SECONDS)
+            else:
+                logger.error(
+                    "samen_meten: Things page failed %d times: %s: %s", _DISCOVERY_PAGE_ATTEMPTS, path, problem,
+                )
+        return None
