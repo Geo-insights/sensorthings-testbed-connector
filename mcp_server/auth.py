@@ -150,8 +150,8 @@ def require_scope(ctx: AuthContext, scope: str) -> None:
         "fix": (
             "Send your organization's Geo Insights API key in the X-API-Key header; "
             "premium MCP tools come with the API Pro plan: visit https://geo-insights.nl "
-            "(organization settings, billing). A Supabase JWT carrying this scope also works; "
-            "see /.well-known/oauth-protected-resource."
+            "(organization settings, billing). A Supabase JWT carrying this scope, sent as "
+            "'Authorization: Bearer <token>', also works (get one at https://mcp.geo-insights.nl/auth)."
         ),
         "authenticated": ctx.authenticated,
         "scopes": sorted(ctx.scopes),

@@ -21,7 +21,7 @@ from starlette.routing import Route
 from mcp_server import catalog_tools
 from mcp_server import tools as tool_impls
 from mcp_server.apps import READ_ONLY_ANNOTATIONS, apps
-from mcp_server.auth import SCOPE_PREMIUM, ApiKeyResolver, auth_enabled, auth_from_request, require_scope
+from mcp_server.auth import SCOPE_PREMIUM, ApiKeyResolver, auth_from_request, require_scope
 from mcp_server.catalog_schemas import (
     CompareResult,
     ContextSummary,
@@ -35,7 +35,6 @@ from mcp_server.errors import classify_frost_error, classify_supabase_error
 from mcp_server.freshness import freshness_endpoint
 from mcp_server.frost_client import CircuitOpen, FrostReadClient
 from mcp_server.middleware import request_logger
-from mcp_server.oauth_discovery import oauth_protected_resource_endpoint
 from mcp_server.pages import auth_page, payment_success_page, pricing_page
 from mcp_server.schemas import (
     FreshnessResult,
@@ -536,6 +535,15 @@ app = mcp.streamable_http_app(
             "localhost",
             "localhost:8030",
         ],
+        # Browser clients send an Origin; anything not listed gets 403 "Invalid
+        # Origin header". claude.ai connectors call server-side (no Origin), but
+        # its browser features and the MCP Inspector (localhost) do send one.
+        allowed_origins=[
+            "https://claude.ai",
+            "https://claude.com",
+            "http://localhost:*",
+            "http://127.0.0.1:*",
+        ],
     ),
 )
 app.routes.insert(0, Route("/freshness", freshness_endpoint))
@@ -556,10 +564,11 @@ app.routes.insert(0, Route("/health", health_endpoint))
 app.routes.insert(0, Route("/auth", auth_page))
 app.routes.insert(0, Route("/pricing", pricing_page))
 app.routes.insert(0, Route("/payment/success", payment_success_page))
-if auth_enabled():
-    app.routes.insert(
-        0, Route("/.well-known/oauth-protected-resource", oauth_protected_resource_endpoint)
-    )
+# No /.well-known/oauth-protected-resource: there is no OAuth authorization server
+# behind this resource yet (Supabase's OAuth server is off), and advertising one
+# makes strict clients try a login flow that cannot work. Anonymous calls get the
+# free tier; premium comes from X-API-Key or a Supabase JWT. Real OAuth: see the
+# GitHub issue "MCP server: OAuth login for claude.ai custom connectors".
 
 # Glama connector ownership verification
 # https://glama.ai/mcp/connectors — must be served at /.well-known/glama.json

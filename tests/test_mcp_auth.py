@@ -209,36 +209,6 @@ def test_request_logger_anon_no_user_id(capsys):
     assert "user_id" not in record
 
 
-# -- OAuth Protected Resource Metadata -------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_oauth_discovery_endpoint():
-    """The .well-known endpoint returns RFC 9728 metadata."""
-    # Build a minimal Starlette app with just the discovery endpoint
-    from starlette.applications import Starlette
-    from starlette.routing import Route
-    from starlette.testclient import TestClient
-
-    from mcp_server.oauth_discovery import oauth_protected_resource_endpoint
-
-    test_app = Starlette(routes=[
-        Route("/.well-known/oauth-protected-resource", oauth_protected_resource_endpoint),
-    ])
-    client = TestClient(test_app)
-    resp = client.get("/.well-known/oauth-protected-resource")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["resource"] == "https://mcp.geo-insights.nl"
-    assert "authorization_servers" in data
-    assert len(data["authorization_servers"]) == 1
-    assert "supabase" in data["authorization_servers"][0]
-    assert "mcp:tools:free" in data["scopes_supported"]
-    assert "mcp:tools:premium" in data["scopes_supported"]
-    assert data["bearer_methods_supported"] == ["header"]
-    assert "Cache-Control" in resp.headers
-
-
 # -- Scope extraction from JWT app_metadata --------------------------------
 
 
