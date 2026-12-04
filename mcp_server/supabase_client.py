@@ -1,6 +1,6 @@
 """Read-only async PostgREST client for Supabase.
 
-Queries the bgi_catalog and geo_context schemas via the Supabase REST API
+Queries the bgi_catalog schema (the only one PostgREST exposes) via the Supabase REST API
 with the anon key. Circuit breaker pattern mirrors frost_client.py.
 """
 

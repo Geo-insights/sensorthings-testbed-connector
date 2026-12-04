@@ -192,3 +192,101 @@ async def test_policy_unknown_name_is_not_found():
     client.get.return_value = []
     with pytest.raises(ToolError, match="municipality_not_found"):
         await catalog_tools.get_policy_requirements(client, "Atlantis")
+
+
+# -- geo_context through bgi_catalog functions ---------------------------------
+# Iust's report: lookup_municipality, get_context_summary and rank_measures queried
+# geo_context over REST and got PGRST106 (HTTP 406) on every call. They now call
+# bgi_catalog.mcp_find_municipalities / mcp_context_at (deploy/supabase/mcp_geo_context.sql).
+
+
+@pytest.mark.asyncio
+async def test_lookup_municipality_calls_the_catalog_function():
+    client = AsyncMock()
+    client.rpc.return_value = [
+        {"cbs_code": "GM0599", "name": "Rotterdam", "province": "Zuid-Holland",
+         "population": 670610, "area_km2": 324.14},
+    ]
+    result = await catalog_tools.lookup_municipality(client, name=" Rotter ", province="")
+    client.rpc.assert_awaited_once_with("mcp_find_municipalities", params={
+        "p_name": "Rotter", "p_province": None, "p_code": None, "p_limit": 20,
+    })
+    client.get.assert_not_called()
+    assert result.count == 1
+    assert result.municipalities[0].cbs_code == "GM0599"
+    assert result.municipalities[0].area_km2 == pytest.approx(324.14)
+
+
+@pytest.mark.asyncio
+async def test_lookup_municipality_with_no_match_is_an_empty_list():
+    client = AsyncMock()
+    client.rpc.return_value = []
+    result = await catalog_tools.lookup_municipality(client, name="Atlantis")
+    assert result.count == 0
+    assert result.municipalities == []
+
+
+@pytest.mark.asyncio
+async def test_rank_measures_resolves_the_code_through_the_catalog_function():
+    client = AsyncMock()
+    client.rpc.return_value = [{"cbs_code": "GM0599", "name": "Rotterdam"}]
+    client.get.return_value = []
+    result = await catalog_tools.rank_measures(client, " gm0599 ")
+    assert client.rpc.call_args.args == ("mcp_find_municipalities",)
+    assert client.rpc.call_args.kwargs["params"]["p_code"] == "GM0599"
+    assert client.rpc.call_args.kwargs["params"]["p_limit"] == 1
+    assert (result.gemeente_code, result.gemeente_name) == ("GM0599", "Rotterdam")
+
+
+@pytest.mark.asyncio
+async def test_rank_measures_unknown_code_is_not_found():
+    client = AsyncMock()
+    client.rpc.return_value = []
+    with pytest.raises(ToolError, match="municipality_not_found"):
+        await catalog_tools.rank_measures(client, "GM9999")
+    client.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rank_measures_blank_code_is_an_error_not_the_first_municipality():
+    """fails_when=a blank code reaches the function, which then matches every municipality."""
+    client = AsyncMock()
+    with pytest.raises(ToolError, match="invalid_input"):
+        await catalog_tools.rank_measures(client, "   ")
+    client.rpc.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_context_summary_maps_the_buurt_row():
+    client = AsyncMock()
+    client.rpc.return_value = [{
+        "buurt_code": "BU05990110", "buurt_name": "Stadsdriehoek", "wijk_code": "WK059901",
+        "gemeente_code": "GM0599", "gemeente_name": "Rotterdam",
+        "population_density": 9876.0, "dist_green_km": 0.4, "dist_park_km": 0.6,
+        "dist_water_km": 0.1, "good_health_pct": 71.0, "overweight_pct": 44.0,
+        "leefbaarometer_fysiek": -0.05, "woz_value": 310.0, "avg_income": 32.5,
+        "match": "contains",
+    }]
+    result = await catalog_tools.get_context_summary(client, 51.92, 4.48)
+    client.rpc.assert_awaited_once_with("mcp_context_at", params={"p_lat": 51.92, "p_lon": 4.48})
+    client.get.assert_not_called()
+    assert result.buurt_code == "BU05990110"
+    assert result.gemeente_name == "Rotterdam"
+    assert result.dist_water_km == pytest.approx(0.1)
+
+
+@pytest.mark.asyncio
+async def test_context_summary_outside_any_buurt_is_empty():
+    client = AsyncMock()
+    client.rpc.return_value = []
+    result = await catalog_tools.get_context_summary(client, 54.5, 3.0)  # North Sea
+    assert result.buurt_code is None
+    assert result.gemeente_code is None
+
+
+@pytest.mark.asyncio
+async def test_context_summary_rejects_impossible_coordinates():
+    client = AsyncMock()
+    with pytest.raises(ToolError, match="invalid_coordinates"):
+        await catalog_tools.get_context_summary(client, 95.0, 4.48)
+    client.rpc.assert_not_called()

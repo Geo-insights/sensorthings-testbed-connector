@@ -398,24 +398,35 @@ async def get_policy_requirements(
     )
 
 
+async def _find_municipalities(
+    client: SupabaseReadClient,
+    *,
+    name: str | None = None,
+    province: str | None = None,
+    code: str | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """geo_context.municipalities through bgi_catalog.mcp_find_municipalities.
+
+    geo_context is not exposed over REST (PGRST106); the function in the exposed
+    schema is (deploy/supabase/mcp_geo_context.sql). An exact name comes first.
+    """
+    rows = await client.rpc("mcp_find_municipalities", params={
+        "p_name": (name or "").strip() or None,
+        "p_province": (province or "").strip() or None,
+        "p_code": (code or "").strip() or None,
+        "p_limit": limit,
+    })
+    return rows if isinstance(rows, list) else []
+
+
 async def lookup_municipality(
     client: SupabaseReadClient,
     name: str | None = None,
     province: str | None = None,
 ) -> MunicipalityResult:
     """Find municipalities by name or province."""
-    params: dict[str, str] = {
-        "select": "cbs_code,name,province,population,area_km2",
-        "order": "name",
-        "limit": "20",
-    }
-
-    if name:
-        params["name"] = f"ilike.*{name}*"
-    if province:
-        params["province"] = f"ilike.*{province}*"
-
-    rows = await client.get("municipalities", schema="geo_context", params=params)
+    rows = await _find_municipalities(client, name=name, province=province, limit=20)
 
     municipalities = [
         MunicipalityInfo(
@@ -448,12 +459,15 @@ async def rank_measures(
     limit = _check_limit(limit, 50)
     goal = _check_goal(goal)
 
-    # Resolve municipality name
-    muni_rows = await client.get("municipalities", schema="geo_context", params={
-        "select": "cbs_code,name",
-        "cbs_code": f"eq.{gemeente_code}",
-        "limit": "1",
-    })
+    # Resolve municipality name. A blank code would match every municipality.
+    gemeente_code = gemeente_code.strip().upper()
+    if not gemeente_code:
+        raise ToolError(_error_json(
+            "invalid_input",
+            "gemeente_code is empty",
+            "Pass a CBS code such as GM0599; lookup_municipality finds it by name",
+        ))
+    muni_rows = await _find_municipalities(client, code=gemeente_code, limit=1)
     if not muni_rows:
         raise ToolError(_error_json(
             "municipality_not_found",
@@ -569,77 +583,28 @@ async def get_context_summary(
             "Latitude must be -90..90, longitude -180..180",
         ))
 
-    # Find nearest buurt by centroid bbox approximation
-    # PostgREST `and` filter for range queries on the same column
-    delta = 0.005  # ~500m
-    buurt_rows = await client.get("neighborhoods", schema="geo_context", params={
-        "select": "cbs_code,name,municipality_code,wijk_code",
-        "and": (
-            f"(centroid_x.gte.{lon - delta},"
-            f"centroid_x.lte.{lon + delta},"
-            f"centroid_y.gte.{lat - delta},"
-            f"centroid_y.lte.{lat + delta})"
-        ),
-        "limit": "1",
-    })
-
-    if not buurt_rows:
-        # Wider search ~2km
-        delta = 0.02
-        buurt_rows = await client.get("neighborhoods", schema="geo_context", params={
-            "select": "cbs_code,name,municipality_code,wijk_code",
-            "and": (
-                f"(centroid_y.gte.{lat - delta},"
-                f"centroid_y.lte.{lat + delta},"
-                f"centroid_x.gte.{lon - delta},"
-                f"centroid_x.lte.{lon + delta})"
-            ),
-            "limit": "1",
-        })
-
-    buurt = buurt_rows[0] if buurt_rows else {}
-    buurt_code = buurt.get("cbs_code")
-    gemeente_code = buurt.get("municipality_code")
-
-    # Get buurt indicators
-    indicators: dict[str, Any] = {}
-    if buurt_code:
-        ind_rows = await client.get("buurt_indicators", schema="geo_context", params={
-            "select": "population_density,dist_green_km,dist_park_km,dist_water_km,"
-                      "good_health_pct,overweight_pct,leefbaarometer_fysiek,"
-                      "woz_value,avg_income",
-            "buurtcode": f"eq.{buurt_code}",
-            "limit": "1",
-        })
-        if ind_rows:
-            indicators = ind_rows[0]
-
-    # Get municipality name
-    gemeente_name = None
-    if gemeente_code:
-        muni_rows = await client.get("municipalities", schema="geo_context", params={
-            "select": "name",
-            "cbs_code": f"eq.{gemeente_code}",
-            "limit": "1",
-        })
-        if muni_rows:
-            gemeente_name = muni_rows[0]["name"]
+    # The buurt containing the point (else the nearest within 2 km), with its
+    # municipality and CBS indicators, in one call to bgi_catalog.mcp_context_at.
+    # The old lookup compared WGS84 degrees with neighborhood centroids from an
+    # EPSG:28992 table and queried geo_context, which REST does not expose.
+    rows = await client.rpc("mcp_context_at", params={"p_lat": lat, "p_lon": lon})
+    row: dict[str, Any] = rows[0] if isinstance(rows, list) and rows else {}
 
     return ContextSummary(
-        buurt_code=buurt_code,
-        buurt_name=buurt.get("name"),
-        wijk_code=buurt.get("wijk_code"),
-        gemeente_code=gemeente_code,
-        gemeente_name=gemeente_name,
-        population_density=indicators.get("population_density"),
-        dist_green_km=indicators.get("dist_green_km"),
-        dist_park_km=indicators.get("dist_park_km"),
-        dist_water_km=indicators.get("dist_water_km"),
-        good_health_pct=indicators.get("good_health_pct"),
-        overweight_pct=indicators.get("overweight_pct"),
-        leefbaarometer_fysiek=indicators.get("leefbaarometer_fysiek"),
-        woz_value=indicators.get("woz_value"),
-        avg_income=indicators.get("avg_income"),
+        buurt_code=row.get("buurt_code"),
+        buurt_name=row.get("buurt_name"),
+        wijk_code=row.get("wijk_code"),
+        gemeente_code=row.get("gemeente_code"),
+        gemeente_name=row.get("gemeente_name"),
+        population_density=row.get("population_density"),
+        dist_green_km=row.get("dist_green_km"),
+        dist_park_km=row.get("dist_park_km"),
+        dist_water_km=row.get("dist_water_km"),
+        good_health_pct=row.get("good_health_pct"),
+        overweight_pct=row.get("overweight_pct"),
+        leefbaarometer_fysiek=row.get("leefbaarometer_fysiek"),
+        woz_value=row.get("woz_value"),
+        avg_income=row.get("avg_income"),
     )
 
 
