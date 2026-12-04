@@ -196,4 +196,8 @@ class ComparisonEntry(BaseModel):
 class CompareResult(BaseModel):
     measures: list[ComparisonEntry]
     count: int
+    not_found: list[str] = Field(
+        default_factory=list,
+        description="Requested slugs that match no active measure",
+    )
     last_updated: str | None = None

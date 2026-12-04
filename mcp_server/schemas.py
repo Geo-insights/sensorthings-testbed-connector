@@ -51,11 +51,17 @@ class Reading(BaseModel):
     lon: float | None = None
     source: str
     source_attribution: str
+    distance_km: float | None = Field(default=None, description="Distance from the requested point")
 
 
 class ReadingsResult(BaseModel):
     readings: list[Reading]
     count: int
+    truncated: bool = Field(
+        default=False,
+        description="More datastreams lie in the radius than one query can scan; "
+                    "results may miss some nearby stations. Narrow the radius or add a parameter.",
+    )
 
 
 # -- get_data_freshness ----------------------------------------------------
@@ -89,6 +95,7 @@ class StationHistory(BaseModel):
     source_attribution: str
     lat: float | None = None
     lon: float | None = None
+    distance_km: float | None = Field(default=None, description="Distance from the requested point")
     readings: list[HistoryReading]
 
 
@@ -98,3 +105,8 @@ class HistoryResult(BaseModel):
     period_start: str
     period_end: str
     total_readings: int
+    truncated: bool = Field(
+        default=False,
+        description="More datastreams lie in the radius than one query can scan; "
+                    "results may miss some nearby stations. Narrow the radius or add a parameter.",
+    )

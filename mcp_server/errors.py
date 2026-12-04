@@ -29,6 +29,38 @@ def sensor_data_unavailable(
         "cause": cause,
         "fix": f"Retry after {retry_after_seconds} seconds",
         "retry_after_seconds": retry_after_seconds,
+        "retryable": True,
+        "side_effects": "none",
+    }
+
+
+def is_rejected_request(exc: Exception) -> bool:
+    """True for an upstream 4xx other than 408/429: the query itself was refused.
+
+    Retrying the same request cannot help, so it must not be reported as an outage
+    (an agent told "retry after 30 s" retries a server bug forever) and must not
+    count towards a circuit breaker (a few bad queries would close the data source
+    for every caller).
+    """
+    import httpx
+
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    status = exc.response.status_code
+    return 400 <= status < 500 and status not in (408, 429)
+
+
+def query_rejected(source: str, status: int) -> dict[str, Any]:
+    """The upstream refused the query this server built: a server-side fault, not an outage."""
+    return {
+        "error": "query_rejected",
+        "message": (
+            f"The {source} rejected the query this server built for your request "
+            f"(HTTP {status}). This is a server-side fault, not a temporary outage."
+        ),
+        "cause": f"http_{status}",
+        "fix": "Do not retry the same request; it will fail the same way. Report it to the server operator.",
+        "retryable": False,
         "side_effects": "none",
     }
 
@@ -59,6 +91,9 @@ def classify_frost_error(exc: Exception) -> dict[str, Any]:
             retry_after_seconds=60,
             cause="connection_failed (DNS or network error reaching data source)",
         )
+    if is_rejected_request(exc):
+        assert isinstance(exc, httpx.HTTPStatusError)
+        return query_rejected("sensor data source", exc.response.status_code)
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         return sensor_data_unavailable(
@@ -86,9 +121,13 @@ def classify_supabase_error(exc: Exception) -> dict[str, Any]:
 
     from mcp_server.supabase_client import SupabaseCircuitOpen
 
+    if is_rejected_request(exc):
+        assert isinstance(exc, httpx.HTTPStatusError)
+        return query_rejected("BGI catalog data source", exc.response.status_code)
     base = {
         "error": "catalog_unavailable",
         "message": "BGI catalog data source is temporarily unreachable",
+        "retryable": True,
         "side_effects": "none",
     }
     if isinstance(exc, SupabaseCircuitOpen):

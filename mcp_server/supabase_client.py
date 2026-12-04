@@ -99,9 +99,21 @@ class SupabaseReadClient:
             self._record_success()
             data = resp.json()
             return data if isinstance(data, list) else [data]
-        except (httpx.HTTPError, Exception):
-            self._record_failure()
+        except Exception as exc:
+            self._on_error(f"{schema}.{table}", exc)
             raise
+
+    def _on_error(self, what: str, exc: Exception) -> None:
+        """A refused query (4xx) is logged and leaves the breaker alone; anything else counts."""
+        from mcp_server.errors import is_rejected_request
+
+        if is_rejected_request(exc):
+            assert isinstance(exc, httpx.HTTPStatusError)
+            # PostgREST's error body (code, message, hint) names no keys or row data.
+            logger.error("Supabase rejected %s (HTTP %d): %s", what,
+                         exc.response.status_code, exc.response.text[:500])
+        else:
+            self._record_failure()
 
     async def rpc(
         self,
@@ -121,8 +133,8 @@ class SupabaseReadClient:
             resp.raise_for_status()
             self._record_success()
             return resp.json()
-        except (httpx.HTTPError, Exception):
-            self._record_failure()
+        except Exception as exc:
+            self._on_error(f"{schema}.rpc.{function_name}", exc)
             raise
 
     async def close(self) -> None:

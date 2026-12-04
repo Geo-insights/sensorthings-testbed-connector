@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from typing import Any
 
 import httpx
@@ -52,6 +53,114 @@ _DEFAULT_ATTRIBUTION = "Data: Geo-Insights (geo-insights.nl), various CC-BY sour
 def _get_attribution(source_name: str) -> str:
     key = source_name.lower().replace(" ", "_").replace("-", "_")
     return _ATTRIBUTION.get(key, _DEFAULT_ATTRIBUTION)
+
+
+# -- Spatial query helpers ----------------------------------------------------
+#
+# FROST's geo.distance() takes two arguments and compares in the units of the
+# stored geometry: WGS84 degrees, not metres (checked on production 2026-12-04:
+# "lt 0.05" matched 218 datastreams around Rotterdam, "lt 5000" all of them). It
+# cannot $orderby a distance either (HTTP 500). So the filter uses a radius in
+# degrees wide enough to contain the requested circle, and the exact distance,
+# the cut-off and the nearest-first order are done here with haversine.
+
+MAX_RADIUS_KM = 50.0
+FROST_MAX_TOP = 1000  # one query; more matches set ``truncated``
+MAX_HISTORY_STATIONS = 100  # nearest stations whose observations get_readings_history returns
+_KM_PER_DEGREE = 111.32
+_EARTH_RADIUS_KM = 6371.0088
+
+
+def _check_radius(radius_km: float) -> None:
+    if not (0 < radius_km <= MAX_RADIUS_KM):
+        raise ToolError(json.dumps({
+            "error": "invalid_radius",
+            "message": f"radius_km={radius_km} is outside the allowed range",
+            "fix": f"Use a radius greater than 0 and at most {MAX_RADIUS_KM:g} km",
+        }))
+
+
+def _check_limit(limit: int, maximum: int) -> int:
+    """Reject a limit below 1; cap one above the documented maximum."""
+    if limit < 1:
+        raise ToolError(json.dumps({
+            "error": "invalid_limit",
+            "message": f"limit={limit} must be at least 1",
+            "fix": f"Use a limit between 1 and {maximum}",
+        }))
+    return min(limit, maximum)
+
+
+def _near_filter(lat: float, lon: float, radius_km: float) -> str:
+    """A FROST filter that contains every point within radius_km of (lat, lon).
+
+    One degree of longitude is the shortest degree at this latitude, so a circle of
+    radius_km / km-per-longitude-degree degrees covers the whole circle in km (and
+    a little more north-south, which the haversine cut-off removes).
+    """
+    cos_lat = max(math.cos(math.radians(lat)), 0.01)
+    radius_deg = radius_km / (_KM_PER_DEGREE * cos_lat)
+    return (
+        f"geo.distance(Thing/Locations/location, geography'POINT({lon:.6f} {lat:.6f})') "
+        f"lt {radius_deg:.6f}"
+    )
+
+
+def _odata_string(value: str) -> str:
+    """An OData string literal: single quotes doubled."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _parameter_filter(canonical: CanonicalDatastream) -> str:
+    """Datastreams of one canonical parameter.
+
+    Datastream names carry the display name ("... - PM2.5 concentration"), never the
+    canonical key, and ``properties/streamKey`` holds aliases ("temperature" and
+    "air_temperature" both exist). The ObservedProperty name is the canonical display
+    name for every source, aliases included.
+    """
+    return f"ObservedProperty/name eq {_odata_string(canonical.meta.display_name)}"
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * _EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _thing_point(thing: dict[str, Any]) -> tuple[float | None, float | None]:
+    """(lat, lon) of a Thing's first Point location, or (None, None)."""
+    for loc in thing.get("Locations") or []:
+        geom = loc.get("location") or {}
+        coords = geom.get("coordinates")
+        if geom.get("type", "Point") == "Point" and isinstance(coords, list) and len(coords) >= 2:
+            try:
+                return float(coords[1]), float(coords[0])
+            except (TypeError, ValueError):
+                continue
+    return None, None
+
+
+def _distance(lat: float, lon: float, thing: dict[str, Any]) -> tuple[float | None, float | None, float | None]:
+    """(station lat, station lon, km from the requested point)."""
+    s_lat, s_lon = _thing_point(thing)
+    if s_lat is None or s_lon is None:
+        return None, None, None
+    return s_lat, s_lon, round(_haversine_km(lat, lon, s_lat, s_lon), 3)
+
+
+def _within(dist_km: float | None, radius_km: float) -> bool:
+    # A Thing whose location is not a Point matched FROST's spatial filter, so it is
+    # near; keep it, sorted after the measured ones.
+    return dist_km is None or dist_km <= radius_km
+
+
+def _nearest_first(dist_km: float | None) -> float:
+    return dist_km if dist_km is not None else float("inf")
+
+
+_THING_EXPAND = "Thing($select=name,properties;$expand=Locations($select=location))"
 
 
 async def list_sources(client: FrostReadClient) -> SourcesResult:
@@ -139,31 +248,24 @@ async def get_latest_readings(
             valid = sorted(m.value for m in CanonicalDatastream)
             raise ToolError(json.dumps(invalid_parameter(parameter, valid)))
 
-    # Clamp limit
-    limit = max(1, min(limit, 500))
-    radius_m = radius_km * 1000
+    _check_radius(radius_km)
+    limit = _check_limit(limit, 500)
 
-    # Build FROST OData query
-    # Get Datastreams near the location with their latest observation
-    geo_filter = (
-        f"Thing/Locations/location/geography'POINT({lon} {lat})' lt {radius_m}"
-    )
-    filter_parts = [f"geo.distance({geo_filter})"]
-
+    filter_parts = [_near_filter(lat, lon, radius_km)]
     if canonical:
-        # Filter by the canonical datastream name in the Datastream name/description
-        filter_parts.append(
-            f"substringof('{canonical.value}',name)"
-        )
+        filter_parts.append(_parameter_filter(canonical))
 
+    # One query for every datastream in the area with its latest observation
+    # (around 1 s for the ~950 datastreams within 10 km of central Rotterdam); the
+    # nearest `limit` are picked here, since FROST cannot order by distance.
     try:
         data = await client.get_datastreams(
-            top=limit,
-            filter_=" and ".join(filter_parts) if len(filter_parts) > 1 else filter_parts[0],
+            top=FROST_MAX_TOP,
+            filter_=" and ".join(filter_parts),
             expand=(
-                "Thing/Locations,"
-                "ObservedProperty,"
-                "Observations($top=1;$orderby=phenomenonTime desc)"
+                f"{_THING_EXPAND},"
+                "ObservedProperty($select=name),"
+                "Observations($select=phenomenonTime,result;$top=1;$orderby=phenomenonTime desc)"
             ),
         )
     except CircuitOpen:
@@ -172,33 +274,39 @@ async def get_latest_readings(
         logger.error("FROST query failed for get_latest_readings: %s", exc)
         raise
 
+    rows = data.get("value", [])
     readings: list[Reading] = []
-    for ds in data.get("value", []):
-        observations = ds.get("Observations", [])
+    for ds in rows:
+        observations = ds.get("Observations") or []
         if not observations:
+            continue
+        thing = ds.get("Thing") or {}
+        s_lat, s_lon, dist_km = _distance(lat, lon, thing)
+        if not _within(dist_km, radius_km):
             continue
 
         obs = observations[0]
-        thing = ds.get("Thing", {})
-        locations = thing.get("Locations", [])
-        location = locations[0] if locations else {}
-        coords = location.get("location", {}).get("coordinates", [None, None])
-
-        source = thing.get("properties", {}).get("source", "unknown")
-
+        source = (thing.get("properties") or {}).get("source", "unknown")
         readings.append(Reading(
-            parameter=ds.get("ObservedProperty", {}).get("name", ds.get("name", "")),
+            parameter=(ds.get("ObservedProperty") or {}).get("name", ds.get("name", "")),
             value=obs.get("result"),
-            unit=ds.get("unitOfMeasurement", {}).get("symbol", ""),
+            unit=(ds.get("unitOfMeasurement") or {}).get("symbol", ""),
             timestamp=obs.get("phenomenonTime"),
             station_name=thing.get("name", ""),
-            lat=coords[1] if len(coords) > 1 else None,
-            lon=coords[0] if len(coords) > 0 else None,
+            lat=s_lat,
+            lon=s_lon,
             source=source,
             source_attribution=_get_attribution(source),
+            distance_km=dist_km,
         ))
 
-    return ReadingsResult(readings=readings, count=len(readings))
+    readings.sort(key=lambda r: _nearest_first(r.distance_km))
+    readings = readings[:limit]
+    return ReadingsResult(
+        readings=readings,
+        count=len(readings),
+        truncated=len(rows) >= FROST_MAX_TOP,
+    )
 
 
 async def get_readings_history(
@@ -252,6 +360,13 @@ async def get_readings_history(
     else:
         end_dt = now
 
+    if end_dt <= start_dt:
+        raise ToolError(json.dumps({
+            "error": "invalid_time_range",
+            "message": f"end ({end_dt.isoformat()}) is not after start ({start_dt.isoformat()})",
+            "fix": "Give an end time later than the start time, or leave end out for 'now'",
+        }))
+
     # Max time window: 30 days
     if (end_dt - start_dt).total_seconds() > 30 * 86400:
         raise ToolError(json.dumps({
@@ -260,32 +375,50 @@ async def get_readings_history(
             "fix": "Reduce the time range to 30 days or less",
         }))
 
-    # Clamp radius and limit
-    radius_km = min(radius_km, 50.0)
-    limit = max(1, min(limit, 1000))
-    radius_m = radius_km * 1000
+    _check_radius(radius_km)
+    limit = _check_limit(limit, 1000)
 
     # Format times for OData
     start_iso = start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     end_iso = end_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Build FROST OData query
-    geo_filter = (
-        f"Thing/Locations/location/geography'POINT({lon} {lat})' lt {radius_m}"
-    )
-    filter_parts = [
-        f"geo.distance({geo_filter})",
-        f"substringof('{canonical.value}',name)",
-    ]
+    # Step 1: every datastream of this parameter in the area, without observations
+    # (cheap), so the nearest stations can be chosen here.
+    try:
+        candidates = await client.get_datastreams(
+            top=FROST_MAX_TOP,
+            filter_=f"{_near_filter(lat, lon, radius_km)} and {_parameter_filter(canonical)}",
+            expand=_THING_EXPAND,
+        )
+    except CircuitOpen:
+        raise
+    except (httpx.HTTPError, Exception) as exc:
+        logger.error("FROST query failed for get_readings_history (stations): %s", exc)
+        raise
 
+    rows = candidates.get("value", [])
+    near: list[tuple[float | None, dict[str, Any]]] = []
+    for ds in rows:
+        _, _, dist_km = _distance(lat, lon, ds.get("Thing") or {})
+        if ds.get("@iot.id") is not None and _within(dist_km, radius_km):
+            near.append((dist_km, ds))
+    near.sort(key=lambda pair: _nearest_first(pair[0]))
+    near = near[:MAX_HISTORY_STATIONS]
+    truncated = len(rows) >= FROST_MAX_TOP
+
+    if not near:
+        return HistoryResult(stations=[], parameter=canonical.value, period_start=start_iso,
+                             period_end=end_iso, total_readings=0, truncated=truncated)
+
+    # Step 2: observations in the window for the chosen datastreams only.
+    ids = ",".join(str(ds["@iot.id"]) for _, ds in near)
     try:
         data = await client.get_datastreams(
-            top=100,  # max 100 stations
-            filter_=" and ".join(filter_parts),
+            top=len(near),
+            filter_=f"id in ({ids})",
             expand=(
-                "Thing/Locations,"
-                "ObservedProperty,"
-                f"Observations("
+                f"{_THING_EXPAND},"
+                "Observations($select=phenomenonTime,result;"
                 f"$filter=phenomenonTime ge {start_iso} and phenomenonTime le {end_iso};"
                 f"$orderby=phenomenonTime asc;"
                 f"$top={limit})"
@@ -294,23 +427,21 @@ async def get_readings_history(
     except CircuitOpen:
         raise
     except (httpx.HTTPError, Exception) as exc:
-        logger.error("FROST query failed for get_readings_history: %s", exc)
+        logger.error("FROST query failed for get_readings_history (observations): %s", exc)
         raise
 
-    # Group results by station (Thing)
+    # Group results by station (Thing), nearest first
     stations: list[StationHistory] = []
     total_readings = 0
     for ds in data.get("value", []):
-        observations = ds.get("Observations", [])
+        observations = ds.get("Observations") or []
         if not observations:
             continue
 
-        thing = ds.get("Thing", {})
-        locations = thing.get("Locations", [])
-        location = locations[0] if locations else {}
-        coords = location.get("location", {}).get("coordinates", [None, None])
-        source = thing.get("properties", {}).get("source", "unknown")
-        unit = ds.get("unitOfMeasurement", {}).get("symbol", "")
+        thing = ds.get("Thing") or {}
+        s_lat, s_lon, dist_km = _distance(lat, lon, thing)
+        source = (thing.get("properties") or {}).get("source", "unknown")
+        unit = (ds.get("unitOfMeasurement") or {}).get("symbol", "")
 
         readings: list[HistoryReading] = []
         for obs in observations:
@@ -328,17 +459,20 @@ async def get_readings_history(
                 station_name=thing.get("name", ""),
                 source=source,
                 source_attribution=_get_attribution(source),
-                lat=coords[1] if len(coords) > 1 else None,
-                lon=coords[0] if len(coords) > 0 else None,
+                lat=s_lat,
+                lon=s_lon,
+                distance_km=dist_km,
                 readings=readings,
             ))
 
+    stations.sort(key=lambda st: _nearest_first(st.distance_km))
     return HistoryResult(
         stations=stations,
         parameter=canonical.value,
         period_start=start_iso,
         period_end=end_iso,
         total_readings=total_readings,
+        truncated=truncated,
     )
 
 

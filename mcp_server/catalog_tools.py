@@ -6,6 +6,7 @@ Each tool queries Supabase via PostgREST and returns structured results.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -40,6 +41,47 @@ def _error_json(error: str, message: str, fix: str) -> str:
     return json.dumps({"error": error, "message": message, "fix": fix})
 
 
+# Goals that carry a score in bgi_measure_scores (production, 2026-12-04).
+VALID_GOALS = ("flood", "heat", "drought", "biodiversity", "social", "economic")
+MAX_KEYWORD_LENGTH = 100
+_ALL_ACTIVE = "100"  # the catalog holds 44 active measures
+
+
+def _check_goal(goal: str | None) -> str | None:
+    """The goal, or None for no goal (an empty string counts as none)."""
+    if not goal:
+        return None
+    if goal not in VALID_GOALS:
+        raise ToolError(_error_json(
+            "invalid_goal",
+            f"Goal '{goal}' is not recognized",
+            f"Use one of: {', '.join(VALID_GOALS)}",
+        ))
+    return goal
+
+
+def _check_limit(limit: int, maximum: int) -> int:
+    """Reject a limit below 1; cap one above the documented maximum."""
+    if limit < 1:
+        raise ToolError(_error_json(
+            "invalid_limit",
+            f"limit={limit} must be at least 1",
+            f"Use a limit between 1 and {maximum}",
+        ))
+    return min(limit, maximum)
+
+
+def _pgrst_quoted(value: str) -> str:
+    """A value for a PostgREST logic tree (``or=(...)``), quoted so it stays one value.
+
+    Inside ``or=(a.ilike.x,b.ilike.y)`` a comma, a dot or a parenthesis in an
+    unquoted value is syntax: ``keyword="x,slug.neq.y"`` used to add the caller's own
+    condition to the query. In double quotes those characters are literal; a double
+    quote or backslash inside is escaped with a backslash (PostgREST's rule).
+    """
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 # -- Tier 1 ----------------------------------------------------------------
 
 
@@ -51,27 +93,39 @@ async def search_bgi_measures(
     limit: int = 20,
 ) -> SearchMeasuresResult:
     """Search/filter the BGI measure catalog."""
-    limit = max(1, min(limit, 50))
+    limit = _check_limit(limit, 50)
+    goal = _check_goal(goal)
 
-    # Build PostgREST query params
+    # Build PostgREST query params. With a goal the order is the goal score, which
+    # PostgREST cannot sort the parent rows by, so every match is fetched and the
+    # limit applied after sorting (the limit used to cut by completeness first, so
+    # the best scorers for the goal could be missing altogether).
     params: dict[str, str] = {
         "select": "id,name,name_nl,slug,category,scale,maintenance_level,"
                   "data_completeness,updated_at,"
                   "bgi_measure_scores(goal,score,confidence)",
         "status": "eq.active",
-        "limit": str(limit),
+        "limit": _ALL_ACTIVE if goal else str(limit),
         "order": "data_completeness.desc.nullslast",
     }
 
     if category:
         params["category"] = f"eq.{category}"
 
+    if keyword is not None:
+        keyword = keyword.strip()
+        if len(keyword) > MAX_KEYWORD_LENGTH:
+            raise ToolError(_error_json(
+                "invalid_keyword",
+                f"keyword is {len(keyword)} characters long",
+                f"Use at most {MAX_KEYWORD_LENGTH} characters",
+            ))
     if keyword:
-        # Search name, name_nl, and aliases
+        pattern = _pgrst_quoted(f"*{keyword}*")
         params["or"] = (
-            f"(name.ilike.*{keyword}*,"
-            f"name_nl.ilike.*{keyword}*,"
-            f"description.ilike.*{keyword}*)"
+            f"(name.ilike.{pattern},"
+            f"name_nl.ilike.{pattern},"
+            f"description.ilike.{pattern})"
         )
 
     rows = await client.get("bgi_measures", params=params)
@@ -95,14 +149,16 @@ async def search_bgi_measures(
             updated_at=row.get("updated_at"),
         ))
 
-    # Sort by goal score if a goal filter is specified
+    # Sort by goal score if a goal filter is specified; a measure without a score
+    # for that goal sorts last. Stable sort keeps completeness order among equals.
     if goal and measures:
         measures.sort(
             key=lambda m: next(
-                (s.score for s in m.goal_scores if s.goal == goal), 0
+                (s.score for s in m.goal_scores if s.goal == goal), -1
             ),
             reverse=True,
         )
+        measures = measures[:limit]
 
     return SearchMeasuresResult(
         measures=measures,
@@ -264,24 +320,41 @@ async def get_policy_requirements(
 ) -> PolicyResult:
     """Per-municipality regulatory requirements from Officiele Bekendmakingen."""
     # Resolve name to code if needed
-    gemeente_code = gemeente_code_or_name
-    gemeente_name = gemeente_code_or_name
+    query = gemeente_code_or_name.strip()
+    if not query:
+        raise ToolError(_error_json(
+            "invalid_municipality",
+            "gemeente_code_or_name is empty",
+            "Give a CBS code such as GM0599 or a municipality name such as Rotterdam",
+        ))
+    gemeente_code = query
+    gemeente_name = query
 
-    if not gemeente_code_or_name.startswith("GM"):
-        # Name lookup
-        muni_rows = await client.get("municipalities", schema="geo_context", params={
-            "select": "cbs_code,name",
-            "name": f"ilike.*{gemeente_code_or_name}*",
-            "limit": "1",
+    if re.fullmatch(r"(?i)gm\d{4}", query):
+        gemeente_code = query.upper()
+        gemeente_name = gemeente_code
+    else:
+        # Name lookup in the policy rows themselves. geo_context.municipalities is
+        # not exposed over the REST API (only bgi_catalog is: PGRST106), and a
+        # municipality without policy rows has nothing to return anyway. An exact
+        # name wins over a partial match ("Den Haag" vs "Den Helder").
+        name_rows = await client.get("measure_policy_context", params={
+            "select": "gemeente_code,gemeente_name",
+            "gemeente_name": f"ilike.*{query}*",
+            "gemeente_code": "not.is.null",
+            "limit": "200",
         })
-        if not muni_rows:
+        if not name_rows:
             raise ToolError(_error_json(
                 "municipality_not_found",
-                f"No municipality found matching '{gemeente_code_or_name}'",
-                "Use lookup_municipality to find valid codes and names",
+                f"No policy requirements on record for a municipality matching '{query}'",
+                "Check the spelling, or pass the CBS code (e.g. GM0599); "
+                "municipalities without published requirements return nothing",
             ))
-        gemeente_code = muni_rows[0]["cbs_code"]
-        gemeente_name = muni_rows[0]["name"]
+        exact = [r for r in name_rows if (r.get("gemeente_name") or "").casefold() == query.casefold()]
+        best = (exact or name_rows)[0]
+        gemeente_code = best["gemeente_code"]
+        gemeente_name = best.get("gemeente_name") or query
 
     params: dict[str, str] = {
         "select": "requirement_type,requirement_text,gemeente_name,"
@@ -372,7 +445,8 @@ async def rank_measures(
     limit: int = 10,
 ) -> RankResult:
     """Rank BGI measures for a municipality using policy-weighted scoring."""
-    limit = max(1, min(limit, 50))
+    limit = _check_limit(limit, 50)
+    goal = _check_goal(goal)
 
     # Resolve municipality name
     muni_rows = await client.get("municipalities", schema="geo_context", params={
@@ -574,20 +648,22 @@ async def compare_measures(
     measure_slugs: list[str],
 ) -> CompareResult:
     """Side-by-side comparison of 2-5 measures."""
-    if len(measure_slugs) < 2:
+    # Duplicates are dropped (first occurrence kept) before counting.
+    unique = list(dict.fromkeys(s.strip() for s in measure_slugs if s and s.strip()))
+    if not (2 <= len(unique) <= 5):
         raise ToolError(_error_json(
             "invalid_input",
-            "At least 2 measure slugs required for comparison",
-            "Provide 2-5 measure slugs",
+            f"Got {len(unique)} distinct measure slug(s); a comparison needs 2 to 5",
+            "Provide 2-5 different measure slugs (search_bgi_measures lists them)",
         ))
-    if len(measure_slugs) > 5:
-        measure_slugs = measure_slugs[:5]
 
     entries: list[ComparisonEntry] = []
-    for slug in measure_slugs:
+    not_found: list[str] = []
+    for slug in unique:
         try:
             detail = await get_measure_detail(client, slug)
         except ToolError:
+            not_found.append(slug)
             continue
 
         # Extract key performance params
@@ -627,8 +703,16 @@ async def compare_measures(
             data_completeness=detail.data_completeness,
         ))
 
+    if not entries:
+        raise ToolError(_error_json(
+            "measure_not_found",
+            f"None of the slugs match an active measure: {', '.join(not_found)}",
+            "Use search_bgi_measures to find valid slugs",
+        ))
+
     return CompareResult(
         measures=entries,
         count=len(entries),
+        not_found=not_found,
         last_updated=None,
     )

@@ -225,22 +225,25 @@ async def get_latest_readings(
     Args:
         lat: Latitude in WGS84 (e.g. 51.92 for Rotterdam)
         lon: Longitude in WGS84 (e.g. 4.47 for Rotterdam)
-        radius_km: Search radius in kilometers (default 10, max 50)
+        radius_km: Search radius in kilometers (greater than 0, at most 50; default 10)
         parameter: Optional filter by parameter name or alias (e.g. "pm2_5",
                    "temperature", "pm25", "no2"). Use get_parameters() to see
                    all valid names and aliases.
-        limit: Maximum number of readings to return (default 100, max 500)
+        limit: Maximum number of readings to return (at least 1; default 100,
+               values above 500 are capped at 500)
 
-    Returns the single most recent reading per datastream within the radius.
-    Each reading includes parameter, value, unit, timestamp, station_name,
-    lat, lon, source, and source_attribution.
+    Returns the single most recent reading per datastream within the radius,
+    nearest first. Each reading includes parameter, value, unit, timestamp,
+    station_name, lat, lon, distance_km, source, and source_attribution.
+    truncated=true means more datastreams lie in the radius than one query can
+    scan: narrow the radius or add a parameter.
 
     For time-range queries, use get_readings_history instead.
 
-    Invalid coordinates return an error with the valid ranges.
+    Invalid coordinates, radius or limit return an error with the valid ranges.
     An unrecognized parameter returns an error with the full list of valid names.
-    If the data source is unreachable, returns cause (timeout, circuit_breaker_open)
-    and retry_after_seconds.
+    Errors carry "retryable": if true (timeout, circuit_breaker_open) wait
+    retry_after_seconds; if false (query_rejected) retrying will not help.
     """
     start = time.monotonic()
     try:
@@ -303,11 +306,13 @@ async def search_bgi_measures(
     All parameters are optional — call with no args to list all measures.
 
     Args:
-        goal: Filter by climate goal: flood, heat, drought, biodiversity, social
+        goal: Order by the score for one goal, best first: flood, heat, drought,
+              biodiversity, social, economic. Any other value is an error.
         category: Filter by category: water_retention, heat_mitigation,
                   surface_water, biodiversity
-        keyword: Search in name, Dutch name, and description (e.g. "dak", "roof")
-        limit: Max results (default 20, max 50)
+        keyword: Search in name, Dutch name, and description (e.g. "dak", "roof");
+                 at most 100 characters, matched literally
+        limit: Max results (at least 1; default 20, max 50)
 
     Returns measures with goal scores, category, scale, and maintenance level.
     Use get_measure_detail for full specs on a specific measure.
@@ -334,9 +339,10 @@ async def get_measure_detail(measure_id_or_slug: str) -> str:
     """Get full detail for one BGI measure: performance, costs, scores, constraints.
 
     Args:
-        measure_id_or_slug: UUID or slug (e.g. "green-roof", "bioswale",
-                           "permeable-paving"). Use search_bgi_measures to find
-                           valid slugs.
+        measure_id_or_slug: UUID or slug (e.g. "extensive-green-roof",
+                           "bioswale-street", "permeable-pavement"). Use
+                           search_bgi_measures to find valid slugs; a few
+                           measures have no slug and are reached by UUID.
 
     Returns complete measure spec: description, all goal scores with confidence,
     performance parameters (retention, cooling, infiltration, etc.) with ranges
@@ -371,7 +377,8 @@ async def get_policy_requirements(
 
     Args:
         gemeente_code_or_name: CBS code (e.g. "GM0599") or municipality name
-                              (e.g. "Rotterdam"). Use lookup_municipality to find codes.
+                              (e.g. "Rotterdam"). A name is matched against the
+                              municipalities that have requirements on record.
         measure_slug: Optional — filter to one measure's requirements
 
     Returns requirements grouped by type (subsidy, regulation, obligation)
@@ -440,7 +447,7 @@ async def rank_measures(
         gemeente_code: CBS municipality code (e.g. "GM0599" for Rotterdam).
                       Use lookup_municipality to find codes.
         goal: Optional boost for a specific goal (flood, heat, drought,
-              biodiversity, social)
+              biodiversity, social, economic)
         policy_profile: Scoring profile — one of: Balanced, Flood-focused,
                        Heat-focused, Drought-focused, Biodiversity-first,
                        Cost-efficient (default: Balanced)
@@ -504,8 +511,10 @@ async def compare_measures(measure_slugs: list[str]) -> CompareResult:
     """Side-by-side comparison of 2-5 BGI measures.
 
     Args:
-        measure_slugs: List of 2-5 measure slugs (e.g. ["green-roof", "bioswale"]).
-                      Use search_bgi_measures to find valid slugs.
+        measure_slugs: List of 2-5 different measure slugs (e.g.
+                      ["extensive-green-roof", "bioswale-street"]). Use
+                      search_bgi_measures to find valid slugs. Slugs that match
+                      no measure are listed in not_found.
 
     Returns aligned comparison with goal scores, key performance parameters
     (retention, cooling, infiltration), costs, maintenance level, and scale.

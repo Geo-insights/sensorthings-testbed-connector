@@ -102,17 +102,19 @@ async def get_readings_history(
                    "pm25", "no2"). Use get_parameters() for valid names.
         start: Start of time range in ISO 8601 (e.g. "2026-11-01T00:00:00Z")
         end: End of time range in ISO 8601 (default: now)
-        radius_km: Search radius in kilometers (default 10, max 50)
-        limit: Maximum readings per station (default 100, max 1000)
+        radius_km: Search radius in kilometers (greater than 0, at most 50; default 10)
+        limit: Maximum readings per station (at least 1; default 100, capped at 1000)
 
-    Returns stations grouped by location, each with a time-ordered array of
-    readings, plus parameter info and the actual time range covered.
+    Returns up to 100 stations, nearest first, each with distance_km and a
+    time-ordered array of readings, plus parameter info and the actual time
+    range covered. end must be after start; the window is at most 30 days.
 
     Hosts that support MCP Apps render this as an interactive chart; other
     clients receive the same structured result as plain data.
 
-    Invalid coordinates, unrecognized parameters, or unparseable dates return
-    a structured error. Data source failures include cause and retry timing.
+    Invalid coordinates, radius, limit, unrecognized parameters, or unparseable
+    dates return a structured error. Data source errors carry "retryable": if
+    false (query_rejected), retrying will not help.
     """
     # Imported at call time: ``server.py`` imports this module, so a top-level
     # import would be circular. Mirrors ``freshness.py``.

@@ -1,0 +1,194 @@
+"""BGI catalog tools: PostgREST filter safety, goal ordering, input checks, policy lookup.
+
+From Iust's MCP test report (2026-12-04): keyword="zzqq" found nothing while
+keyword="zzqq,slug.neq.x" found 30 measures (the keyword went unquoted into an
+``or=(...)`` logic tree, so a caller could add filter conditions); goal=heat
+returned measures scoring 39 while two roofs score 65 (the limit cut by completeness
+before the goal sort); goal="xyz", duplicate slugs and unknown slugs passed silently.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock
+
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError
+
+from mcp_server import catalog_tools
+
+
+def _measure(i: int, *, heat: int | None = None, completeness: float = 0.5) -> dict:
+    scores = [{"goal": "flood", "score": 50, "confidence": "medium"}]
+    if heat is not None:
+        scores.append({"goal": "heat", "score": heat, "confidence": "medium"})
+    return {
+        "id": f"00000000-0000-0000-0000-{i:012d}", "name": f"Measure {i}", "slug": f"m-{i}",
+        "category": "heat_mitigation", "data_completeness": completeness,
+        "bgi_measure_scores": scores,
+    }
+
+
+# -- search_bgi_measures: filter injection ----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_keyword_with_postgrest_syntax_stays_one_quoted_value():
+    client = AsyncMock()
+    client.get.return_value = []
+    await catalog_tools.search_bgi_measures(client, keyword="zzqq,slug.neq.x")
+    params = client.get.call_args.kwargs["params"]
+    assert params["or"] == (
+        '(name.ilike."*zzqq,slug.neq.x*",'
+        'name_nl.ilike."*zzqq,slug.neq.x*",'
+        'description.ilike."*zzqq,slug.neq.x*")'
+    )
+
+
+@pytest.mark.asyncio
+async def test_quotes_and_backslashes_in_a_keyword_are_escaped():
+    client = AsyncMock()
+    client.get.return_value = []
+    await catalog_tools.search_bgi_measures(client, keyword='a")\\b')
+    assert client.get.call_args.kwargs["params"]["or"].startswith('(name.ilike."*a\\")\\\\b*",')
+
+
+@pytest.mark.asyncio
+async def test_overlong_keyword_is_an_error():
+    client = AsyncMock()
+    with pytest.raises(ToolError, match="invalid_keyword"):
+        await catalog_tools.search_bgi_measures(client, keyword="x" * 101)
+    client.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_blank_keyword_adds_no_filter():
+    client = AsyncMock()
+    client.get.return_value = []
+    await catalog_tools.search_bgi_measures(client, keyword="   ")
+    assert "or" not in client.get.call_args.kwargs["params"]
+
+
+# -- search_bgi_measures: goal ----------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_goal_sorts_all_matches_before_the_limit():
+    """fails_when=the limit is applied before the goal sort (the 39-vs-65 heat bug)."""
+    rows = [_measure(i, heat=30 + i, completeness=1 - i / 100) for i in range(10)]
+    rows.append(_measure(98, heat=65, completeness=0.01))   # least complete, best for heat
+    rows.append(_measure(99, heat=None, completeness=0.99))  # no heat score: last
+    client = AsyncMock()
+    client.get.return_value = rows
+    result = await catalog_tools.search_bgi_measures(client, goal="heat", limit=3)
+    assert client.get.call_args.kwargs["params"]["limit"] == "100"
+    assert [m.slug for m in result.measures] == ["m-98", "m-9", "m-8"]
+    assert result.count == 3
+
+
+@pytest.mark.asyncio
+async def test_without_goal_the_limit_goes_to_postgrest():
+    client = AsyncMock()
+    client.get.return_value = []
+    await catalog_tools.search_bgi_measures(client, limit=7)
+    assert client.get.call_args.kwargs["params"]["limit"] == "7"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("goal", ["xyz", "Heat"])
+async def test_unknown_goal_is_an_error(goal):
+    client = AsyncMock()
+    with pytest.raises(ToolError, match="invalid_goal"):
+        await catalog_tools.search_bgi_measures(client, goal=goal)
+    with pytest.raises(ToolError, match="invalid_goal"):
+        await catalog_tools.rank_measures(client, "GM0599", goal=goal)
+    client.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, -3])
+async def test_limit_below_one_is_an_error(limit):
+    client = AsyncMock()
+    with pytest.raises(ToolError, match="invalid_limit"):
+        await catalog_tools.search_bgi_measures(client, limit=limit)
+
+
+# -- compare_measures --------------------------------------------------------
+
+
+def _detail_client(known: set[str]) -> AsyncMock:
+    """A client whose bgi_measures lookup knows the given slugs; related tables are empty."""
+    async def get(table, *, schema="bgi_catalog", params=None):
+        if table == "bgi_measures":
+            slug = params.get("slug", "").removeprefix("eq.")
+            if slug in known:
+                return [{"id": f"id-{slug}", "name": slug, "slug": slug, "category": "biodiversity",
+                         "bgi_measure_scores": []}]
+            return []
+        return []
+    client = AsyncMock()
+    client.get.side_effect = get
+    return client
+
+
+@pytest.mark.asyncio
+async def test_compare_drops_duplicates_and_reports_unknown_slugs():
+    client = _detail_client({"rain-garden", "tree-trench"})
+    result = await catalog_tools.compare_measures(
+        client, ["rain-garden", "rain-garden", "tree-trench", "green-roof"],
+    )
+    assert [m.slug for m in result.measures] == ["rain-garden", "tree-trench"]
+    assert result.not_found == ["green-roof"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slugs", [["rain-garden", "rain-garden"], ["a", "b", "c", "d", "e", "f"], []])
+async def test_compare_needs_two_to_five_distinct_slugs(slugs):
+    with pytest.raises(ToolError, match="invalid_input"):
+        await catalog_tools.compare_measures(_detail_client(set()), slugs)
+
+
+@pytest.mark.asyncio
+async def test_compare_with_no_known_slug_is_an_error():
+    with pytest.raises(ToolError, match="measure_not_found"):
+        await catalog_tools.compare_measures(_detail_client(set()), ["green-roof", "bioswale"])
+
+
+# -- get_policy_requirements --------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_policy_name_is_resolved_from_policy_rows_not_geo_context():
+    """geo_context is not exposed over REST (PGRST106 -> HTTP 406 for every name)."""
+    calls = []
+
+    async def get(table, *, schema="bgi_catalog", params=None):
+        calls.append((schema, table, params))
+        if params.get("select") == "gemeente_code,gemeente_name":
+            return [{"gemeente_code": "GM0400", "gemeente_name": "Den Helder"},
+                    {"gemeente_code": "GM0518", "gemeente_name": "Den Haag"}]
+        return []
+
+    client = AsyncMock()
+    client.get.side_effect = get
+    result = await catalog_tools.get_policy_requirements(client, "den haag")
+    assert result.gemeente_code == "GM0518"
+    assert all(schema == "bgi_catalog" for schema, _, _ in calls)
+    assert calls[-1][2]["gemeente_code"] == "eq.GM0518"
+
+
+@pytest.mark.asyncio
+async def test_policy_code_is_normalized_and_needs_no_lookup():
+    client = AsyncMock()
+    client.get.return_value = []
+    result = await catalog_tools.get_policy_requirements(client, " gm0599 ")
+    assert result.gemeente_code == "GM0599"
+    assert client.get.call_count == 1
+    assert client.get.call_args.kwargs["params"]["gemeente_code"] == "eq.GM0599"
+
+
+@pytest.mark.asyncio
+async def test_policy_unknown_name_is_not_found():
+    client = AsyncMock()
+    client.get.return_value = []
+    with pytest.raises(ToolError, match="municipality_not_found"):
+        await catalog_tools.get_policy_requirements(client, "Atlantis")

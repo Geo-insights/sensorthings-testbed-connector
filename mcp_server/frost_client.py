@@ -98,8 +98,17 @@ class FrostReadClient:
             resp.raise_for_status()
             self._record_success()
             return resp.json()  # type: ignore[no-any-return]
-        except (httpx.HTTPError, Exception):
-            self._record_failure()
+        except Exception as exc:
+            from mcp_server.errors import is_rejected_request
+
+            if is_rejected_request(exc):
+                # FROST answered, it refused this query: our bug, not an outage.
+                # Logged with FROST's message; never trips the breaker.
+                assert isinstance(exc, httpx.HTTPStatusError)
+                logger.error("FROST rejected %s (HTTP %d): %s", path,
+                             exc.response.status_code, exc.response.text[:500])
+            else:
+                self._record_failure()
             raise
 
     async def get_things(

@@ -22,6 +22,25 @@ from mcp_server.schemas import (
     SourcesResult,
 )
 
+
+def _ds(ds_id: int, lat: float, lon: float, *, obs: bool = True, name: str | None = None) -> dict:
+    """A FROST Datastream row as the readings queries expand it."""
+    row: dict = {
+        "@iot.id": ds_id,
+        "name": f"DS {ds_id}",
+        "ObservedProperty": {"name": "PM2.5 concentration"},
+        "unitOfMeasurement": {"symbol": "ug/m3"},
+        "Thing": {
+            "name": name or f"Station {ds_id}",
+            "properties": {"source": "luchtmeetnet"},
+            "Locations": [{"location": {"type": "Point", "coordinates": [lon, lat]}}],
+        },
+    }
+    if obs:
+        row["Observations"] = [{"result": float(ds_id), "phenomenonTime": "2026-12-04T10:00:00Z"}]
+    return row
+
+
 # -- list_sources ----------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -164,12 +183,11 @@ async def test_get_latest_readings_response_shape():
 
 @pytest.mark.asyncio
 async def test_get_latest_readings_clamps_limit():
-    """protects=limit clamping; fails_when=limit>500 passed to FROST; no_claim=none"""
+    """protects=limit clamping; fails_when=more than 500 readings returned; no_claim=none"""
     mock_client = AsyncMock()
-    mock_client.get_datastreams.return_value = {"value": []}
-    await tool_impls.get_latest_readings(mock_client, lat=51.92, lon=4.47, limit=9999)
-    call_kwargs = mock_client.get_datastreams.call_args
-    assert call_kwargs.kwargs.get("top", call_kwargs.args[0] if call_kwargs.args else 500) <= 500
+    mock_client.get_datastreams.return_value = {"value": [_ds(i, 51.92, 4.47) for i in range(600)]}
+    result = await tool_impls.get_latest_readings(mock_client, lat=51.92, lon=4.47, limit=9999)
+    assert result.count == 500
 
 
 # -- get_data_freshness ----------------------------------------------------
@@ -299,6 +317,7 @@ async def test_get_readings_history_response_shape():
     mock_client = AsyncMock()
     mock_client.get_datastreams.return_value = {"value": [
         {
+            "@iot.id": 1,
             "name": "temperature",
             "ObservedProperty": {"name": "temperature"},
             "unitOfMeasurement": {"symbol": "°C"},
@@ -338,7 +357,7 @@ async def test_get_readings_history_response_shape():
 async def test_get_readings_history_clamps_limit():
     """protects=limit clamping; fails_when=limit>1000 passed to FROST; no_claim=none"""
     mock_client = AsyncMock()
-    mock_client.get_datastreams.return_value = {"value": []}
+    mock_client.get_datastreams.return_value = {"value": [_ds(1, 51.92, 4.47)]}
     await tool_impls.get_readings_history(
         mock_client, lat=51.92, lon=4.47, parameter="temperature",
         start="2026-11-01T00:00:00Z", end="2026-11-02T00:00:00Z",
@@ -366,3 +385,121 @@ async def test_get_readings_history_end_defaults_to_now():
     end_dt = datetime.datetime.fromisoformat(result.period_end.replace("Z", "+00:00"))
     now = datetime.datetime.now(datetime.UTC)
     assert abs((now - end_dt).total_seconds()) < 5
+
+
+# -- FROST query shape and spatial handling (Iust's test report, 2026-12-04) --
+# A valid FROST query is proven against a real server in
+# tests/integration/test_mcp_frost_queries_it.py; these pin what is sent and how
+# the answer is cut and ordered.
+
+ROTTERDAM = (51.92, 4.48)
+
+
+@pytest.mark.asyncio
+async def test_latest_readings_filter_is_two_argument_geo_distance_in_degrees():
+    """fails_when=the one-argument geo.distance(... lt metres) that FROST refused comes back"""
+    mock_client = AsyncMock()
+    mock_client.get_datastreams.return_value = {"value": []}
+    await tool_impls.get_latest_readings(mock_client, *ROTTERDAM, radius_km=10, parameter="pm25")
+    flt = mock_client.get_datastreams.call_args.kwargs["filter_"]
+    assert flt.startswith("geo.distance(Thing/Locations/location, geography'POINT(4.480000 51.920000)') lt 0.14")
+    assert "ObservedProperty/name eq 'PM2.5 concentration'" in flt
+    assert "substringof" not in flt
+    assert " lt 10000" not in flt
+
+
+@pytest.mark.asyncio
+async def test_readings_beyond_the_radius_are_dropped_and_the_rest_sorted_nearest_first():
+    mock_client = AsyncMock()
+    mock_client.get_datastreams.return_value = {"value": [
+        _ds(1, 51.97, 4.48),   # ~5.6 km
+        _ds(2, 52.02, 4.48),   # ~11 km: inside FROST's degree circle, outside 10 km
+        _ds(3, 51.93, 4.48),   # ~1.1 km
+        _ds(4, 51.94, 4.48, obs=False),  # no observation: skipped
+    ]}
+    result = await tool_impls.get_latest_readings(mock_client, *ROTTERDAM, radius_km=10)
+    assert [r.station_name for r in result.readings] == ["Station 3", "Station 1"]
+    assert result.readings[0].distance_km == pytest.approx(1.11, abs=0.02)
+    assert result.truncated is False
+
+
+@pytest.mark.asyncio
+async def test_a_full_frost_page_sets_truncated():
+    mock_client = AsyncMock()
+    mock_client.get_datastreams.return_value = {
+        "value": [_ds(i, 51.92, 4.48) for i in range(tool_impls.FROST_MAX_TOP)]
+    }
+    result = await tool_impls.get_latest_readings(mock_client, *ROTTERDAM)
+    assert result.truncated is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("radius", [0, -5, 50.1])
+async def test_radius_out_of_range_is_an_error(radius):
+    mock_client = AsyncMock()
+    with pytest.raises(ToolError, match="invalid_radius"):
+        await tool_impls.get_latest_readings(mock_client, *ROTTERDAM, radius_km=radius)
+    with pytest.raises(ToolError, match="invalid_radius"):
+        await tool_impls.get_readings_history(mock_client, *ROTTERDAM, parameter="pm25",
+                                              start="2026-12-01T00:00:00Z", radius_km=radius)
+    mock_client.get_datastreams.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, -1])
+async def test_limit_below_one_is_an_error(limit):
+    mock_client = AsyncMock()
+    with pytest.raises(ToolError, match="invalid_limit"):
+        await tool_impls.get_latest_readings(mock_client, *ROTTERDAM, limit=limit)
+    with pytest.raises(ToolError, match="invalid_limit"):
+        await tool_impls.get_readings_history(mock_client, *ROTTERDAM, parameter="pm25",
+                                              start="2026-12-01T00:00:00Z", limit=limit)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["2026-12-01T00:00:00Z", "2026-11-30T00:00:00Z"])
+async def test_history_end_not_after_start_is_an_error(end):
+    mock_client = AsyncMock()
+    with pytest.raises(ToolError, match="invalid_time_range"):
+        await tool_impls.get_readings_history(mock_client, *ROTTERDAM, parameter="pm25",
+                                              start="2026-12-01T00:00:00Z", end=end)
+    mock_client.get_datastreams.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_history_fetches_observations_for_the_nearest_stations_only():
+    """Step 1 lists candidates without observations; step 2 asks for the nearest by id."""
+    candidates = [_ds(i, 51.92 + 0.0005 * i, 4.48, obs=False) for i in range(1, 151)]
+    mock_client = AsyncMock()
+    mock_client.get_datastreams.side_effect = [
+        {"value": list(reversed(candidates))},
+        {"value": [_ds(2, 51.921, 4.48), _ds(1, 51.9205, 4.48)]},
+    ]
+    result = await tool_impls.get_readings_history(
+        mock_client, *ROTTERDAM, parameter="pm25",
+        start="2026-12-04T00:00:00Z", end="2026-12-04T12:00:00Z", radius_km=20,
+    )
+    first, second = mock_client.get_datastreams.call_args_list
+    assert "Observations" not in first.kwargs["expand"]
+    assert "ObservedProperty/name eq 'PM2.5 concentration'" in first.kwargs["filter_"]
+    ids = second.kwargs["filter_"].removeprefix("id in (").removesuffix(")").split(",")
+    assert sorted(int(i) for i in ids) == list(range(1, tool_impls.MAX_HISTORY_STATIONS + 1))
+    assert "phenomenonTime ge 2026-12-04T00:00:00Z" in second.kwargs["expand"]
+    assert [s.station_name for s in result.stations] == ["Station 1", "Station 2"]
+
+
+@pytest.mark.asyncio
+async def test_history_without_candidates_makes_one_query():
+    mock_client = AsyncMock()
+    mock_client.get_datastreams.return_value = {"value": []}
+    result = await tool_impls.get_readings_history(
+        mock_client, *ROTTERDAM, parameter="pm25",
+        start="2026-12-04T00:00:00Z", end="2026-12-04T12:00:00Z",
+    )
+    assert result.stations == []
+    assert result.total_readings == 0
+    assert mock_client.get_datastreams.call_count == 1
+
+
+def test_odata_string_doubles_single_quotes():
+    assert tool_impls._odata_string("it's") == "'it''s'"
