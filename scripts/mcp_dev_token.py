@@ -66,7 +66,8 @@ def main() -> int:
     if not 0 < args.hours <= 24:
         print("--hours must be between 0 and 24.", file=sys.stderr)
         return 2
-    audience = os.environ.get("MCP_JWT_AUDIENCE", "authenticated").split(",")[0].strip()
+    # Valid for this one server: the resource URL the server was started with.
+    audience = os.environ.get("MCP_RESOURCE_URL", "http://127.0.0.1:8030/mcp")
     print(mint(secret, user=args.user, tier=args.tier, hours=args.hours, audience=audience))
     return 0
 

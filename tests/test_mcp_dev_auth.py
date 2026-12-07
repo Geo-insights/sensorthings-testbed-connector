@@ -34,6 +34,7 @@ from mcp_server.middleware import McpAccessMiddleware, TokenBucketRateLimiter
 
 ROOT = Path(__file__).resolve().parents[1]
 SECRET = "d" * 48
+LOCAL_URL = "http://127.0.0.1:8030/mcp"
 sys.path.insert(0, str(ROOT / "scripts"))
 from mcp_dev_token import mint  # noqa: E402
 
@@ -93,12 +94,12 @@ def test_server_starts_with_the_secret_on_localhost():
 def _verifier(dev_secret: str = SECRET) -> JwtVerifier:
     return JwtVerifier(issuer="https://proj.supabase.co/auth/v1", jwks_url="https://proj.supabase.co/jwks",
                        audiences=["authenticated"], hs256_secret="supabase-legacy-secret-" + "x" * 20,
-                       dev_secret=dev_secret)
+                       dev_secret=dev_secret, dev_audience=LOCAL_URL)
 
 
 @pytest.mark.asyncio
 async def test_dev_token_from_the_script_is_accepted():
-    caller = await _verifier().verify(mint(SECRET, user="alice", tier="premium", hours=1, audience="authenticated"))
+    caller = await _verifier().verify(mint(SECRET, user="alice", tier="premium", hours=1, audience=LOCAL_URL))
     assert caller.authenticated and caller.auth_method == "dev"
     assert caller.user_id == "dev-alice"
     assert caller.has_scope(SCOPE_PREMIUM)
@@ -106,27 +107,36 @@ async def test_dev_token_from_the_script_is_accepted():
 
 @pytest.mark.asyncio
 async def test_free_dev_token_has_no_premium_scope():
-    caller = await _verifier().verify(mint(SECRET, user="bob", tier="free", hours=1, audience="authenticated"))
+    caller = await _verifier().verify(mint(SECRET, user="bob", tier="free", hours=1, audience=LOCAL_URL))
     assert caller.authenticated and not caller.has_scope(SCOPE_PREMIUM)
 
 
 @pytest.mark.asyncio
 async def test_dev_token_refused_when_the_dev_login_is_off():
     """protects=default off; fails_when=a dev token works without MCP_DEV_AUTH_SECRET"""
-    token = mint(SECRET, user="alice", tier="premium", hours=1, audience="authenticated")
+    token = mint(SECRET, user="alice", tier="premium", hours=1, audience=LOCAL_URL)
     assert await _verifier(dev_secret="").verify(token) is INVALID
 
 
 @pytest.mark.asyncio
 async def test_dev_token_with_another_secret_is_refused():
-    token = mint("e" * 48, user="alice", tier="premium", hours=1, audience="authenticated")
+    token = mint("e" * 48, user="alice", tier="premium", hours=1, audience=LOCAL_URL)
     assert await _verifier().verify(token) is INVALID
 
 
 @pytest.mark.asyncio
 async def test_expired_dev_token_is_refused():
-    token = mint(SECRET, user="alice", tier="free", hours=-1, audience="authenticated")
+    token = mint(SECRET, user="alice", tier="free", hours=-1, audience=LOCAL_URL)
     assert await _verifier().verify(token) is INVALID
+
+
+@pytest.mark.asyncio
+async def test_dev_token_for_another_audience_is_refused():
+    """protects=lock 4; fails_when=a dev token minted for the shared 'authenticated' audience
+    or another server's URL passes here"""
+    for aud in ("authenticated", "http://127.0.0.1:9999/mcp"):
+        token = mint(SECRET, user="alice", tier="premium", hours=1, audience=aud)
+        assert await _verifier().verify(token) is INVALID
 
 
 @pytest.mark.asyncio

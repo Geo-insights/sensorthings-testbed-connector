@@ -100,6 +100,8 @@ UNAVAILABLE = AuthContext(failure=FAIL_UNAVAILABLE)
 #    with a localhost Host header and no proxy headers. Behind Caddy that never holds.
 # 3. Only the access middleware sees the client address, so every other path that checks
 #    a token (/checkout, in-process calls) treats a dev token as invalid.
+# 4. A dev token's audience is this server's resource URL (MCP_RESOURCE_URL), not the
+#    "authenticated" every Supabase token carries: it is valid for this server only.
 #
 # The secret lives in your shell or an untracked .env; nothing in the repository holds one.
 
@@ -231,6 +233,7 @@ class JwtVerifier:
         audiences: list[str] | None = None,
         hs256_secret: str | None = None,
         dev_secret: str | None = None,
+        dev_audience: str | None = None,
         jwks_ttl: float = 600.0,
         refresh_interval: float = 60.0,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -241,6 +244,7 @@ class JwtVerifier:
         self.audiences = audiences if audiences is not None else settings.jwt_audiences
         self._hs256 = hs256_secret if hs256_secret is not None else settings.supabase_jwt_secret
         self._dev_secret = dev_secret if dev_secret is not None else settings.dev_auth_secret
+        self._dev_audience = dev_audience if dev_audience is not None else settings.resource_url
         self._ttl = jwks_ttl
         self._refresh_interval = refresh_interval
         self._clock = clock
@@ -324,7 +328,7 @@ class JwtVerifier:
                 token,
                 self._dev_secret,
                 algorithms=["HS256"],
-                audience=self.audiences,
+                audience=self._dev_audience,
                 issuer=DEV_ISSUER,
                 leeway=_LEEWAY_SECONDS,
                 options={"require": ["exp", "iss", "aud", "sub"]},
