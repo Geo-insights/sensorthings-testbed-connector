@@ -53,7 +53,7 @@ async def test_refused_frost_queries_do_not_open_the_circuit():
     for _ in range(5):
         with pytest.raises(httpx.HTTPStatusError):
             await client.get("Datastreams")
-    assert client._cb_open_since is None
+    assert not client.breaker.is_open
     client._client = httpx.AsyncClient(transport=_transport(503))
     for _ in range(3):
         with pytest.raises(httpx.HTTPStatusError):
@@ -69,7 +69,7 @@ async def test_refused_supabase_queries_do_not_open_the_circuit():
     for _ in range(5):
         with pytest.raises(httpx.HTTPStatusError):
             await client.get("municipalities", schema="geo_context")
-    assert client._cb_open_since is None
+    assert not client.breaker.is_open
     client._client = httpx.AsyncClient(transport=_transport(500))
     for _ in range(3):
         with pytest.raises(httpx.HTTPStatusError):

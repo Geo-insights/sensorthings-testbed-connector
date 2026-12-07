@@ -13,6 +13,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from mcp_server import tools as tool_impls
+from mcp_server.breaker import CircuitBreaker
 from mcp_server.frost_client import CircuitOpen
 from mcp_server.schemas import (
     FreshnessResult,
@@ -52,6 +53,7 @@ class SourceFrost:
         self.counts = counts
         self.latest = latest or {}
         self.filters: list[str] = []
+        self.breakers: dict[str, CircuitBreaker] = {}
 
     @staticmethod
     def _source(filter_: str | None) -> str:
@@ -60,16 +62,20 @@ class SourceFrost:
         m = re.search(r"properties/source eq '([^']*)'", filter_ or "")
         return m.group(1) if m else ""
 
-    async def get_things(self, top=1000, skip=0, expand=None, filter_=None, count=False):  # type: ignore[no-untyped-def]
+    def source_breaker(self, source: str) -> CircuitBreaker:
+        return self.breakers.setdefault(
+            source, CircuitBreaker(source, threshold=3, cooldown=60, error=CircuitOpen))
+
+    async def get_things(self, top=1000, skip=0, expand=None, filter_=None, count=False, source=None):  # type: ignore[no-untyped-def]
         self.filters.append(filter_ or "")
         return {"value": [], "@iot.count": self.counts.get(self._source(filter_), (0, 0))[0]}
 
-    async def get_datastreams(self, top=1000, skip=0, expand=None, filter_=None, count=False):  # type: ignore[no-untyped-def]
+    async def get_datastreams(self, top=1000, skip=0, expand=None, filter_=None, count=False, source=None):  # type: ignore[no-untyped-def]
         self.filters.append(filter_ or "")
         return {"value": [], "@iot.count": self.counts.get(self._source(filter_), (0, 0))[1]}
 
     async def get_observations(self, top=100, skip=0, expand=None, filter_=None, orderby=None,  # type: ignore[no-untyped-def]
-                               count=False, select=None):
+                               count=False, select=None, source=None):
         self.filters.append(filter_ or "")
         value = self.latest.get(self._source(filter_))
         if isinstance(value, BaseException):

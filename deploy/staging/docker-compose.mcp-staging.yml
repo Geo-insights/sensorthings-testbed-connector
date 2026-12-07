@@ -1,0 +1,38 @@
+# MCP staging: a second MCP container on the FROST VPS, next to production.
+# NOT APPLIED. Prepared locally; see README.md in this directory before using it.
+#
+# An override for the compose project in /opt/frost (its file is not in this repo), so
+# the container joins that project's network and reaches FROST as http://frost:8080,
+# like production does:
+#
+#   cd /opt/frost
+#   docker compose -f docker-compose.yml -f /opt/mcp-staging/docker-compose.mcp-staging.yml \
+#     up -d --build mcp-staging
+#
+# Check the FROST service name in /opt/frost/docker-compose.yml first: FROST_BASE_URL in
+# mcp-staging.env assumes "frost".
+
+services:
+  mcp-staging:
+    build:
+      # A checkout of this repository at the branch under test, separate from
+      # production's, so building staging never touches what production runs.
+      context: /opt/mcp-staging/src
+      dockerfile: mcp_server/Dockerfile
+    env_file: /opt/mcp-staging/mcp-staging.env
+    restart: unless-stopped
+    # Staging shares the host with FROST and production MCP: cap it so a load test
+    # against staging cannot starve them. FROST itself is still shared, so load tests
+    # stay small (see tests/load/README.md).
+    cpus: 0.5
+    mem_limit: 384m
+    healthcheck:
+      # /health answers without FROST or Supabase: an upstream outage must not mark the
+      # container unhealthy (that is what /freshness and the tools report).
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8030/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    labels:
+      environment: staging

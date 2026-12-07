@@ -154,15 +154,20 @@ def _nearest_first(dist_km: float | None) -> float:
 _THING_EXPAND = "Thing($select=name,properties;$expand=Locations($select=location))"
 
 
-async def _per_source(fn: Any) -> list[tuple[SourceMeta, Any]]:
+async def _per_source(client: FrostReadClient, fn: Any) -> list[tuple[SourceMeta, Any]]:
     """Run ``fn(meta)`` for every source in parallel, each within the per-source budget.
 
-    Returns (source, result or exception) pairs, in source order. A source that runs
-    out of time yields a TimeoutError; its request is cancelled, which does not count
-    against the FROST circuit breaker.
+    Returns (source, result or exception) pairs, in source order. ``fn`` queries with
+    ``source=meta.key``, so failures count against that source's breaker. Running out of
+    time counts too (the cancelled request never reports back itself): a source that
+    keeps timing out is soon skipped at once instead of costing the full budget each call.
     """
     async def bounded(meta: SourceMeta) -> Any:
-        return await asyncio.wait_for(fn(meta), timeout=settings.source_timeout_seconds)
+        try:
+            return await asyncio.wait_for(fn(meta), timeout=settings.source_timeout_seconds)
+        except TimeoutError:
+            client.source_breaker(meta.key).record_failure()
+            raise
 
     results = await asyncio.gather(*(bounded(m) for m in SOURCES), return_exceptions=True)
     return list(zip(SOURCES, results, strict=True))
@@ -184,11 +189,11 @@ async def list_sources(client: FrostReadClient) -> SourcesResult:
     """
     async def counts(meta: SourceMeta) -> tuple[int, int]:
         flt = f"properties/source eq {_odata_string(meta.key)}"
-        things = await client.get_things(top=0, filter_=flt, count=True)
-        datastreams = await client.get_datastreams(top=0, filter_=f"Thing/{flt}", count=True)
+        things = await client.get_things(top=0, filter_=flt, count=True, source=meta.key)
+        datastreams = await client.get_datastreams(top=0, filter_=f"Thing/{flt}", count=True, source=meta.key)
         return int(things.get("@iot.count", 0)), int(datastreams.get("@iot.count", 0))
 
-    pairs = await _per_source(counts)
+    pairs = await _per_source(client, counts)
     _raise_if_all_failed(pairs)
     sources: list[SourceInfo] = []
     for meta, result in pairs:
@@ -523,15 +528,15 @@ async def get_data_freshness(client: FrostReadClient) -> FreshnessResult:
         flt = f"Datastream/Thing/properties/source eq {_odata_string(meta.key)}"
         obs = await client.get_observations(top=1, orderby="phenomenonTime desc",
                                             filter_=f"{flt} and phenomenonTime ge {since}",
-                                            select="phenomenonTime")
+                                            select="phenomenonTime", source=meta.key)
         rows = obs.get("value", [])
         if rows and rows[0].get("phenomenonTime"):
             return str(rows[0]["phenomenonTime"]), True
-        things = await client.get_things(top=0, count=True,
+        things = await client.get_things(top=0, count=True, source=meta.key,
                                          filter_=f"properties/source eq {_odata_string(meta.key)}")
         return None, int(things.get("@iot.count", 0)) > 0
 
-    pairs = await _per_source(latest)
+    pairs = await _per_source(client, latest)
     _raise_if_all_failed(pairs)
 
     entries: list[FreshnessEntry] = []

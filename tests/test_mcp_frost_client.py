@@ -50,50 +50,50 @@ def test_no_auth_when_no_credentials():
 
 def test_circuit_starts_closed(client: FrostReadClient):
     """protects=initial state; fails_when=circuit open on start; no_claim=none"""
-    assert client._cb_failures == 0
-    assert client._cb_open_since is None
+    assert client.breaker.failures == 0
+    assert not client.breaker.is_open
 
 
 def test_circuit_opens_after_threshold(client: FrostReadClient):
     """protects=threshold triggers open; fails_when=still closed after 3 failures; no_claim=none"""
     for _ in range(3):
-        client._record_failure()
-    assert client._cb_open_since is not None
+        client.breaker.record_failure()
+    assert client.breaker.is_open
 
 
 def test_circuit_open_raises(client: FrostReadClient):
     """protects=open circuit blocks requests; fails_when=no exception; no_claim=none"""
     for _ in range(3):
-        client._record_failure()
+        client.breaker.record_failure()
     with pytest.raises(CircuitOpen):
-        client._check_circuit()
+        client.breaker.check()
 
 
 def test_circuit_half_open_after_cooldown(client: FrostReadClient):
     """protects=half-open after cooldown; fails_when=still raises after cooldown; no_claim=timing"""
     for _ in range(3):
-        client._record_failure()
+        client.breaker.record_failure()
     # Simulate cooldown elapsed
-    client._cb_open_since = time.monotonic() - 11.0  # > 10s cooldown
+    client.breaker._open_since = time.monotonic() - 11.0  # > 10s cooldown
     # Should NOT raise — half-open allows a probe
-    client._check_circuit()  # No exception = pass
+    client.breaker.check()  # No exception = pass
 
 
 def test_circuit_closes_on_success(client: FrostReadClient):
     """protects=success resets circuit; fails_when=still open after success; no_claim=none"""
     for _ in range(3):
-        client._record_failure()
-    assert client._cb_open_since is not None
-    client._record_success()
-    assert client._cb_failures == 0
-    assert client._cb_open_since is None
+        client.breaker.record_failure()
+    assert client.breaker.is_open
+    client.breaker.record_success()
+    assert client.breaker.failures == 0
+    assert not client.breaker.is_open
 
 
 def test_circuit_does_not_open_below_threshold(client: FrostReadClient):
     """protects=below-threshold tolerance; fails_when=opens at 2 failures (threshold=3); no_claim=none"""
-    client._record_failure()
-    client._record_failure()
-    assert client._cb_open_since is None
+    client.breaker.record_failure()
+    client.breaker.record_failure()
+    assert not client.breaker.is_open
 
 
 # -- Query building --------------------------------------------------------
