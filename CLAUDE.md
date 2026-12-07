@@ -19,7 +19,7 @@ Same as main Geo Insights project:
 - `app/services/rest_polling_source.py` — Intermediate base class for REST polling sources (error handling, zero-discovery alerting)
 - `app/services/polling_source.py` — Abstract base class (PollingSource ABC)
 - `app/sta/models.py` — Pydantic models for OGC SensorThings entities (Sensor, Thing, Datastream, Observation, etc.)
-- `app/sta/canonical.py` — Canonical datastream enum (35 members) + unit/CF metadata + resolve()
+- `app/sta/canonical.py` — Canonical datastream enum (36 members) + unit/CF metadata + resolve()
 - `app/frost/` — Per-target FROST stack: HTTP client, entity cache, entity manager, v2 adapter, circuit breaker
 - `app/sources/` — Source-specific parsers, normalizers, and entity builders
 - `data/` — Persistent entity caches (`registered_entities.json`, `entities_{target}.json`)

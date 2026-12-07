@@ -285,9 +285,23 @@ async def test_context_summary_maps_the_buurt_row():
 async def test_context_summary_outside_any_buurt_is_empty():
     client = AsyncMock()
     client.rpc.return_value = []
-    result = await catalog_tools.get_context_summary(client, 54.5, 3.0)  # North Sea
+    result = await catalog_tools.get_context_summary(client, 52.75, 5.4)  # IJsselmeer
     assert result.buurt_code is None
     assert result.gemeente_code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("lat", "lon", "hint"), [
+    (54.5, 3.0, "Use a point in the Netherlands"),  # North Sea
+    (48.85, 2.35, "Use a point in the Netherlands"),  # Paris
+    (4.47, 51.92, "try lat=51.92, lon=4.47"),  # Rotterdam, swapped
+])
+async def test_context_summary_outside_the_netherlands(lat: float, lon: float, hint: str):
+    client = AsyncMock()
+    with pytest.raises(ToolError, match="outside_coverage") as exc:
+        await catalog_tools.get_context_summary(client, lat, lon)
+    assert hint in str(exc.value)
+    client.rpc.assert_not_called()
 
 
 @pytest.mark.asyncio

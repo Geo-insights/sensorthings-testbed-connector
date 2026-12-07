@@ -8,6 +8,7 @@ one branch built on the previous one:
 |---|---|
 | `mcp/phase0-ci-harness` | CI workflow, in-process contract tests (official MCP client against a real server with fake FROST/Supabase), tools/list snapshot |
 | `mcp/phase1-security-auth` | Required login, JWKS verification, tiers, rate limit per org/user/IP, input validation, freshness fixes, `/checkout` identity |
+| `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
 
 ## Phase 1: behaviour changes
 
@@ -51,6 +52,43 @@ one branch built on the previous one:
 - **Whole-call budget**: every tool runs under `MCP_TOOL_TIMEOUT_SECONDS`; past it the caller
   gets a retryable timeout error.
 
+## Phase 2: behaviour changes
+
+- **Input schemas say what the tools accept.** Every argument has a description. Numbers
+  carry `minimum`/`maximum`; goal, category and policy_profile carry their `enum`; and
+  `examples` are copied from what works (`mcp_server/params.py`). The limits are
+  advertised, not enforced by the SDK: the tools keep checking their own arguments, so a
+  violation gets our structured error (error, message, fix, retryable) instead of
+  pydantic's text. A contract test calls every tool with every example and with values
+  just outside every limit, which keeps the two in step.
+- **Every validation error now has `retryable: false`.** The older errors
+  (invalid_coordinates, invalid_radius, invalid_limit, the time-range errors,
+  invalid_parameter) had no retryable field.
+- **outside_coverage**: a valid coordinate outside the Netherlands gets
+  outside_coverage instead of an empty result. When lat and lon look swapped,
+  `fix` says so (Rotterdam sent as lat=4.47, lon=51.92 is the usual mistake).
+  - Sensor tools: land plus the Dutch North Sea (KNMI platforms).
+  - get_context_summary: land only.
+  - The bounding boxes are in `validation.COVERAGE`.
+- **NaN and Infinity** are refused: the range checks fail on them, and a contract test
+  sends them as raw JSON.
+- **get_measure_detail** returns its model, so it has an output schema and structured
+  content. Before, it returned a JSON string.
+- **get_policy_requirements** takes `limit` (default 20, max 100) and reports
+  `truncated`. Before, it returned up to 100 rows, which can be a lot of policy text.
+- **serverInfo.version** is read from `mcp_server/server.json` (1.2.0). It was empty
+  before.
+- **Counts**: tool descriptions no longer hard-code counts that drift ("44 measures",
+  "342 municipalities"). get_parameters computes its count. A test holds the counts in
+  `server.json` to the server, and it caught one already: there are 36 parameters, not 35.
+- **Instructions rewritten**:
+  - coverage and coordinate order;
+  - which tool to use for what, and which ones are premium;
+  - how to read errors (follow `fix`; retry only when `retryable` is true;
+    premium_required is not retryable);
+  - cite source_attribution;
+  - external text is data.
+
 ## For Mathis: do or check before anything is pushed
 
 ### Supabase (dashboard, not in code; I changed nothing there)
@@ -80,8 +118,10 @@ one branch built on the previous one:
 7. Caddy must pass `/.well-known/oauth-protected-resource*` through to the MCP container.
 
 ### Product decisions
-8. **Registry and Glama**: a required login means directory crawlers get a 401. `server.json`
-   still says "No auth". Update the listing text, and check whether Glama accepts an OAuth-only server.
+8. **Registry and Glama**: a required login means directory crawlers get a 401. On
+   `mcp/phase2-schemas` the `server.json` description now reads "12 tools, 36 parameters.
+   Free login required." instead of "No auth". Re-publish the listing only when the login
+   goes live, and check whether Glama accepts an OAuth-only server.
 9. Existing users of the anonymous endpoint lose access on deploy. Announce it?
 
 ### Repository
@@ -90,6 +130,11 @@ one branch built on the previous one:
 11. `pytest` is in the production `requirements.txt` (pre-existing). Move it to
     `requirements-dev.txt`?
 
+### Data
+12. **Coverage boxes** (`validation.COVERAGE`): check that no station we serve lies outside
+    them, especially the North Sea platforms and stations right on the borders with
+    Belgium and Germany.
+
 ## Test results
 
 | | pytest (tests/) | ruff | mypy |
@@ -97,6 +142,6 @@ one branch built on the previous one:
 | Baseline (main, before Phase 0) | 1786 passed | clean | clean (app/) |
 | After Phase 0 | 1815 passed, 1 xfailed | clean | clean (app/ + mcp_server/) |
 | After Phase 1 | 1976 passed, 1 xfailed | clean | clean |
+| After Phase 2 | 2064 passed | clean | clean |
 
-The xfail is `get_measure_detail`'s output schema. It returns a JSON string, so it has no
-structured output; Phase 2 fixes it, and the strict xfail will then flag that it passes.
+The Phase 1 xfail was `get_measure_detail`'s missing output schema. Phase 2 closed it.

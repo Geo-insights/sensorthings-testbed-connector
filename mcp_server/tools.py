@@ -35,6 +35,7 @@ from mcp_server.schemas import (
 )
 from mcp_server.sources import SOURCES, SourceMeta
 from mcp_server.sources import attribution as source_attribution
+from mcp_server.validation import check_coverage
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,7 @@ def _check_radius(radius_km: float) -> None:
     if not (0 < radius_km <= MAX_RADIUS_KM):
         raise ToolError(json.dumps({
             "error": "invalid_radius",
+            "retryable": False,
             "message": f"radius_km={radius_km} is outside the allowed range",
             "fix": f"Use a radius greater than 0 and at most {MAX_RADIUS_KM:g} km",
         }))
@@ -73,6 +75,7 @@ def _check_limit(limit: int, maximum: int) -> int:
     if limit < 1:
         raise ToolError(json.dumps({
             "error": "invalid_limit",
+            "retryable": False,
             "message": f"limit={limit} must be at least 1",
             "fix": f"Use a limit between 1 and {maximum}",
         }))
@@ -207,7 +210,7 @@ def _error_name(exc: BaseException) -> str:
 async def get_parameters() -> ParametersResult:
     """List all available environmental parameters with units and aliases.
 
-    Returns all 35 canonical parameter names. Each is a valid value for the
+    Returns every canonical parameter name. Each is a valid value for the
     ``parameter`` argument in ``get_latest_readings``.
     This is a pure in-memory lookup — no FROST query needed.
     """
@@ -248,6 +251,7 @@ async def get_latest_readings(
     # Validate coordinates
     if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
         raise ToolError(json.dumps(invalid_coordinates(lat, lon)))
+    check_coverage(lat, lon)
 
     # Validate parameter if provided
     canonical = None
@@ -333,6 +337,7 @@ async def get_readings_history(
     # Validate coordinates
     if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
         raise ToolError(json.dumps(invalid_coordinates(lat, lon)))
+    check_coverage(lat, lon)
 
     # Validate parameter (required, must resolve)
     canonical = resolve(parameter)
@@ -348,6 +353,7 @@ async def get_readings_history(
     except (ValueError, TypeError):
         raise ToolError(json.dumps({
             "error": "invalid_start_time",
+            "retryable": False,
             "message": f"Cannot parse start time '{start}' as ISO 8601",
             "fix": "Use ISO 8601 format, e.g. '2026-11-01T00:00:00Z'",
         })) from None
@@ -362,6 +368,7 @@ async def get_readings_history(
         except (ValueError, TypeError):
             raise ToolError(json.dumps({
                 "error": "invalid_end_time",
+                "retryable": False,
                 "message": f"Cannot parse end time '{end}' as ISO 8601",
                 "fix": "Use ISO 8601 format, e.g. '2026-11-14T00:00:00Z'",
             })) from None
@@ -371,6 +378,7 @@ async def get_readings_history(
     if end_dt <= start_dt:
         raise ToolError(json.dumps({
             "error": "invalid_time_range",
+            "retryable": False,
             "message": f"end ({end_dt.isoformat()}) is not after start ({start_dt.isoformat()})",
             "fix": "Give an end time later than the start time, or leave end out for 'now'",
         }))
@@ -379,6 +387,7 @@ async def get_readings_history(
     if (end_dt - start_dt).total_seconds() > 30 * 86400:
         raise ToolError(json.dumps({
             "error": "time_window_too_large",
+            "retryable": False,
             "message": "Time window exceeds maximum of 30 days",
             "fix": "Reduce the time range to 30 days or less",
         }))

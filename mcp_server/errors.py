@@ -110,6 +110,7 @@ def classify_frost_error(exc: Exception) -> dict[str, Any]:
 def invalid_parameter(value: str, valid_values: list[str]) -> dict[str, Any]:
     return {
         "error": "invalid_parameter",
+        "retryable": False,
         "message": f"Parameter '{value}' is not recognized",
         "fix": "Use one of the valid parameter names listed in valid_values",
         "valid_values": valid_values,
@@ -148,6 +149,7 @@ def classify_supabase_error(exc: Exception) -> dict[str, Any]:
 def invalid_coordinates(lat: float, lon: float) -> dict[str, Any]:
     return {
         "error": "invalid_coordinates",
+        "retryable": False,
         "message": f"Coordinates lat={lat}, lon={lon} are outside valid range",
         "fix": "Latitude must be between -90 and 90, longitude between -180 and 180",
     }
