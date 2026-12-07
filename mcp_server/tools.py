@@ -39,6 +39,24 @@ from mcp_server.validation import check_coverage
 
 logger = logging.getLogger(__name__)
 
+# UCUM code (or the canonical symbol) -> the unit as people write it. The connector pushes
+# canonical units to FROST, but a datastream may carry the UCUM code ("Cel"); a model shown
+# only that writes "31 Cel". Built from app/sta/canonical.py, with superscripts for the
+# few symbols canonical keeps in plain ASCII.
+_PRETTY_UNITS = {"ug/m3": "µg/m³", "mg/m3": "mg/m³", "m3/m3": "m³/m³",
+                 "W/m2": "W/m²", "deg": "°"}
+_DISPLAY_UNITS: dict[str, str] = {}
+for _member in CanonicalDatastream:
+    _shown = _PRETTY_UNITS.get(_member.meta.unit, _member.meta.unit)
+    _DISPLAY_UNITS[_member.meta.ucum or _member.meta.unit] = _shown
+    _DISPLAY_UNITS[_member.meta.unit] = _shown
+
+
+def display_unit(symbol: str) -> str:
+    """The unit as people write it; an unknown symbol is returned as it is."""
+    return _DISPLAY_UNITS.get(symbol, symbol)
+
+
 def _get_attribution(source_name: str) -> str:
     """Licence attribution for a source (CC-BY compliance: included in every reading)."""
     return source_attribution(source_name)
@@ -308,7 +326,8 @@ async def get_latest_readings(
         readings.append(Reading(
             parameter=(ds.get("ObservedProperty") or {}).get("name", ds.get("name", "")),
             value=obs.get("result"),
-            unit=(ds.get("unitOfMeasurement") or {}).get("symbol", ""),
+            unit=(unit := (ds.get("unitOfMeasurement") or {}).get("symbol", "")),
+            unit_display=display_unit(unit),
             timestamp=obs.get("phenomenonTime"),
             station_name=thing.get("name", ""),
             lat=s_lat,
@@ -476,6 +495,7 @@ async def get_readings_history(
                     timestamp=ts,
                     value=obs.get("result"),
                     unit=unit,
+                    unit_display=display_unit(unit),
                 ))
 
         if readings:

@@ -118,7 +118,7 @@ MEASURES = [
         "category": "water_retention",
         "scale": "building",
         "maintenance_level": "low",
-        "data_completeness": 0.9,
+        "data_completeness": 88.8,  # a percentage, as production returns it
         "updated_at": "2026-12-01T00:00:00+00:00",
         "description": "Sedum roof",
         "status": "active",
@@ -136,7 +136,7 @@ MEASURES = [
         "category": "water_retention",
         "scale": "street",
         "maintenance_level": "medium",
-        "data_completeness": 0.8,
+        "data_completeness": 72.5,
         "updated_at": "2026-11-30T00:00:00+00:00",
         "description": "Vegetated swale",
         "status": "active",
@@ -255,6 +255,29 @@ def _eq(params: dict[str, str], key: str) -> str | None:
     return v[3:] if v and v.startswith("eq.") else None
 
 
+def _or_ilike_keyword(params: dict[str, str]) -> str | None:
+    """The keyword of ``or=(name.ilike."*kw*",...)`` as search_bgi_measures sends it, casefolded.
+
+    PostgREST applies that filter; a fake that ignores it returns every measure, which
+    looks like a filter bug in the server (it was mistaken for one in local testing).
+    """
+    tree = params.get("or")
+    if tree is None:
+        return None
+    start = tree.find('ilike."')
+    if start < 0:
+        return None
+    escape = chr(92)  # PostgREST escapes a quote or backslash inside a quoted value with one
+    out: list[str] = []
+    i = start + len('ilike."')
+    while i < len(tree) and tree[i] != '"':
+        if tree[i] == escape and i + 1 < len(tree):
+            i += 1
+        out.append(tree[i])
+        i += 1
+    return "".join(out).strip("*").casefold()
+
+
 def _supabase_handler(request: httpx.Request) -> httpx.Response:
     url = urlparse(str(request.url))
     if url.path == urlparse(JWKS_URL).path:
@@ -293,6 +316,9 @@ def _supabase_handler(request: httpx.Request) -> httpx.Response:
             rows = [m for m in rows if m["id"] == mid]
         if (cat := _eq(params, "category")) is not None:
             rows = [m for m in rows if m["category"] == cat]
+        if (keyword := _or_ilike_keyword(params)) is not None:
+            rows = [m for m in rows
+                    if any(keyword in (m.get(col) or "").casefold() for col in ("name", "name_nl", "description"))]
         return httpx.Response(200, json=rows[: int(params.get("limit", "100"))])
     if path == "measure_policy_context":
         rows = POLICY_ROWS

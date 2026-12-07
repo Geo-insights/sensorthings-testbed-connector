@@ -48,6 +48,7 @@ class Reading(BaseModel):
     parameter: str
     value: float | int | str | None = None
     unit: str
+    unit_display: str = Field(default="", description="The unit as people write it (°C, µg/m³): use this when showing a value; unit is the formal UCUM code (Cel, ug/m3)")
     timestamp: str | None = None
     station_name: str
     lat: float | None = None
@@ -94,6 +95,7 @@ class HistoryReading(BaseModel):
     timestamp: str
     value: float | int | str | None = None
     unit: str
+    unit_display: str = Field(default="", description="The unit as people write it (°C, µg/m³): use this when showing a value; unit is the formal UCUM code (Cel, ug/m3)")
 
 
 class StationHistory(BaseModel):

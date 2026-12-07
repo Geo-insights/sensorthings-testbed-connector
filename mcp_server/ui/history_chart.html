@@ -134,7 +134,7 @@ function render(data) {
     source: s.source || "",
     attribution: s.source_attribution || "",
     color: PALETTE[i % PALETTE.length],
-    unit: (s.readings && s.readings[0] && s.readings[0].unit) || "",
+    unit: (s.readings && s.readings[0] && (s.readings[0].unit_display || s.readings[0].unit)) || "",
     pts: (s.readings || [])
       .map((r) => ({ t: Date.parse(r.timestamp), v: Number(r.value) }))
       .filter((p) => Number.isFinite(p.t) && Number.isFinite(p.v))

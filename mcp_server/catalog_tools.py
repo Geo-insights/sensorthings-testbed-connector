@@ -530,7 +530,8 @@ async def rank_measures(
             weights[w["goal"]] = float(w["weight"])
 
     # Boost the requested goal
-    if goal and goal in weights:
+    goal_boosted = bool(goal and goal in weights)
+    if goal and goal_boosted:
         weights[goal] = weights[goal] * 1.5
 
     # Normalize weights
@@ -599,6 +600,8 @@ async def rank_measures(
         gemeente_code=gemeente_code,
         gemeente_name=gemeente_name,
         policy_profile=profile,
+        goal=goal,
+        goal_boosted=goal_boosted,
         measures=ranked,
         count=len(ranked),
         last_updated=None,

@@ -17,7 +17,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_server import catalog_tools
 
 
-def _measure(i: int, *, heat: int | None = None, completeness: float = 0.5) -> dict:
+def _measure(i: int, *, heat: int | None = None, completeness: float = 50.0) -> dict:
     scores = [{"goal": "flood", "score": 50, "confidence": "medium"}]
     if heat is not None:
         scores.append({"goal": "heat", "score": heat, "confidence": "medium"})
@@ -74,9 +74,9 @@ async def test_blank_keyword_adds_no_filter():
 @pytest.mark.asyncio
 async def test_goal_sorts_all_matches_before_the_limit():
     """fails_when=the limit is applied before the goal sort (the 39-vs-65 heat bug)."""
-    rows = [_measure(i, heat=30 + i, completeness=1 - i / 100) for i in range(10)]
-    rows.append(_measure(98, heat=65, completeness=0.01))   # least complete, best for heat
-    rows.append(_measure(99, heat=None, completeness=0.99))  # no heat score: last
+    rows = [_measure(i, heat=30 + i, completeness=100 - i) for i in range(10)]
+    rows.append(_measure(98, heat=65, completeness=1.0))   # least complete, best for heat
+    rows.append(_measure(99, heat=None, completeness=99.0))  # no heat score: last
     client = AsyncMock()
     client.get.return_value = rows
     result = await catalog_tools.search_bgi_measures(client, goal="heat", limit=3)

@@ -23,7 +23,7 @@ class MeasureSummary(BaseModel):
     category: str
     scale: str | None = None
     maintenance_level: str | None = None
-    data_completeness: float | None = None
+    data_completeness: float | None = Field(default=None, description="How complete the catalog data for this measure is, in percent (0-100)")
     goal_scores: list[GoalScore] = Field(default_factory=list)
     updated_at: str | None = None
 
@@ -89,7 +89,7 @@ class MeasureDetail(BaseModel):
     maintenance_level: str | None = None
     typical_lifespan_years: int | None = None
     implementation_complexity: str | None = None
-    data_completeness: float | None = None
+    data_completeness: float | None = Field(default=None, description="How complete the catalog data for this measure is, in percent (0-100)")
     wb_nbs_family: str | None = None
     goal_scores: list[GoalScore] = Field(default_factory=list)
     performance: list[PerformanceParam] = Field(default_factory=list)
@@ -173,6 +173,12 @@ class RankResult(BaseModel):
     gemeente_code: str
     gemeente_name: str
     policy_profile: str
+    goal: str | None = Field(default=None, description="The goal the ranking favoured, as given (None: no goal)")
+    goal_boosted: bool = Field(
+        default=False,
+        description="True when the goal's weight was raised 1.5x; False when no goal was given "
+                    "or the policy profile has no weight for it (then the ranking is the profile's own)",
+    )
     measures: list[RankedMeasure]
     count: int
     last_updated: str | None = None
@@ -208,7 +214,7 @@ class ComparisonEntry(BaseModel):
     retention_mm: float | None = None
     cooling_effect_deg_c: float | None = None
     infiltration_rate_mm_hr: float | None = None
-    data_completeness: float | None = None
+    data_completeness: float | None = Field(default=None, description="How complete the catalog data for this measure is, in percent (0-100)")
 
 
 class CompareResult(BaseModel):

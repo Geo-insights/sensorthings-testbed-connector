@@ -153,6 +153,7 @@
                 }
               ],
               "default": null,
+              "description": "How complete the catalog data for this measure is, in percent (0-100)",
               "title": "Data Completeness"
             }
           },
@@ -636,6 +637,12 @@
             },
             "unit": {
               "title": "Unit",
+              "type": "string"
+            },
+            "unit_display": {
+              "default": "",
+              "description": "The unit as people write it (°C, µg/m³): use this when showing a value; unit is the formal UCUM code (Cel, ug/m3)",
+              "title": "Unit Display",
               "type": "string"
             },
             "timestamp": {
@@ -1273,6 +1280,7 @@
             }
           ],
           "default": null,
+          "description": "How complete the catalog data for this measure is, in percent (0-100)",
           "title": "Data Completeness"
         },
         "wb_nbs_family": {
@@ -1816,6 +1824,12 @@
             "unit": {
               "title": "Unit",
               "type": "string"
+            },
+            "unit_display": {
+              "default": "",
+              "description": "The unit as people write it (°C, µg/m³): use this when showing a value; unit is the formal UCUM code (Cel, ug/m3)",
+              "title": "Unit Display",
+              "type": "string"
             }
           },
           "required": [
@@ -2350,6 +2364,25 @@
           "title": "Policy Profile",
           "type": "string"
         },
+        "goal": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The goal the ranking favoured, as given (None: no goal)",
+          "title": "Goal"
+        },
+        "goal_boosted": {
+          "default": false,
+          "description": "True when the goal's weight was raised 1.5x; False when no goal was given or the policy profile has no weight for it (then the ranking is the profile's own)",
+          "title": "Goal Boosted",
+          "type": "boolean"
+        },
         "measures": {
           "items": {
             "$ref": "#/$defs/RankedMeasure"
@@ -2573,6 +2606,7 @@
                 }
               ],
               "default": null,
+              "description": "How complete the catalog data for this measure is, in percent (0-100)",
               "title": "Data Completeness"
             },
             "goal_scores": {

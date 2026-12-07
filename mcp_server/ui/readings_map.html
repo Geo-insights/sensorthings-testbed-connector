@@ -213,7 +213,8 @@ function render() {
   // Value range of the selected parameter, for the colours and the legend.
   const values = readings.filter((r) => r.parameter === selected && typeof r.value === "number").map((r) => r.value);
   const lo = values.length ? Math.min(...values) : 0, hi = values.length ? Math.max(...values) : 1;
-  const unit = (readings.find((r) => r.parameter === selected) || {}).unit || "";
+  const first = readings.find((r) => r.parameter === selected) || {};
+  const unit = first.unit_display || first.unit || "";
 
   function draw() {
     const z = view.z, left = view.cx - width / 2, top = view.cy - height / 2;
@@ -258,7 +259,7 @@ function render() {
 
   function showTip(r, x, y) {
     tip.replaceChildren(
-      el("div", "v", `${r.parameter}: ${fmt(r.value)} ${r.unit || ""}`),
+      el("div", "v", `${r.parameter}: ${fmt(r.value)} ${r.unit_display || r.unit || ""}`),
       el("div", null, r.station_name || ""),
       el("div", "m", [r.timestamp ? new Date(r.timestamp).toLocaleString() : null,
                       typeof r.distance_km === "number" ? `${fmt(r.distance_km)} km away` : null,
