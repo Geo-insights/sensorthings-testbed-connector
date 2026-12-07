@@ -31,6 +31,7 @@ from mcp_server.catalog_schemas import (
     SearchMeasuresResult,
 )
 from mcp_server.config import settings
+from mcp_server.consent_page import consent_page
 from mcp_server.errors import classify_frost_error, classify_supabase_error
 from mcp_server.freshness import freshness_endpoint
 from mcp_server.frost_client import CircuitOpen, FrostReadClient
@@ -573,11 +574,14 @@ app.routes.insert(0, Route("/health", health_endpoint))
 app.routes.insert(0, Route("/auth", auth_page))
 app.routes.insert(0, Route("/pricing", pricing_page))
 app.routes.insert(0, Route("/payment/success", payment_success_page))
-# No /.well-known/oauth-protected-resource: there is no OAuth authorization server
-# behind this resource yet (Supabase's OAuth server is off), and advertising one
-# makes strict clients try a login flow that cannot work. Anonymous calls get the
-# free tier; premium comes from X-API-Key or a Supabase JWT. Real OAuth: see the
-# GitHub issue "MCP server: OAuth login for claude.ai custom connectors".
+# Consent page of Supabase's OAuth 2.1 server (issue #50): Supabase sends users to
+# Site URL + "/oauth/consent", so the Site URL must be https://mcp.geo-insights.nl.
+app.routes.insert(0, Route("/oauth/consent", consent_page))
+# No /.well-known/oauth-protected-resource yet: Supabase's OAuth server is on
+# (2026-12-07), but this server does not challenge with a 401 or check OAuth tokens
+# yet, and advertising the metadata before that makes strict clients try a login flow
+# that cannot finish. Anonymous calls get the free tier; premium comes from X-API-Key
+# or a Supabase JWT. Real OAuth: GitHub issue #50.
 
 # Glama connector ownership verification
 # https://glama.ai/mcp/connectors — must be served at /.well-known/glama.json
