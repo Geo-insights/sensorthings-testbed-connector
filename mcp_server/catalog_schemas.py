@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 # -- Tier 1 schemas --------------------------------------------------------
@@ -102,7 +104,11 @@ class MeasureDetail(BaseModel):
 class PolicyRequirement(BaseModel):
     requirement_type: str
     requirement_text: str
-    measure_name: str | None = None
+    measure_name: str | None = Field(default=None, description="The first of measure_names")
+    measure_names: list[str] = Field(
+        default_factory=list,
+        description="Every measure this rule is linked to (one rule can cover several measures)",
+    )
     gemeente_name: str
     document_title: str
     document_date: str | None = None
@@ -111,6 +117,14 @@ class PolicyRequirement(BaseModel):
     subsidy_unit: str | None = None
     quantitative_value: float | None = None
     quantitative_unit: str | None = None
+    valid_until: str | None = Field(default=None, description="Last day the rule or subsidy applies, when known")
+    validity: Literal["valid", "expired", "unknown"] = Field(
+        default="unknown",
+        description=(
+            "valid: valid_until is today or later; expired: it has passed; unknown: the source "
+            "gives no end date. Do not present an unknown subsidy as open: check the source"
+        ),
+    )
 
 
 class PolicyResult(BaseModel):

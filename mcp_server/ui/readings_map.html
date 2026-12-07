@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Latest Readings</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #0f172a; --muted: #64748b; --card: #f8fafc; --border: #e2e8f0;
+    --chip: #f1f5f9; --chip-on: #0f172a; --chip-on-fg: #ffffff; --tile-filter: none;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b1220; --fg: #e2e8f0; --muted: #94a3b8; --card: #111c2e; --border: #1e293b;
+      --chip: #1e293b; --chip-on: #e2e8f0; --chip-on-fg: #0b1220;
+      --tile-filter: invert(1) hue-rotate(180deg) brightness(0.85) contrast(0.9);
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0b1220; --fg: #e2e8f0; --muted: #94a3b8; --card: #111c2e; --border: #1e293b;
+    --chip: #1e293b; --chip-on: #e2e8f0; --chip-on-fg: #0b1220;
+    --tile-filter: invert(1) hue-rotate(180deg) brightness(0.85) contrast(0.9);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--fg); padding: 14px;
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  h1 { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .chip { border: 1px solid var(--border); background: var(--chip); color: var(--fg);
+          border-radius: 999px; padding: 2px 10px; font-size: 12px; cursor: pointer; }
+  .chip.on { background: var(--chip-on); color: var(--chip-on-fg); border-color: var(--chip-on); }
+  .map { position: relative; height: 360px; margin-top: 10px; overflow: hidden; border-radius: 8px;
+         border: 1px solid var(--border); background: var(--card); touch-action: none; cursor: grab; }
+  .map.drag { cursor: grabbing; }
+  .tiles img { position: absolute; width: 256px; height: 256px; user-select: none;
+               -webkit-user-drag: none; filter: var(--tile-filter); }
+  svg.overlay { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .mk { stroke: #ffffff; stroke-width: 1.5; cursor: pointer; }
+  .mk.other { fill: #94a3b8; opacity: 0.55; }
+  .ring { fill: rgba(59,130,246,.06); stroke: #3b82f6; stroke-width: 1.2; stroke-dasharray: 4 4; }
+  .zoom { position: absolute; right: 8px; top: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .zoom button { width: 28px; height: 28px; border-radius: 6px; border: 1px solid var(--border);
+                 background: var(--card); color: var(--fg); font-size: 16px; cursor: pointer; }
+  .tip { position: absolute; pointer-events: none; opacity: 0; z-index: 5;
+         background: var(--card); border: 1px solid var(--border); border-radius: 7px;
+         padding: 7px 9px; font-size: 12px; white-space: nowrap;
+         box-shadow: 0 4px 14px rgba(0,0,0,.14); transition: opacity .1s; }
+  .tip .v { font-weight: 620; }
+  .tip .m { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .legend { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--muted); }
+  .ramp { height: 8px; width: 160px; border-radius: 4px; }
+  .attr { color: var(--muted); font-size: 11px; margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+  .empty { color: var(--muted); padding: 28px 0; text-align: center; }
+</style>
+</head>
+<body>
+<div id="root"><div class="empty">Waiting for data&hellip;</div></div>
+
+<script>
+/* Base map: PDOK BRT-Achtergrondkaart (Kadaster, CC BY 4.0). The only origin this page
+   loads from, and only as <img> (CSP resource domain). */
+const TILE_URL = "https://service.pdok.nl/brt/achtergrondkaart/wmts/v2_0/pastel/EPSG:3857/{z}/{x}/{y}.png";
+const MAP_ATTRIBUTION = "Base map © Kadaster / PDOK (CC BY 4.0)";
+const RAMP = ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"]; // low -> high
+const MIN_Z = 6, MAX_Z = 17;
+
+let current = null;      // the tool result
+let selected = null;     // the parameter whose readings are coloured
+let view = null;         // { z, cx, cy } centre in world pixels at zoom z
+
+/* ---------- MCP Apps bridge (JSON-RPC 2.0 over postMessage) ---------- */
+let rpcId = 0;
+const pending = new Map();
+function request(method, params) {
+  const id = ++rpcId;
+  window.parent.postMessage({ jsonrpc: "2.0", id, method, params: params || {} }, "*");
+  return new Promise((resolve) => pending.set(id, resolve));
+}
+function notify(method, params) {
+  window.parent.postMessage({ jsonrpc: "2.0", method, params: params || {} }, "*");
+}
+window.addEventListener("message", (event) => {
+  const msg = event.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  if (msg.id != null && pending.has(msg.id)) {
+    pending.get(msg.id)(msg.result);
+    pending.delete(msg.id);
+    return;
+  }
+  if (msg.method === "ui/notifications/tool-result") {
+    const r = (msg.params && (msg.params.result || msg.params)) || {};
+    load(r.structuredContent || r.structured_content || r);
+  } else if (msg.method === "ui/notifications/host-context-changed") {
+    const theme = msg.params && msg.params.theme;
+    if (theme === "light" || theme === "dark") document.documentElement.setAttribute("data-theme", theme);
+  }
+});
+(async () => {
+  await request("ui/initialize", {});
+  notify("ui/notifications/initialized", {});
+})();
+let lastH = 0;
+function reportSize() {
+  const h = Math.ceil(document.body.scrollHeight);
+  if (h && h !== lastH) { lastH = h; notify("ui/notifications/size-changed", { height: h }); }
+}
+
+/* ---------- Web Mercator ---------- */
+function worldSize(z) { return 256 * Math.pow(2, z); }
+function project(lat, lon, z) {
+  const s = Math.sin(lat * Math.PI / 180);
+  return {
+    x: (lon + 180) / 360 * worldSize(z),
+    y: (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * worldSize(z),
+  };
+}
+function pxPerKm(lat, z) { return worldSize(z) / (40075.016686 * Math.cos(lat * Math.PI / 180)); }
+
+/* ---------- small DOM helpers (text only through textContent: names are external data) ---------- */
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+function svgEl(tag, attrs) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}
+function fmt(v) {
+  if (typeof v !== "number") return String(v);
+  const a = Math.abs(v);
+  return a >= 100 ? v.toFixed(0) : a >= 10 ? v.toFixed(1) : v.toFixed(2);
+}
+function colour(t) {
+  const x = Math.max(0, Math.min(1, t)) * (RAMP.length - 1);
+  const i = Math.min(RAMP.length - 2, Math.floor(x)), f = x - i;
+  const a = RAMP[i], b = RAMP[i + 1];
+  const mix = (p) => Math.round(parseInt(a.substr(p, 2), 16) * (1 - f) + parseInt(b.substr(p, 2), 16) * f);
+  return `rgb(${mix(1)},${mix(3)},${mix(5)})`;
+}
+
+/* ---------- data ---------- */
+function load(data) {
+  current = data || {};
+  const readings = (current.readings || []).filter((r) => typeof r.lat === "number" && typeof r.lon === "number");
+  const counts = {};
+  for (const r of readings) counts[r.parameter] = (counts[r.parameter] || 0) + 1;
+  const params = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+  if (!params.includes(selected)) selected = params[0] || null;
+  view = null; // fit the new result
+  render();
+}
+
+function fitView(width, height, lat, lon, radiusKm, readings) {
+  let z;
+  if (radiusKm) {
+    z = Math.log2((0.42 * Math.min(width, height)) / (radiusKm * pxPerKm(lat, 0)));
+  } else {
+    let maxKm = 1;
+    for (const r of readings) maxKm = Math.max(maxKm, r.distance_km || 0);
+    z = Math.log2((0.42 * Math.min(width, height)) / (maxKm * pxPerKm(lat, 0)));
+  }
+  z = Math.max(MIN_Z, Math.min(MAX_Z, Math.floor(z)));
+  const c = project(lat, lon, z);
+  return { z, cx: c.x, cy: c.y };
+}
+
+/* ---------- render ---------- */
+function render() {
+  const root = document.getElementById("root");
+  root.replaceChildren();
+  const readings = (current.readings || []).filter((r) => typeof r.lat === "number" && typeof r.lon === "number");
+  if (!readings.length) {
+    root.append(el("div", "empty", "No readings with a location in this area."));
+    reportSize();
+    return;
+  }
+  const lat0 = typeof current.center_lat === "number" ? current.center_lat : readings[0].lat;
+  const lon0 = typeof current.center_lon === "number" ? current.center_lon : readings[0].lon;
+  const radius = typeof current.radius_km === "number" ? current.radius_km : null;
+
+  root.append(el("h1", null, "Latest readings"));
+  const where = `${lat0.toFixed(3)}, ${lon0.toFixed(3)}`;
+  root.append(el("div", "sub", radius
+    ? `${readings.length} readings within ${fmt(radius)} km of ${where}`
+    : `${readings.length} readings near ${where}`));
+
+  const params = [...new Set(readings.map((r) => r.parameter))];
+  if (params.length > 1) {
+    const chips = el("div", "chips");
+    for (const p of params) {
+      const c = el("button", "chip" + (p === selected ? " on" : ""), p);
+      c.addEventListener("click", () => { selected = p; render(); });
+      chips.append(c);
+    }
+    root.append(chips);
+  }
+
+  const map = el("div", "map");
+  root.append(map);
+  const width = map.clientWidth || 600, height = map.clientHeight || 360;
+  if (!view) view = fitView(width, height, lat0, lon0, radius, readings);
+  const tiles = el("div", "tiles");
+  const svg = svgEl("svg", { class: "overlay" });
+  const tip = el("div", "tip");
+  map.append(tiles, svg, tip);
+
+  // Value range of the selected parameter, for the colours and the legend.
+  const values = readings.filter((r) => r.parameter === selected && typeof r.value === "number").map((r) => r.value);
+  const lo = values.length ? Math.min(...values) : 0, hi = values.length ? Math.max(...values) : 1;
+  const unit = (readings.find((r) => r.parameter === selected) || {}).unit || "";
+
+  function draw() {
+    const z = view.z, left = view.cx - width / 2, top = view.cy - height / 2;
+    // Tiles
+    tiles.replaceChildren();
+    const n = Math.pow(2, z);
+    for (let tx = Math.floor(left / 256); tx <= Math.floor((left + width) / 256); tx++) {
+      for (let ty = Math.floor(top / 256); ty <= Math.floor((top + height) / 256); ty++) {
+        if (ty < 0 || ty >= n) continue;
+        const img = document.createElement("img");
+        img.alt = "";
+        img.draggable = false;
+        img.src = TILE_URL.replace("{z}", z).replace("{x}", ((tx % n) + n) % n).replace("{y}", ty);
+        img.style.left = (tx * 256 - left) + "px";
+        img.style.top = (ty * 256 - top) + "px";
+        tiles.append(img);
+      }
+    }
+    // Overlay
+    svg.replaceChildren();
+    const c = project(lat0, lon0, z);
+    if (radius) {
+      svg.append(svgEl("circle", { class: "ring", cx: c.x - left, cy: c.y - top, r: radius * pxPerKm(lat0, z) }));
+    }
+    svg.append(svgEl("path", { d: `M${c.x - left - 6},${c.y - top}h12M${c.x - left},${c.y - top - 6}v12`,
+                               stroke: "#3b82f6", "stroke-width": 2 }));
+    // Other parameters first (underneath), then the selected one, nearest last (on top).
+    const ordered = [...readings].sort((a, b) =>
+      (a.parameter === selected) - (b.parameter === selected) || (b.distance_km || 0) - (a.distance_km || 0));
+    for (const r of ordered) {
+      const p = project(r.lat, r.lon, z);
+      const on = r.parameter === selected;
+      const attrs = { cx: p.x - left, cy: p.y - top, r: on ? 7 : 4, class: on ? "mk" : "mk other" };
+      if (on) attrs.fill = typeof r.value === "number" && hi > lo ? colour((r.value - lo) / (hi - lo)) : RAMP[2];
+      const m = svgEl("circle", attrs);
+      m.addEventListener("pointerenter", () => showTip(r, p.x - left, p.y - top));
+      m.addEventListener("pointerleave", () => { tip.style.opacity = 0; });
+      m.addEventListener("click", (e) => { e.stopPropagation(); showTip(r, p.x - left, p.y - top); });
+      svg.append(m);
+    }
+  }
+
+  function showTip(r, x, y) {
+    tip.replaceChildren(
+      el("div", "v", `${r.parameter}: ${fmt(r.value)} ${r.unit || ""}`),
+      el("div", null, r.station_name || ""),
+      el("div", "m", [r.timestamp ? new Date(r.timestamp).toLocaleString() : null,
+                      typeof r.distance_km === "number" ? `${fmt(r.distance_km)} km away` : null,
+                      r.source].filter(Boolean).join(" · ")),
+    );
+    tip.style.left = Math.min(Math.max(4, x + 10), width - tip.offsetWidth - 4) + "px";
+    tip.style.top = Math.max(4, y - tip.offsetHeight - 10) + "px";
+    tip.style.opacity = 1;
+  }
+
+  // Zoom buttons keep the centre; drag pans.
+  const zoom = el("div", "zoom");
+  for (const [label, dz] of [["+", 1], ["−", -1]]) {
+    const b = el("button", null, label);
+    b.setAttribute("aria-label", dz > 0 ? "Zoom in" : "Zoom out");
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const z = Math.max(MIN_Z, Math.min(MAX_Z, view.z + dz));
+      const f = Math.pow(2, z - view.z);
+      view = { z, cx: view.cx * f, cy: view.cy * f };
+      draw();
+    });
+    zoom.append(b);
+  }
+  map.append(zoom);
+  let dragFrom = null;
+  map.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".zoom")) return;
+    dragFrom = { x: e.clientX, y: e.clientY, cx: view.cx, cy: view.cy };
+    map.classList.add("drag");
+    map.setPointerCapture(e.pointerId);
+  });
+  map.addEventListener("pointermove", (e) => {
+    if (!dragFrom) return;
+    view.cx = dragFrom.cx - (e.clientX - dragFrom.x);
+    view.cy = dragFrom.cy - (e.clientY - dragFrom.y);
+    draw();
+  });
+  const stop = () => { dragFrom = null; map.classList.remove("drag"); };
+  map.addEventListener("pointerup", stop);
+  map.addEventListener("pointercancel", stop);
+
+  draw();
+
+  if (values.length) {
+    const legend = el("div", "legend");
+    const ramp = el("div", "ramp");
+    ramp.style.background = `linear-gradient(90deg, ${RAMP.join(",")})`;
+    legend.append(el("span", null, `${selected}${unit ? " (" + unit + ")" : ""}`),
+                  el("span", null, fmt(lo)), ramp, el("span", null, fmt(hi)));
+    root.append(legend);
+  }
+  if (current.truncated) {
+    root.append(el("div", "sub", "More sensors lie in this radius than one query returns: narrow the radius or pick a parameter."));
+  }
+  const sources = [...new Set(readings.map((r) => r.source_attribution).filter(Boolean))];
+  root.append(el("div", "attr", [MAP_ATTRIBUTION, ...sources].join(" · ")));
+  reportSize();
+}
+
+let resizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if (current) { view = null; render(); } }, 150);
+});
+</script>
+</body>
+</html>

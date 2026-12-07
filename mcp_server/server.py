@@ -37,7 +37,7 @@ from starlette.routing import Route
 from app.sta.canonical import CanonicalDatastream
 from mcp_server import catalog_tools
 from mcp_server import tools as tool_impls
-from mcp_server.apps import READ_ONLY_ANNOTATIONS, apps
+from mcp_server.apps import READ_ONLY_ANNOTATIONS, READINGS_MAP_URI, apps
 from mcp_server.auth import (
     ANONYMOUS,
     SCOPE_FREE,
@@ -409,6 +409,8 @@ async def get_parameters(ctx: Context | None = None) -> ParametersResult:
 @mcp.tool(
     title="Get Latest Environmental Readings",
     annotations=READ_ONLY_ANNOTATIONS,
+    # The same binding @apps.tool stamps: hosts with MCP Apps show the readings on a map.
+    meta={"ui": {"resourceUri": READINGS_MAP_URI}} if settings.map_app_enabled else None,
 )
 async def get_latest_readings(
     lat: Lat,

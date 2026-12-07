@@ -723,6 +723,45 @@
           "title": "Count",
           "type": "integer"
         },
+        "center_lat": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The requested point",
+          "title": "Center Lat"
+        },
+        "center_lon": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The requested point",
+          "title": "Center Lon"
+        },
+        "radius_km": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The requested radius",
+          "title": "Radius Km"
+        },
         "truncated": {
           "default": false,
           "description": "More datastreams lie in the radius than one query can scan; results may miss some nearby stations. Narrow the radius or add a parameter.",
@@ -1473,7 +1512,16 @@
                 }
               ],
               "default": null,
+              "description": "The first of measure_names",
               "title": "Measure Name"
+            },
+            "measure_names": {
+              "description": "Every measure this rule is linked to (one rule can cover several measures)",
+              "items": {
+                "type": "string"
+              },
+              "title": "Measure Names",
+              "type": "array"
             },
             "gemeente_name": {
               "title": "Gemeente Name",
@@ -1554,6 +1602,30 @@
               ],
               "default": null,
               "title": "Quantitative Unit"
+            },
+            "valid_until": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Last day the rule or subsidy applies, when known",
+              "title": "Valid Until"
+            },
+            "validity": {
+              "default": "unknown",
+              "description": "valid: valid_until is today or later; expired: it has passed; unknown: the source gives no end date. Do not present an unknown subsidy as open: check the source",
+              "enum": [
+                "valid",
+                "expired",
+                "unknown"
+              ],
+              "title": "Validity",
+              "type": "string"
             }
           },
           "required": [

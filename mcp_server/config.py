@@ -85,6 +85,9 @@ class McpSettings:
 
     # Premium tool gating (true: premium tools need mcp:tools:premium or an API Pro key)
     premium_gating_enabled: bool = _flag("MCP_PREMIUM_GATING", "true")
+    # Map MCP App on get_latest_readings (readings on a PDOK base map in hosts that support
+    # MCP Apps). Built and tested, off until it is decided to ship it.
+    map_app_enabled: bool = _flag("MCP_MAP_APP_ENABLED", "false")
 
     # Stripe (optional — empty keys disable payment endpoints)
     stripe_secret_key: str = os.getenv("STRIPE_SECRET_KEY", "")

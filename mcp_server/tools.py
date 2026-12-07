@@ -323,6 +323,9 @@ async def get_latest_readings(
     return ReadingsResult(
         readings=readings,
         count=len(readings),
+        center_lat=lat,
+        center_lon=lon,
+        radius_km=radius_km,
         truncated=len(rows) >= FROST_MAX_TOP,
     )
 

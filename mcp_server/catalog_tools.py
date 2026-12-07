@@ -5,8 +5,9 @@ Each tool queries Supabase via PostgREST and returns structured results.
 
 from __future__ import annotations
 
+import datetime
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -313,6 +314,16 @@ async def get_measure_detail(
     )
 
 
+def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
+    if not valid_until:
+        return "unknown"
+    try:
+        end = datetime.date.fromisoformat(str(valid_until)[:10])
+    except ValueError:
+        return "unknown"
+    return "valid" if end >= today else "expired"
+
+
 async def get_policy_requirements(
     client: SupabaseReadClient,
     gemeente_code_or_name: str,
@@ -356,11 +367,11 @@ async def get_policy_requirements(
         gemeente_code = best["gemeente_code"]
         gemeente_name = best.get("gemeente_name") or query
 
+    # "*": columns added later (valid_until, from deploy/supabase/migrations/mcp_04) show up
+    # without a code change, and the query keeps working before that migration runs.
+    # Rows marked excluded never reach us: RLS hides them from anon (mcp_05).
     params: dict[str, str] = {
-        "select": "requirement_type,requirement_text,gemeente_name,"
-                  "document_title,document_date,source_url,"
-                  "subsidy_amount,subsidy_unit,quantitative_value,quantitative_unit,"
-                  "bgi_measures(name,slug)",
+        "select": "*,bgi_measures(name,slug)",
         "gemeente_code": f"eq.{gemeente_code}",
         "order": "requirement_type,document_date.desc",
         "limit": str(limit + 1),  # one more than asked: tells whether there are more
@@ -383,11 +394,24 @@ async def get_policy_requirements(
     truncated = len(rows) > limit
     rows = rows[:limit]
 
-    requirements = [
-        PolicyRequirement(
+    # One rule linked to several measures comes back once per measure: show it once,
+    # with every measure it covers (issue #51).
+    today = datetime.date.today()
+    grouped: dict[tuple[Any, ...], PolicyRequirement] = {}
+    for r in rows:
+        measure = (r.get("bgi_measures") or {}).get("name")
+        key = (r.get("requirement_type"), r.get("requirement_text"), r.get("document_title"),
+               r.get("document_date"), r.get("source_url"))
+        if key in grouped:
+            if measure and measure not in grouped[key].measure_names:
+                grouped[key].measure_names.append(measure)
+            continue
+        valid_until = r.get("valid_until")
+        grouped[key] = PolicyRequirement(
             requirement_type=r["requirement_type"],
             requirement_text=r["requirement_text"],
-            measure_name=(r.get("bgi_measures") or {}).get("name"),
+            measure_name=measure,
+            measure_names=[measure] if measure else [],
             gemeente_name=r.get("gemeente_name", gemeente_name),
             document_title=r["document_title"],
             document_date=r.get("document_date"),
@@ -396,9 +420,10 @@ async def get_policy_requirements(
             subsidy_unit=r.get("subsidy_unit"),
             quantitative_value=r.get("quantitative_value"),
             quantitative_unit=r.get("quantitative_unit"),
+            valid_until=valid_until,
+            validity=_validity(valid_until, today),
         )
-        for r in rows
-    ]
+    requirements = list(grouped.values())
 
     return PolicyResult(
         gemeente_code=gemeente_code,
