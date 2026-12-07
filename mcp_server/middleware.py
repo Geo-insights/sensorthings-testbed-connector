@@ -250,6 +250,16 @@ class McpAccessMiddleware:
             }, {"WWW-Authenticate": www_authenticate(caller.failure)})
             return
 
+        if scope.get("method") == "GET":
+            # Stateless: there is no session, so a standalone SSE stream (GET) could never
+            # carry a message. The SDK would hold it open anyway, one idle connection per
+            # client; the spec allows 405 instead, and clients then use POST only.
+            await _send_json(send, 405, {
+                "error": "method_not_allowed",
+                "message": "This server is stateless and has no server-to-client stream; use POST.",
+            }, {"Allow": "POST"})
+            return
+
         state = scope.setdefault("state", {})
         state[STATE_CALLER] = caller
         state[STATE_CLIENT_IP] = ip
