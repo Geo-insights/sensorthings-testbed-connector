@@ -38,8 +38,9 @@ def test_parameters_resource_registered():
 @pytest.mark.asyncio
 async def test_sources_resource_returns_json():
     """protects=sources resource output shape; fails_when=not valid JSON array"""
-    from mcp_server.server import sources_resource
+    from mcp_server.server import clear_caches, sources_resource
 
+    clear_caches()  # list_sources is cached per process; another test may have filled it
     mock_client = AsyncMock()
     mock_client.get_things.return_value = {"value": [], "@iot.count": 1}
     mock_client.get_datastreams.return_value = {"value": [], "@iot.count": 3}

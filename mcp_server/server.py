@@ -48,6 +48,7 @@ from mcp_server.auth import (
     JwtVerifier,
     require_scope,
 )
+from mcp_server.cache import TTLCache
 from mcp_server.catalog_schemas import (
     CompareResult,
     ContextSummary,
@@ -182,8 +183,44 @@ def _get_client() -> FrostReadClient:
 def _get_supabase() -> SupabaseReadClient:
     global _supabase_client
     if _supabase_client is None:
-        _supabase_client = SupabaseReadClient()
+        _supabase_client = SupabaseReadClient(cache_ttl=settings.cache_catalog_seconds)
     return _supabase_client
+
+
+# -- Cached sensor overviews ---------------------------------------------------------
+#
+# list_sources and get_data_freshness cost FROST two queries per source and answer the
+# same for every caller, so one result serves every caller for a while. /freshness (no
+# login) reads the same cache, so it cannot be used to make FROST work.
+
+_results = TTLCache(max_entries=16)
+
+
+def _ttl(full: float, partial: bool) -> float:
+    return min(full, settings.cache_partial_seconds) if partial else full
+
+
+async def cached_sources() -> SourcesResult:
+    return await _results.get_or_load(  # type: ignore[no-any-return]
+        "list_sources",
+        lambda r: _ttl(settings.cache_sources_seconds, any(not s.available for s in r.sources)),
+        lambda: tool_impls.list_sources(_get_client()),
+    )
+
+
+async def cached_freshness() -> FreshnessResult:
+    return await _results.get_or_load(  # type: ignore[no-any-return]
+        "get_data_freshness",
+        lambda r: _ttl(settings.cache_freshness_seconds, any(e.status == "unreachable" for e in r.sources)),
+        lambda: tool_impls.get_data_freshness(_get_client()),
+    )
+
+
+def clear_caches() -> None:
+    """Forget every cached upstream result (tests; after a data fix)."""
+    _results.clear()
+    if _supabase_client is not None:
+        _supabase_client.cache.clear()
 
 
 def _get_key_resolver() -> ApiKeyResolver:
@@ -316,7 +353,7 @@ def _error_code(exc: ToolError) -> str | None:
 )
 async def sources_resource() -> str:
     """Read handler for the sources resource."""
-    result = await tool_impls.list_sources(_get_client())
+    result = await cached_sources()
     return json.dumps(result.model_dump())
 
 
@@ -352,8 +389,7 @@ async def list_sources(ctx: Context | None = None) -> SourcesResult:
 
     Typical workflow: list_sources, then get_parameters, then get_latest_readings.
     """
-    return await _run("list_sources", ctx, lambda: tool_impls.list_sources(_get_client()),
-                      classify_frost_error)
+    return await _run("list_sources", ctx, cached_sources, classify_frost_error)
 
 
 @mcp.tool(
@@ -415,8 +451,7 @@ async def get_data_freshness(ctx: Context | None = None) -> FreshnessResult:
 
     Use it when readings come back empty or old, or to check source health.
     """
-    return await _run("get_data_freshness", ctx, lambda: tool_impls.get_data_freshness(_get_client()),
-                      classify_frost_error)
+    return await _run("get_data_freshness", ctx, cached_freshness, classify_frost_error)
 
 
 # -- BGI Catalog Tools (Supabase-backed) ------------------------------------
@@ -646,6 +681,10 @@ def build_app() -> Starlette:
     """
     starlette_app = mcp.streamable_http_app(
         host="0.0.0.0",
+        # Stateless: every request stands alone, with no session to keep. Any replica can
+        # answer any request, a restart loses nothing, and there is no session table to
+        # fill. None of the tools needs server-to-client messages mid-call.
+        stateless_http=True,
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=ALLOWED_HOSTS,

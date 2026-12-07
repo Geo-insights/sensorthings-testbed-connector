@@ -30,10 +30,21 @@ class McpSettings:
     source_timeout_seconds: float = float(os.getenv("MCP_SOURCE_TIMEOUT_SECONDS", "5"))
     # Budget for one tools/call from start to finish, upstream calls included.
     tool_timeout_seconds: float = float(os.getenv("MCP_TOOL_TIMEOUT_SECONDS", "25"))
+    # A source's own breaker (list_sources / get_data_freshness): opened by this many
+    # consecutive slow or failed queries for that source, for this long.
+    source_breaker_threshold: int = int(os.getenv("MCP_SOURCE_BREAKER_THRESHOLD", "3"))
+    source_breaker_cooldown_seconds: float = float(os.getenv("MCP_SOURCE_BREAKER_COOLDOWN_SECONDS", "120"))
+    # In-process caches (0 turns one off). Catalog: BGI catalog reads from Supabase.
+    # Sources: list_sources counts. Freshness: get_data_freshness (statuses are by the
+    # hour, so a minute old is fine). A result with an unreachable source is kept for
+    # cache_partial_seconds only, so a recovered source shows up soon.
+    cache_catalog_seconds: float = float(os.getenv("MCP_CACHE_CATALOG_SECONDS", "600"))
+    cache_sources_seconds: float = float(os.getenv("MCP_CACHE_SOURCES_SECONDS", "300"))
+    cache_freshness_seconds: float = float(os.getenv("MCP_CACHE_FRESHNESS_SECONDS", "60"))
+    cache_partial_seconds: float = float(os.getenv("MCP_CACHE_PARTIAL_SECONDS", "15"))
     # Direct connection to the FROST PostgreSQL database for server-side
     # queries that bypass the STA HTTP API. On the FROST server itself,
     # use localhost: postgresql://sensorthings:pass@localhost:5432/sensorthings
-    frost_db_url: str = os.getenv("FROST_DB_URL", "")
 
     rate_limit_rpm: int = int(os.getenv("MCP_RATE_LIMIT_RPM", "100"))
     rate_limit_authenticated_rpm: int = int(

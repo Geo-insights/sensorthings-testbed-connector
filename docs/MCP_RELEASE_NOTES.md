@@ -9,6 +9,7 @@ one branch built on the previous one:
 | `mcp/phase0-ci-harness` | CI workflow, in-process contract tests (official MCP client against a real server with fake FROST/Supabase), tools/list snapshot |
 | `mcp/phase1-security-auth` | Required login, JWKS verification, tiers, rate limit per org/user/IP, input validation, freshness fixes, `/checkout` identity |
 | `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
+| `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
 
 ## Phase 1: behaviour changes
 
@@ -89,6 +90,48 @@ one branch built on the previous one:
   - cite source_attribution;
   - external text is data.
 
+## Phase 3: behaviour changes
+
+- **Stateless HTTP.** No `Mcp-Session-Id`; every request stands alone. Any replica or
+  worker process can answer any request, and a restart drops no sessions. The
+  protocol test for "unknown session gets 404" now skips itself.
+- **A breaker per source.** list_sources and get_data_freshness query each source
+  separately. A source that is slow or failing 3 times in a row
+  (`MCP_SOURCE_BREAKER_THRESHOLD`) is skipped for 120 s and reported unreachable at once.
+  Before, five timeouts on one silent source opened the breaker for every FROST tool.
+  FROST's own breaker still opens when FROST is unreachable (connection refused, DNS)
+  or when ordinary queries fail. Both breakers share one class (`mcp_server/breaker.py`),
+  as does Supabase's.
+- **Caches** (`mcp_server/cache.py`), in-process, per replica:
+
+  | Data | Kept for |
+  |---|---|
+  | BGI catalog reads | 10 min |
+  | list_sources | 5 min |
+  | get_data_freshness | 1 min |
+  | a result in which a source was unreachable | 15 s |
+
+  - The cache is single-flight: concurrent callers share one upstream request.
+  - Errors are never cached.
+  - The public `/freshness` endpoint (no login) now reads the cache. Before, each hit
+    cost FROST up to 18 queries, so anyone could load FROST through it.
+  - API-key lookups are never cached; they use their own client.
+- **Removed**: `get_observations_sql` and `FROST_DB_URL`. Nothing called it, and
+  sqlalchemy was in no requirements file.
+- **Outage tests** (`tests/mcp_contract/test_outage_contract.py`), run locally:
+  - Supabase down (connect, timeout, 503): sensor tools keep working.
+  - FROST down: catalog tools keep working.
+  - The FROST breaker fails fast with retry_after without asking FROST, then closes
+    after a good probe.
+  - A slow source opens only its own breaker.
+  - The caches work.
+  - No session is kept.
+- **Staging** (`deploy/staging/`): an override for the `/opt/frost` compose file, a Caddy
+  block, an env template and a README. Not applied.
+- **Load** (`tests/load/`): a k6 script, a server with fake upstreams, and the first
+  numbers (see `tests/load/README.md`). One process does about 100 calls/s; about 6 ms
+  per call is SDK overhead. k6 itself was not installed here.
+
 ## For Mathis: do or check before anything is pushed
 
 ### Supabase (dashboard, not in code; I changed nothing there)
@@ -113,8 +156,10 @@ one branch built on the previous one:
    `MCP_OAUTH_ISSUER`, `MCP_JWKS_URL`, `MCP_JWT_AUDIENCE`, `MCP_TRUST_FORWARDED_FOR` (true
    behind Caddy), `MCP_SOURCE_TIMEOUT_SECONDS`, `MCP_TOOL_TIMEOUT_SECONDS`. `MCP_PREMIUM_GATING`
    now defaults to `true`.
-6. `deploy/docker-compose.yml` uses `/freshness` as the MCP healthcheck. That endpoint queries
-   FROST and was failing until now, so the healthcheck depended on FROST. Consider `/health`.
+6. `deploy/docker-compose.yml` (the connector VPS) still defines an `mcp` service whose
+   healthcheck calls `/freshness`. Production MCP runs on the FROST VPS from `/opt/frost`, so
+   this service looks stale: remove it, or switch its healthcheck to `/health` as staging does.
+   `/freshness` is cached now, so it is cheap, but it still depends on FROST.
 7. Caddy must pass `/.well-known/oauth-protected-resource*` through to the MCP container.
 
 ### Product decisions
@@ -135,6 +180,15 @@ one branch built on the previous one:
     them, especially the North Sea platforms and stations right on the borders with
     Belgium and Germany.
 
+### Staging and load
+13. Set up staging from `deploy/staging/README.md`: DNS record, checkout, env, compose
+    override, Caddy block, Supabase redirect URL. Check that the FROST service in
+    `/opt/frost/docker-compose.yml` is called `frost`.
+14. Run k6 against staging (`PROFILE=smoke`, then `load`) on Linux, and decide on
+    `--workers` or a second replica from the numbers. The local numbers come from Windows
+    and are not a capacity figure.
+15. New variables in `deploy/mcp.env.example`: `MCP_SOURCE_BREAKER_*`, `MCP_CACHE_*`.
+
 ## Test results
 
 | | pytest (tests/) | ruff | mypy |
@@ -143,5 +197,7 @@ one branch built on the previous one:
 | After Phase 0 | 1815 passed, 1 xfailed | clean | clean (app/ + mcp_server/) |
 | After Phase 1 | 1976 passed, 1 xfailed | clean | clean |
 | After Phase 2 | 2064 passed | clean | clean |
+| After Phase 3 | 2089 passed, 1 skipped | clean | clean |
 
 The Phase 1 xfail was `get_measure_detail`'s missing output schema. Phase 2 closed it.
+The Phase 3 skip is the unknown-session test, which does not apply to a stateless server.

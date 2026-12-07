@@ -77,6 +77,7 @@ def install_fakes() -> tuple[mcp_fakes.FakeUpstream, mcp_fakes.FakeUpstream]:
     frost, supabase = mcp_fakes.make_frost(), mcp_fakes.make_supabase()
     server._frost_client = FrostReadClient(base_url=mcp_fakes.FROST_BASE, transport=frost.transport())
     server._supabase_client = SupabaseReadClient(url=mcp_fakes.SUPABASE_URL, anon_key="anon",
+                                                 cache_ttl=server.settings.cache_catalog_seconds,
                                                  transport=supabase.transport())
     server._jwt_verifier = JwtVerifier(issuer=mcp_fakes.ISSUER, jwks_url=mcp_fakes.JWKS_URL,
                                        audiences=["authenticated"], hs256_secret="",
@@ -132,6 +133,7 @@ def reset_breakers() -> None:
     for client in (server._frost_client, server._supabase_client):
         if client is not None and hasattr(client, "reset_breaker"):
             client.reset_breaker()
+    server.clear_caches()  # a cached result from one test must not answer the next
 
 
 @pytest.fixture
