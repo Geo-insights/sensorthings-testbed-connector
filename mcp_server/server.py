@@ -40,12 +40,14 @@ from mcp_server import tools as tool_impls
 from mcp_server.apps import READ_ONLY_ANNOTATIONS, READINGS_MAP_URI, apps
 from mcp_server.auth import (
     ANONYMOUS,
+    INVALID,
     SCOPE_FREE,
     SCOPE_PREMIUM,
     ApiKeyResolver,
     AuthContext,
     Authenticator,
     JwtVerifier,
+    check_dev_auth_config,
     require_scope,
 )
 from mcp_server.cache import TTLCache
@@ -279,7 +281,9 @@ async def _resolve_caller(ctx: Any) -> tuple[AuthContext, str, str]:
     except (AttributeError, ValueError):
         headers = None
     if headers:
-        return await _get_authenticator().authenticate(headers), "", ""
+        caller = await _get_authenticator().authenticate(headers)
+        # A dev token counts only where the middleware saw a local client; here it did not.
+        return (INVALID if caller.auth_method == "dev" else caller), "", ""
     if request is None:
         return LOCAL_CALLER, "", ""
     return ANONYMOUS, "", ""
@@ -681,6 +685,10 @@ def build_app() -> Starlette:
     A function so tests can build a fresh app: each app owns a session manager, and a
     session manager can be started only once.
     """
+    # Refuse to start with the dev login on anywhere but localhost.
+    check_dev_auth_config()
+    if settings.dev_auth_secret:
+        logger.warning("MCP_DEV_AUTH_SECRET is set: local test tokens are accepted from this machine")
     starlette_app = mcp.streamable_http_app(
         host="0.0.0.0",
         # Stateless: every request stands alone, with no session to keep. Any replica can

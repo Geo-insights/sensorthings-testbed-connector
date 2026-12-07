@@ -163,7 +163,8 @@ async def create_checkout_endpoint(request: Request) -> JSONResponse:
             status_code=503,
             headers={"Retry-After": "30"},
         )
-    if not caller.authenticated or not caller.user_id:
+    # A local test token never buys anything.
+    if not caller.authenticated or not caller.user_id or caller.auth_method == "dev":
         return JSONResponse(
             {"error": "invalid_token", "message": "The access token is not valid"},
             status_code=401,

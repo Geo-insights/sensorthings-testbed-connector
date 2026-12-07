@@ -25,7 +25,14 @@ from typing import Any
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from mcp_server.auth import FAIL_INVALID, SCOPE_FREE, AuthContext, Authenticator
+from mcp_server.auth import (
+    FAIL_INVALID,
+    INVALID,
+    SCOPE_FREE,
+    AuthContext,
+    Authenticator,
+    is_local_request,
+)
 from mcp_server.config import settings
 
 logger = logging.getLogger(__name__)
@@ -208,6 +215,10 @@ class McpAccessMiddleware:
         headers = Headers(scope=scope)
         ip = client_ip(scope, headers)
         caller = await self._authenticator().authenticate(headers)
+        if caller.auth_method == "dev":
+            client = scope.get("client")
+            if not is_local_request(str(client[0]) if client else None, headers):
+                caller = INVALID
 
         bucket = caller.rate_limit_key or f"ip:{ip}"
         rpm = self._limiter.rpm_for(authenticated=caller.authenticated) if self._limiter.enabled else 0

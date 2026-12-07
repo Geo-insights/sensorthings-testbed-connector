@@ -83,6 +83,12 @@ class McpSettings:
     supabase_anon_key: str = os.getenv("SUPABASE_ANON_KEY", "")
     supabase_service_role_key: str = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
 
+    # Local development login, never for production. Signs the test tokens that
+    # scripts/mcp_dev_token.py mints. Empty (the default): off. The server refuses to start
+    # with it set unless MCP_RESOURCE_URL is on localhost, and a dev token counts only on a
+    # request from this machine (mcp_server.auth, "Local development login").
+    dev_auth_secret: str = os.getenv("MCP_DEV_AUTH_SECRET", "")
+
     # Premium tool gating (true: premium tools need mcp:tools:premium or an API Pro key)
     premium_gating_enabled: bool = _flag("MCP_PREMIUM_GATING", "true")
     # Map MCP App on get_latest_readings (readings on a PDOK base map in hosts that support

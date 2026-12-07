@@ -225,6 +225,12 @@ one branch built on the previous one:
 20. **Map App**: decide whether to ship it. Shipping means setting `MCP_MAP_APP_ENABLED=true`
     and accepting PDOK as an image origin in the CSP. Look at it in a host that renders MCP Apps first.
 
+21. **Dev login** (`mcp/local-dev-login`): `MCP_DEV_AUTH_SECRET` must never be set on a
+    server. It refuses to start when the secret is set and `MCP_RESOURCE_URL` is not on
+    localhost, and dev tokens count only from loopback without proxy headers. Review
+    `mcp_server/auth.py` ("Local development login"). How to test locally:
+    `docs/MCP_LOCAL_TESTING.md`.
+
 ## Test results
 
 | | pytest (tests/) | ruff | mypy |
@@ -235,6 +241,7 @@ one branch built on the previous one:
 | After Phase 2 | 2064 passed | clean | clean |
 | After Phase 3 | 2089 passed, 1 skipped | clean | clean |
 | After Phase 4 | 2112 passed, 1 skipped | clean | clean |
+| After dev login | 2146 passed, 1 skipped | clean | clean |
 
 The Phase 1 xfail was `get_measure_detail`'s missing output schema. Phase 2 closed it.
 The Phase 3 skip is the unknown-session test, which does not apply to a stateless server.

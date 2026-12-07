@@ -28,6 +28,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import jwt
@@ -58,7 +59,7 @@ class AuthContext:
     scopes: frozenset[str] = field(default_factory=frozenset)
     # Set when the caller used an organization API key.
     org_id: str | None = None
-    auth_method: str = "anon"  # "anon", "jwt" or "api_key"
+    auth_method: str = "anon"  # "anon", "jwt", "api_key" or "dev" (local test token)
     # OAuth client that obtained the token (claude.ai, ...), when the token names one.
     client_id: str | None = None
     failure: str | None = FAIL_MISSING
@@ -84,6 +85,80 @@ class AuthContext:
 ANONYMOUS = AuthContext()
 INVALID = AuthContext(failure=FAIL_INVALID)
 UNAVAILABLE = AuthContext(failure=FAIL_UNAVAILABLE)
+
+
+# -- Local development login (never in production) ---------------------------------
+#
+# While Supabase's OAuth server is off, a local run has no way to get a token. With
+# MCP_DEV_AUTH_SECRET set, the server also accepts HS256 tokens that
+# scripts/mcp_dev_token.py signs with that secret, under an issuer of their own. Locks:
+#
+# 1. ``check_dev_auth_config``: the server refuses to start when the secret is set and
+#    MCP_RESOURCE_URL is not on localhost (production's is https://mcp.geo-insights.nl/mcp),
+#    or when the secret is shorter than 32 characters.
+# 2. ``is_local_request``: a dev token counts only on a request from a loopback address,
+#    with a localhost Host header and no proxy headers. Behind Caddy that never holds.
+# 3. Only the access middleware sees the client address, so every other path that checks
+#    a token (/checkout, in-process calls) treats a dev token as invalid.
+#
+# The secret lives in your shell or an untracked .env; nothing in the repository holds one.
+
+DEV_ISSUER = "urn:geo-insights:mcp:local-dev"
+DEV_SECRET_MIN_LENGTH = 32
+LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+_LOOPBACK_CLIENTS = frozenset({"127.0.0.1", "::1"})
+_PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-host")
+
+
+class DevAuthConfigError(RuntimeError):
+    """MCP_DEV_AUTH_SECRET is set where the dev login must not run."""
+
+
+def check_dev_auth_config(secret: str | None = None, resource_url: str | None = None) -> None:
+    """Raise ``DevAuthConfigError`` when the dev login is on outside a local run."""
+    secret = settings.dev_auth_secret if secret is None else secret
+    resource_url = settings.resource_url if resource_url is None else resource_url
+    if not secret:
+        return
+    host = urlparse(resource_url).hostname or ""
+    if host not in LOCAL_HOSTNAMES:
+        raise DevAuthConfigError(
+            f"MCP_DEV_AUTH_SECRET is set, but MCP_RESOURCE_URL ({resource_url}) is not on localhost. "
+            "The dev login is for local runs only: unset MCP_DEV_AUTH_SECRET."
+        )
+    if len(secret) < DEV_SECRET_MIN_LENGTH:
+        raise DevAuthConfigError(
+            f"MCP_DEV_AUTH_SECRET must be at least {DEV_SECRET_MIN_LENGTH} characters. "
+            "Make one with: python scripts/mcp_dev_token.py --new-secret"
+        )
+
+
+def is_local_request(client_host: str | None, headers: Mapping[str, str]) -> bool:
+    """True for a request from this machine, straight to the server (no proxy in between)."""
+    if client_host not in _LOOPBACK_CLIENTS:
+        return False
+    if any(headers.get(h) for h in _PROXY_HEADERS):
+        return False
+    hostname = urlparse(f"//{headers.get('host', '')}").hostname or ""
+    return hostname in LOCAL_HOSTNAMES
+
+
+def _context_from_claims(payload: dict[str, Any], auth_method: str) -> AuthContext:
+    app_metadata = payload.get("app_metadata") or {}
+    raw_scopes = app_metadata.get("mcp_scopes") if isinstance(app_metadata, dict) else None
+    scopes = {SCOPE_FREE}
+    if isinstance(raw_scopes, list):
+        scopes |= {s for s in raw_scopes if s in (SCOPE_FREE, SCOPE_PREMIUM)}
+    return AuthContext(
+        authenticated=True,
+        user_id=str(payload["sub"]),
+        email=payload.get("email"),
+        role=str(payload.get("role", "authenticated")),
+        scopes=frozenset(scopes),
+        auth_method=auth_method,
+        client_id=payload.get("client_id"),
+        failure=None,
+    )
 
 
 def require_scope(ctx: AuthContext, scope: str) -> None:
@@ -130,6 +205,14 @@ ASYMMETRIC_ALGS = frozenset({"RS256", "RS384", "RS512", "PS256", "ES256", "ES384
 _LEEWAY_SECONDS = 30
 
 
+def _unverified_issuer(token: str) -> str | None:
+    try:
+        iss = jwt.decode(token, options={"verify_signature": False}).get("iss")
+    except jwt.PyJWTError:
+        return None
+    return iss if isinstance(iss, str) else None
+
+
 class JwtVerifier:
     """Checks Supabase-issued access tokens: signature, exp, iss, aud.
 
@@ -147,6 +230,7 @@ class JwtVerifier:
         jwks_url: str | None = None,
         audiences: list[str] | None = None,
         hs256_secret: str | None = None,
+        dev_secret: str | None = None,
         jwks_ttl: float = 600.0,
         refresh_interval: float = 60.0,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -156,6 +240,7 @@ class JwtVerifier:
         self.jwks_url = jwks_url if jwks_url is not None else settings.jwks_url
         self.audiences = audiences if audiences is not None else settings.jwt_audiences
         self._hs256 = hs256_secret if hs256_secret is not None else settings.supabase_jwt_secret
+        self._dev_secret = dev_secret if dev_secret is not None else settings.dev_auth_secret
         self._ttl = jwks_ttl
         self._refresh_interval = refresh_interval
         self._clock = clock
@@ -194,6 +279,8 @@ class JwtVerifier:
         except jwt.PyJWTError:
             return INVALID
         alg = header.get("alg")
+        if alg == "HS256" and self._dev_secret and _unverified_issuer(token) == DEV_ISSUER:
+            return self._verify_dev(token)
         key: Any
         if alg == "HS256":
             if not self._hs256:
@@ -228,21 +315,24 @@ class JwtVerifier:
             logger.debug("Token rejected: %s", exc)
             return INVALID
 
-        app_metadata = payload.get("app_metadata") or {}
-        raw_scopes = app_metadata.get("mcp_scopes") if isinstance(app_metadata, dict) else None
-        scopes = {SCOPE_FREE}
-        if isinstance(raw_scopes, list):
-            scopes |= {s for s in raw_scopes if s in (SCOPE_FREE, SCOPE_PREMIUM)}
-        return AuthContext(
-            authenticated=True,
-            user_id=str(payload["sub"]),
-            email=payload.get("email"),
-            role=str(payload.get("role", "authenticated")),
-            scopes=frozenset(scopes),
-            auth_method="jwt",
-            client_id=payload.get("client_id"),
-            failure=None,
-        )
+        return _context_from_claims(payload, "jwt")
+
+    def _verify_dev(self, token: str) -> AuthContext:
+        """A local test token (see "Local development login"). Where it counts is the caller's job."""
+        try:
+            payload: dict[str, Any] = jwt.decode(
+                token,
+                self._dev_secret,
+                algorithms=["HS256"],
+                audience=self.audiences,
+                issuer=DEV_ISSUER,
+                leeway=_LEEWAY_SECONDS,
+                options={"require": ["exp", "iss", "aud", "sub"]},
+            )
+        except jwt.PyJWTError as exc:
+            logger.debug("Dev token rejected: %s", exc)
+            return INVALID
+        return _context_from_claims(payload, "dev")
 
     async def aclose(self) -> None:
         await self._client.aclose()
