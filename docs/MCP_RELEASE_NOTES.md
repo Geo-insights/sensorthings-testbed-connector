@@ -1,0 +1,102 @@
+# MCP server: release notes and pre-push checklist
+
+Work from the MCP release checklist (7 Dec 2026), done on local branches only. Nothing
+here has been pushed, deployed or run against Supabase, FROST or the VPS. Each phase is
+one branch built on the previous one:
+
+| Branch | Contents |
+|---|---|
+| `mcp/phase0-ci-harness` | CI workflow, in-process contract tests (official MCP client against a real server with fake FROST/Supabase), tools/list snapshot |
+| `mcp/phase1-security-auth` | Required login, JWKS verification, tiers, rate limit per org/user/IP, input validation, freshness fixes, `/checkout` identity |
+
+## Phase 1: behaviour changes
+
+- **`/mcp` requires a login.** Without a credential it answers `401` with
+  `WWW-Authenticate: Bearer resource_metadata="https://mcp.geo-insights.nl/.well-known/oauth-protected-resource/mcp"`.
+  The metadata (RFC 9728) is served at `/.well-known/oauth-protected-resource` and
+  `/.well-known/oauth-protected-resource/mcp`. It names Supabase (`<SUPABASE_URL>/auth/v1`) as the
+  authorization server. Accepted credentials:
+  - `Authorization: Bearer <Supabase access token>`. The token's signature is checked against the
+    project's JWKS, along with `iss`, `aud` (default `authenticated`), `exp` and `sub`. HS256 is
+    accepted only while `SUPABASE_JWT_SECRET` is set.
+  - `X-API-Key: <organization key>`. When both are sent, the key wins.
+  - When the login cannot be checked (JWKS or the key lookup is down), the answer is `503`, not `401`.
+- **Tiers** (`MCP_PREMIUM_GATING=true` is now the default):
+  - Free account: list_sources, get_parameters, get_data_freshness, search_bgi_measures,
+    get_measure_detail, get_latest_readings, get_context_summary, lookup_municipality, compare_measures.
+  - Premium: rank_measures, get_policy_requirements, get_readings_history. These need the
+    `mcp:tools:premium` scope (from `app_metadata.mcp_scopes`) or an API key whose organization is on Pro.
+  - A free caller gets the error `premium_required`, which names the upgrade path.
+- **Rate limit** per organization (API key), else per user (token), else per IP (before login).
+  The limit answers `429` with `Retry-After`. The IP comes from `X-Forwarded-For` only when
+  `MCP_TRUST_FORWARDED_FOR=true`.
+- **Input validation** (`mcp_server/validation.py`, audit table at the top of the file):
+  - Every free-text argument that reaches PostgREST or OData is checked against an enum or a
+    pattern, or quoted.
+  - A measure reference that is neither a UUID nor a known slug gives `measure_not_found`;
+    previously it caused a PostgREST 400.
+  - An unknown `policy_profile` gives an error; previously it silently fell back to Balanced.
+- **Freshness**:
+  - `list_sources` and `get_data_freshness` query all sources in parallel, with
+    `MCP_SOURCE_TIMEOUT_SECONDS` per source.
+  - The freshness query only looks back 24 h. A silent source no longer makes FROST walk its
+    whole observation index.
+  - A source that does not answer is reported as `unreachable` / `available: false` instead of
+    failing the whole call.
+  - `/freshness` (HTTP) was broken (it could not serialize the result) and works again.
+- **Attribution fix**: the source keys used for licences did not match the keys the tools use
+  (`knmi` vs `knmi_weather` and others), so CC-BY attribution was missing for KNMI, BRO and Kafka.
+- **`/checkout`** takes the user from the verified bearer token, no longer from the request
+  body. The pricing page sends the token.
+- **Whole-call budget**: every tool runs under `MCP_TOOL_TIMEOUT_SECONDS`; past it the caller
+  gets a retryable timeout error.
+
+## For Mathis: do or check before anything is pushed
+
+### Supabase (dashboard, not in code; I changed nothing there)
+1. Enable the **OAuth 2.1 server** and **dynamic client registration**. Add the redirect URIs of
+   the clients we support (claude.ai, ChatGPT, MCP Inspector on localhost) and the consent page.
+   Until this is on, only API keys and tokens copied from a logged-in session work.
+2. Issue a token through that OAuth flow and check its claims:
+   - `iss` = `<SUPABASE_URL>/auth/v1`?
+   - `aud`: is it `authenticated` or the resource URL? If it is the resource URL, set `MCP_JWT_AUDIENCE`.
+   - Does `app_metadata.mcp_scopes` reach the token? Premium users need `mcp:tools:premium` there.
+3. Check that the project signs with asymmetric keys (JWKS at `/auth/v1/.well-known/jwks.json`
+   lists keys). If it still uses the legacy secret, `SUPABASE_JWT_SECRET` must stay set.
+4. Check the enums in `mcp_server/validation.py` against the database. The values come from
+   the tool docstrings, not from the schema:
+   ```sql
+   select distinct category from bgi_measures;
+   select name from policy_profiles;
+   ```
+
+### Deploy (env and proxy; none of it applied)
+5. New variables in `deploy/mcp.env.example`: `MCP_REQUIRE_AUTH`, `MCP_RESOURCE_URL`,
+   `MCP_OAUTH_ISSUER`, `MCP_JWKS_URL`, `MCP_JWT_AUDIENCE`, `MCP_TRUST_FORWARDED_FOR` (true
+   behind Caddy), `MCP_SOURCE_TIMEOUT_SECONDS`, `MCP_TOOL_TIMEOUT_SECONDS`. `MCP_PREMIUM_GATING`
+   now defaults to `true`.
+6. `deploy/docker-compose.yml` uses `/freshness` as the MCP healthcheck. That endpoint queries
+   FROST and was failing until now, so the healthcheck depended on FROST. Consider `/health`.
+7. Caddy must pass `/.well-known/oauth-protected-resource*` through to the MCP container.
+
+### Product decisions
+8. **Registry and Glama**: a required login means directory crawlers get a 401. `server.json`
+   still says "No auth". Update the listing text, and check whether Glama accepts an OAuth-only server.
+9. Existing users of the anonymous endpoint lose access on deploy. Announce it?
+
+### Repository
+10. Run **gitleaks** over the full history. I could not download it here; CI runs it. A grep
+    found only test placeholders.
+11. `pytest` is in the production `requirements.txt` (pre-existing). Move it to
+    `requirements-dev.txt`?
+
+## Test results
+
+| | pytest (tests/) | ruff | mypy |
+|---|---|---|---|
+| Baseline (main, before Phase 0) | 1786 passed | clean | clean (app/) |
+| After Phase 0 | 1815 passed, 1 xfailed | clean | clean (app/ + mcp_server/) |
+| After Phase 1 | 1976 passed, 1 xfailed | clean | clean |
+
+The xfail is `get_measure_detail`'s output schema. It returns a JSON string, so it has no
+structured output; Phase 2 fixes it, and the strict xfail will then flag that it passes.

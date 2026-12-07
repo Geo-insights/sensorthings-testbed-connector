@@ -20,7 +20,7 @@ async def freshness_endpoint(request: Request) -> JSONResponse:
     client = _get_client()
     try:
         data = await get_data_freshness(client)
-        return JSONResponse({"sources": data, "status": "ok"})
+        return JSONResponse({"sources": data.model_dump()["sources"], "status": "ok"})
     except CircuitOpen:
         return JSONResponse(
             {"status": "error", "message": "FROST circuit breaker is open"},

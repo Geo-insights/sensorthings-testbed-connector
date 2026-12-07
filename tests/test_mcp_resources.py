@@ -41,22 +41,17 @@ async def test_sources_resource_returns_json():
     from mcp_server.server import sources_resource
 
     mock_client = AsyncMock()
-    mock_client.get_things.return_value = {"value": [
-        {"name": "Station A", "properties": {"source": "knmi"},
-         "Locations": [{"location": {"coordinates": [4.5, 52.0]}}],
-         "Datastreams@iot.count": 3},
-    ]}
+    mock_client.get_things.return_value = {"value": [], "@iot.count": 1}
+    mock_client.get_datastreams.return_value = {"value": [], "@iot.count": 3}
 
     with patch("mcp_server.server._get_client", return_value=mock_client):
         result = await sources_resource()
 
     parsed = json.loads(result)
     assert isinstance(parsed, dict)
-    assert "sources" in parsed
-    assert len(parsed["sources"]) == 1
-    assert parsed["sources"][0]["name"] == "knmi"
-    assert parsed["sources"][0]["station_count"] == 1
-    assert "source_attribution" in parsed["sources"][0]
+    knmi = next(s for s in parsed["sources"] if s["name"] == "knmi_weather")
+    assert (knmi["station_count"], knmi["datastream_count"]) == (1, 3)
+    assert "KNMI" in knmi["source_attribution"]
 
 
 @pytest.mark.asyncio

@@ -70,6 +70,11 @@ class FrostReadClient:
         # Half-open: allow one attempt
         logger.info("Circuit breaker half-open, allowing probe request")
 
+    def reset_breaker(self) -> None:
+        """Close the breaker (tests; an operator could expose it later)."""
+        self._cb_failures = 0
+        self._cb_open_since = None
+
     def _record_success(self) -> None:
         if self._cb_failures > 0:
             logger.info("FROST probe succeeded, closing circuit breaker")
@@ -155,8 +160,11 @@ class FrostReadClient:
         filter_: str | None = None,
         orderby: str | None = None,
         count: bool = False,
+        select: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, str] = {"$top": str(top), "$skip": str(skip)}
+        if select:
+            params["$select"] = select
         if expand:
             params["$expand"] = expand
         if filter_:

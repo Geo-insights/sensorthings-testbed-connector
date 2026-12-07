@@ -6,6 +6,8 @@ with source attribution for CC-BY compliance.
 
 from __future__ import annotations
 
+import asyncio
+import datetime
 import json
 import logging
 import math
@@ -15,6 +17,7 @@ import httpx
 from mcp.server.mcpserver.exceptions import ToolError
 
 from app.sta.canonical import CanonicalDatastream, DatastreamMeta, resolve
+from mcp_server.config import settings
 from mcp_server.errors import invalid_coordinates, invalid_parameter
 from mcp_server.frost_client import CircuitOpen, FrostReadClient
 from mcp_server.schemas import (
@@ -30,29 +33,14 @@ from mcp_server.schemas import (
     SourcesResult,
     StationHistory,
 )
+from mcp_server.sources import SOURCES, SourceMeta
+from mcp_server.sources import attribution as source_attribution
 
 logger = logging.getLogger(__name__)
 
-# Source attribution for CC-BY compliance (included in every response)
-_ATTRIBUTION = {
-    "knmi": "Data: KNMI (Royal Netherlands Meteorological Institute), CC-BY 4.0",
-    "luchtmeetnet": "Data: RIVM/Luchtmeetnet, CC-BY 4.0",
-    "samen_meten": "Data: RIVM Samen Meten, CC-BY 4.0",
-    "bro": "Data: BRO (Basisregistratie Ondergrond), CC-BY 4.0",
-    "sensor_community": "Data: Sensor.Community, ODbL",
-    "meet_je_stad": "Data: Meet je Stad, CC-BY-SA 4.0",
-    "tgv": "Data: TGV (Testbed Geoconnected Vitality)",
-    "bridge": "Data: Bridge sensors",
-    "ohnics": "Data: Ohnics",
-    "levellog": "Data: Levellog",
-}
-
-_DEFAULT_ATTRIBUTION = "Data: Geo-Insights (geo-insights.nl), various CC-BY sources"
-
-
 def _get_attribution(source_name: str) -> str:
-    key = source_name.lower().replace(" ", "_").replace("-", "_")
-    return _ATTRIBUTION.get(key, _DEFAULT_ATTRIBUTION)
+    """Licence attribution for a source (CC-BY compliance: included in every reading)."""
+    return source_attribution(source_name)
 
 
 # -- Spatial query helpers ----------------------------------------------------
@@ -163,36 +151,57 @@ def _nearest_first(dist_km: float | None) -> float:
 _THING_EXPAND = "Thing($select=name,properties;$expand=Locations($select=location))"
 
 
+async def _per_source(fn: Any) -> list[tuple[SourceMeta, Any]]:
+    """Run ``fn(meta)`` for every source in parallel, each within the per-source budget.
+
+    Returns (source, result or exception) pairs, in source order. A source that runs
+    out of time yields a TimeoutError; its request is cancelled, which does not count
+    against the FROST circuit breaker.
+    """
+    async def bounded(meta: SourceMeta) -> Any:
+        return await asyncio.wait_for(fn(meta), timeout=settings.source_timeout_seconds)
+
+    results = await asyncio.gather(*(bounded(m) for m in SOURCES), return_exceptions=True)
+    return list(zip(SOURCES, results, strict=True))
+
+
+def _raise_if_all_failed(pairs: list[tuple[SourceMeta, Any]]) -> None:
+    """Every source failed: the data source as a whole is down, so fail the call."""
+    errors = [r for _, r in pairs if isinstance(r, BaseException)]
+    if pairs and len(errors) == len(pairs):
+        circuit = next((e for e in errors if isinstance(e, CircuitOpen)), None)
+        raise circuit or errors[0]
+
+
 async def list_sources(client: FrostReadClient) -> SourcesResult:
-    """List all environmental data sources with station counts."""
-    # Group Things by their source property
-    sources: dict[str, dict[str, Any]] = {}
-    try:
-        things_data = await client.get_things(
-            top=1000,
-            expand="Locations,Datastreams($count=true;$top=0)",
-        )
-    except (httpx.HTTPError, Exception) as exc:
-        logger.error("FROST query failed for list_sources: %s: %s", type(exc).__name__, exc)
-        raise
+    """Every known source with its station and datastream counts.
 
-    for thing in things_data.get("value", []):
-        props = thing.get("properties", {})
-        source = props.get("source", "unknown")
-        if source not in sources:
-            sources[source] = {
-                "name": source,
-                "station_count": 0,
-                "datastream_count": 0,
-                "source_attribution": _get_attribution(source),
-            }
-        sources[source]["station_count"] += 1
-        ds_count = thing.get("Datastreams@iot.count", 0)
-        sources[source]["datastream_count"] += ds_count
+    Counted per source with ``$count`` (two light queries each, in parallel). The old
+    version grouped the first 1000 Things, so any source past them was missing.
+    """
+    async def counts(meta: SourceMeta) -> tuple[int, int]:
+        flt = f"properties/source eq {_odata_string(meta.key)}"
+        things = await client.get_things(top=0, filter_=flt, count=True)
+        datastreams = await client.get_datastreams(top=0, filter_=f"Thing/{flt}", count=True)
+        return int(things.get("@iot.count", 0)), int(datastreams.get("@iot.count", 0))
 
-    return SourcesResult(
-        sources=[SourceInfo(**s) for s in sources.values()]
-    )
+    pairs = await _per_source(counts)
+    _raise_if_all_failed(pairs)
+    sources: list[SourceInfo] = []
+    for meta, result in pairs:
+        if isinstance(result, BaseException):
+            logger.warning("list_sources: %s failed: %s", meta.key, type(result).__name__)
+            sources.append(SourceInfo(name=meta.key, display_name=meta.display_name, station_count=None,
+                                      datastream_count=None, source_attribution=meta.attribution,
+                                      available=False, error=_error_name(result)))
+        else:
+            sources.append(SourceInfo(name=meta.key, display_name=meta.display_name, station_count=result[0],
+                                      datastream_count=result[1], source_attribution=meta.attribution))
+    return SourcesResult(sources=sources)
+
+
+def _error_name(exc: BaseException) -> str:
+    return "timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else type(exc).__name__
 
 
 async def get_parameters() -> ParametersResult:
@@ -320,7 +329,6 @@ async def get_readings_history(
     limit: int = 100,
 ) -> HistoryResult:
     """Get historical environmental readings near a location over a time range."""
-    import datetime
 
     # Validate coordinates
     if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
@@ -476,90 +484,67 @@ async def get_readings_history(
     )
 
 
+FRESH_SECONDS = 3600
+STALE_SECONDS = 86400
+_STATUS_ORDER = {"fresh": 0, "stale": 1, "offline": 2, "no_data": 3, "unreachable": 4}
+
+
+def _parse_phenomenon_time(value: str) -> datetime.datetime:
+    start = value.split("/")[0]
+    if start.endswith("Z"):
+        start = start[:-1] + "+00:00"
+    parsed = datetime.datetime.fromisoformat(start)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.UTC)
+
+
 async def get_data_freshness(client: FrostReadClient) -> FreshnessResult:
-    """Check data freshness per source.
+    """Latest observation per source, all sources in parallel, each within its budget.
 
-    Never fails entirely — marks individual sources as "unreachable" if the
-    FROST query times out, so callers always get a usable response.
+    The query looks back 24 hours only. Unbounded, "latest observation of this source"
+    makes FROST walk the observation index backwards until it finds one: instant for a
+    live source, but for a source that stopped sending it reads the whole table (30 s+
+    for sensor_community, 2026-12-04). With the bound an empty answer comes back fast and
+    means exactly what "offline" means: nothing in the last 24 hours.
     """
-    import datetime
-
     now = datetime.datetime.now(datetime.UTC)
+    since = (now - datetime.timedelta(seconds=STALE_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Step 1: Get all Things (lightweight, no $expand on Observations)
-    try:
-        things_data = await client.get_things(top=1000)
-    except CircuitOpen:
-        raise
-    except (httpx.HTTPError, Exception) as exc:
-        logger.error("FROST query failed for get_data_freshness (Things): %s: %s", type(exc).__name__, exc)
-        raise
+    async def latest(meta: SourceMeta) -> tuple[str | None, bool]:
+        """(latest phenomenonTime within 24 h or None, whether the source has any Things)."""
+        flt = f"Datastream/Thing/properties/source eq {_odata_string(meta.key)}"
+        obs = await client.get_observations(top=1, orderby="phenomenonTime desc",
+                                            filter_=f"{flt} and phenomenonTime ge {since}",
+                                            select="phenomenonTime")
+        rows = obs.get("value", [])
+        if rows and rows[0].get("phenomenonTime"):
+            return str(rows[0]["phenomenonTime"]), True
+        things = await client.get_things(top=0, count=True,
+                                         filter_=f"properties/source eq {_odata_string(meta.key)}")
+        return None, int(things.get("@iot.count", 0)) > 0
 
-    # Group things by source
-    sources: dict[str, list[int]] = {}
-    for thing in things_data.get("value", []):
-        source = thing.get("properties", {}).get("source", "unknown")
-        thing_id = thing.get("@iot.id")
-        if thing_id is not None:
-            sources.setdefault(source, []).append(thing_id)
+    pairs = await _per_source(latest)
+    _raise_if_all_failed(pairs)
 
-    # Step 2: For each source, query ONE latest observation (much lighter)
     entries: list[FreshnessEntry] = []
-    for source, _thing_ids in sorted(sources.items()):
-        attribution = _get_attribution(source)
-        try:
-            # Get the single most recent observation across all datastreams for this source
-            obs_data = await client.get_observations(
-                top=1,
-                orderby="phenomenonTime desc",
-                filter_=f"Datastream/Thing/properties/source eq '{source}'",
-            )
-            observations = obs_data.get("value", [])
-            if observations:
-                obs_time_str = observations[0].get("phenomenonTime", "")
-                if obs_time_str:
-                    obs_time_str_clean = obs_time_str.split("/")[0]
-                    if obs_time_str_clean.endswith("Z"):
-                        obs_time_str_clean = obs_time_str_clean[:-1] + "+00:00"
-                    obs_time = datetime.datetime.fromisoformat(obs_time_str_clean)
-                    if obs_time.tzinfo is None:
-                        obs_time = obs_time.replace(tzinfo=datetime.UTC)
-                    age = int((now - obs_time).total_seconds())
-                    if age < 3600:
-                        status = "fresh"
-                    elif age < 86400:
-                        status = "stale"
-                    else:
-                        status = "offline"
-                    entries.append(FreshnessEntry(
-                        source=source,
-                        source_attribution=attribution,
-                        latest_observation=obs_time_str,
-                        age_seconds=age,
-                        status=status,
-                    ))
-                else:
-                    entries.append(FreshnessEntry(
-                        source=source,
-                        source_attribution=attribution,
-                        status="no_data",
-                    ))
-            else:
-                entries.append(FreshnessEntry(
-                    source=source,
-                    source_attribution=attribution,
-                    status="no_data",
-                ))
-        except (httpx.HTTPError, Exception) as exc:
-            logger.warning("FROST query failed for source %s freshness: %s: %s", source, type(exc).__name__, exc)
-            entries.append(FreshnessEntry(
-                source=source,
-                source_attribution=attribution,
-                status="unreachable",
-                error=type(exc).__name__,
-            ))
+    for meta, result in pairs:
+        if isinstance(result, BaseException):
+            logger.warning("Freshness query for %s failed: %s", meta.key, _error_name(result))
+            entries.append(FreshnessEntry(source=meta.key, source_attribution=meta.attribution,
+                                          status="unreachable", error=_error_name(result)))
+            continue
+        when, has_things = result
+        if when is None:
+            entries.append(FreshnessEntry(source=meta.key, source_attribution=meta.attribution,
+                                          status="offline" if has_things else "no_data"))
+            continue
+        age = max(0, int((now - _parse_phenomenon_time(when)).total_seconds()))
+        entries.append(FreshnessEntry(
+            source=meta.key,
+            source_attribution=meta.attribution,
+            latest_observation=when,
+            age_seconds=age,
+            status="fresh" if age < FRESH_SECONDS else "stale",
+        ))
 
-    # Sort: fresh first, then stale, then offline, then unreachable
-    status_order = {"fresh": 0, "stale": 1, "offline": 2, "no_data": 3, "unreachable": 4}
-    entries.sort(key=lambda x: (status_order.get(x.status, 5), x.age_seconds or 999999))
+    entries.sort(key=lambda x: (_STATUS_ORDER.get(x.status, 5), x.age_seconds if x.age_seconds is not None else 10**9))
     return FreshnessResult(sources=entries)

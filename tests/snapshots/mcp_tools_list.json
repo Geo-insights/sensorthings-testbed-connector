@@ -420,7 +420,7 @@
   {
     "name": "get_data_freshness",
     "title": "Check Data Freshness",
-    "description": "Check how fresh the data is for each of the 10 sources.\n\n    Returns sources with latest_observation timestamp, age_seconds, and a\n    status classification: \"fresh\" (<1h), \"stale\" (<24h), \"offline\" (>24h),\n    or \"unreachable\" (query failed for that source).\n\n    Use this to verify data availability before querying readings, or to\n    monitor source health. Individual source failures are reported per-source\n    (status: \"unreachable\") rather than failing the entire call.\n\n    This is also the server's health check — if this tool works, the server\n    is operational.\n    ",
+    "description": "Check how fresh the data is for each source.\n\n    Returns sources with latest_observation timestamp, age_seconds, and a\n    status classification: \"fresh\" (<1h), \"stale\" (<24h), \"offline\" (nothing\n    in the last 24h), \"no_data\" (no stations) or \"unreachable\" (query failed\n    or timed out for that source).\n\n    Use this to verify data availability before querying readings, or to\n    monitor source health. Individual source failures are reported per-source\n    (status: \"unreachable\") rather than failing the entire call.\n\n    This is also the server's health check — if this tool works, the server\n    is operational.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -463,7 +463,7 @@
               "title": "Age Seconds"
             },
             "status": {
-              "description": "One of: fresh (<1h), stale (<24h), offline (>24h), no_data, unreachable",
+              "description": "One of: fresh (latest reading <1h old), stale (<24h), offline (nothing in the last 24h), no_data (no stations), unreachable (query failed or timed out)",
               "title": "Status",
               "type": "string"
             },
@@ -806,7 +806,7 @@
   {
     "name": "get_policy_requirements",
     "title": "Get Municipality Policy Requirements",
-    "description": "Get BGI policy requirements for a Dutch municipality.\n\n    Extracted from Officiele Bekendmakingen (official government publications).\n    Shows what's required, recommended, or subsidized per gemeente.\n\n    Args:\n        gemeente_code_or_name: CBS code (e.g. \"GM0599\") or municipality name\n                              (e.g. \"Rotterdam\"). A name is matched against the\n                              municipalities that have requirements on record.\n        measure_slug: Optional — filter to one measure's requirements\n\n    Returns requirements grouped by type (subsidy, regulation, obligation)\n    with document titles, dates, amounts, and source URLs.\n    ",
+    "description": "Get BGI policy requirements for a Dutch municipality.\n\n    Extracted from Officiele Bekendmakingen (official government publications).\n    Shows what's required, recommended, or subsidized per gemeente.\n\n    Args:\n        gemeente_code_or_name: CBS code (e.g. \"GM0599\") or municipality name\n                              (e.g. \"Rotterdam\"). A name is matched against the\n                              municipalities that have requirements on record.\n        measure_slug: Optional — filter to one measure's requirements\n\n    Returns requirements grouped by type (subsidy, regulation, obligation)\n    with document titles, dates, amounts, and source URLs.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -999,7 +999,7 @@
   {
     "name": "get_readings_history",
     "title": "Get Historical Readings",
-    "description": "Get historical environmental readings near a location over a time range.\n\n    Use this for trend analysis, comparisons, and time-series queries.\n    Unlike get_latest_readings (which returns only the most recent value),\n    this returns multiple observations per station within the time window.\n\n    Args:\n        lat: Latitude in WGS84 (e.g. 51.92 for Rotterdam)\n        lon: Longitude in WGS84 (e.g. 4.47 for Rotterdam)\n        parameter: Parameter name or alias (required — e.g. \"temperature\",\n                   \"pm25\", \"no2\"). Use get_parameters() for valid names.\n        start: Start of time range in ISO 8601 (e.g. \"2026-11-01T00:00:00Z\")\n        end: End of time range in ISO 8601 (default: now)\n        radius_km: Search radius in kilometers (greater than 0, at most 50; default 10)\n        limit: Maximum readings per station (at least 1; default 100, capped at 1000)\n\n    Returns up to 100 stations, nearest first, each with distance_km and a\n    time-ordered array of readings, plus parameter info and the actual time\n    range covered. end must be after start; the window is at most 30 days.\n\n    Hosts that support MCP Apps render this as an interactive chart; other\n    clients receive the same structured result as plain data.\n\n    Invalid coordinates, radius, limit, unrecognized parameters, or unparseable\n    dates return a structured error. Data source errors carry \"retryable\": if\n    false (query_rejected), retrying will not help.\n    ",
+    "description": "Get historical environmental readings near a location over a time range.\n\n    Use this for trend analysis, comparisons, and time-series queries.\n    Unlike get_latest_readings (which returns only the most recent value),\n    this returns multiple observations per station within the time window.\n\n    Args:\n        lat: Latitude in WGS84 (e.g. 51.92 for Rotterdam)\n        lon: Longitude in WGS84 (e.g. 4.47 for Rotterdam)\n        parameter: Parameter name or alias (required — e.g. \"temperature\",\n                   \"pm25\", \"no2\"). Use get_parameters() for valid names.\n        start: Start of time range in ISO 8601 (e.g. \"2026-11-01T00:00:00Z\")\n        end: End of time range in ISO 8601 (default: now)\n        radius_km: Search radius in kilometers (greater than 0, at most 50; default 10)\n        limit: Maximum readings per station (at least 1; default 100, capped at 1000)\n\n    Returns up to 100 stations, nearest first, each with distance_km and a\n    time-ordered array of readings, plus parameter info and the actual time\n    range covered. end must be after start; the window is at most 30 days.\n\n    Hosts that support MCP Apps render this as an interactive chart; other\n    clients receive the same structured result as plain data.\n\n    Invalid coordinates, radius, limit, unrecognized parameters, or unparseable\n    dates return a structured error. Data source errors carry \"retryable\": if\n    false (query_rejected), retrying will not help.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1213,7 +1213,7 @@
   {
     "name": "list_sources",
     "title": "List Environmental Data Sources",
-    "description": "List all environmental data sources with station counts and geographic coverage.\n\n    Call this first to discover which data sources are available and how many\n    stations each one has. Returns sources with name, station_count,\n    datastream_count, and source_attribution (CC-BY license info).\n\n    Sources include KNMI (weather), Luchtmeetnet (air quality), BRO\n    (groundwater), Samen Meten (citizen science), Sensor.Community, and more.\n\n    Typical workflow: list_sources → get_parameters → get_latest_readings.\n\n    On error, returns a structured error with cause (timeout, circuit_breaker_open,\n    connection_failed) and retry_after_seconds.\n    ",
+    "description": "List all environmental data sources with station counts and geographic coverage.\n\n    Call this first to discover which data sources are available and how many\n    stations each one has. Returns sources with name, station_count,\n    datastream_count, and source_attribution (CC-BY license info).\n\n    Sources include KNMI (weather), Luchtmeetnet (air quality), BRO\n    (groundwater), Samen Meten (citizen science), Sensor.Community, and more.\n\n    Typical workflow: list_sources → get_parameters → get_latest_readings.\n\n    A source that cannot be counted right now is listed with available=false.\n    On error, returns a structured error with cause (timeout, circuit_breaker_open,\n    connection_failed) and retry_after_seconds.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -1224,24 +1224,63 @@
         "SourceInfo": {
           "properties": {
             "name": {
+              "description": "Source key, as in the 'source' field of readings",
               "title": "Name",
               "type": "string"
             },
+            "display_name": {
+              "title": "Display Name",
+              "type": "string"
+            },
             "station_count": {
-              "title": "Station Count",
-              "type": "integer"
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Stations (FROST Things); null when the source could not be counted",
+              "title": "Station Count"
             },
             "datastream_count": {
-              "title": "Datastream Count",
-              "type": "integer"
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Datastream Count"
             },
             "source_attribution": {
               "title": "Source Attribution",
               "type": "string"
+            },
+            "available": {
+              "default": true,
+              "description": "False when this source could not be queried just now",
+              "title": "Available",
+              "type": "boolean"
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Error"
             }
           },
           "required": [
             "name",
+            "display_name",
             "station_count",
             "datastream_count",
             "source_attribution"
@@ -1393,7 +1432,7 @@
   {
     "name": "rank_measures",
     "title": "Rank BGI Measures for Municipality",
-    "description": "Rank BGI measures for a municipality using policy-weighted scoring.\n\n    Combines goal alignment, cost-effectiveness, and maintenance into a\n    single ranked list. Use different policy profiles to see how priorities\n    change the ranking.\n\n    Args:\n        gemeente_code: CBS municipality code (e.g. \"GM0599\" for Rotterdam).\n                      Use lookup_municipality to find codes.\n        goal: Optional boost for a specific goal (flood, heat, drought,\n              biodiversity, social, economic)\n        policy_profile: Scoring profile — one of: Balanced, Flood-focused,\n                       Heat-focused, Drought-focused, Biodiversity-first,\n                       Cost-efficient (default: Balanced)\n        limit: Max results (default 10, max 50)\n\n    Premium tool — requires mcp:tools:premium scope when premium gating is\n    enabled (MCP_PREMIUM_GATING=true).\n    ",
+    "description": "Rank BGI measures for a municipality using policy-weighted scoring.\n\n    Combines goal alignment, cost-effectiveness, and maintenance into a\n    single ranked list. Use different policy profiles to see how priorities\n    change the ranking.\n\n    Args:\n        gemeente_code: CBS municipality code (e.g. \"GM0599\" for Rotterdam).\n                      Use lookup_municipality to find codes.\n        goal: Optional boost for a specific goal (flood, heat, drought,\n              biodiversity, social, economic)\n        policy_profile: Scoring profile — one of: Balanced, Flood-focused,\n                       Heat-focused, Drought-focused, Biodiversity-first,\n                       Cost-efficient (default: Balanced)\n        limit: Max results (default 10, max 50)\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {

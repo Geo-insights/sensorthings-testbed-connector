@@ -230,7 +230,13 @@ async def test_lookup_municipality_with_no_match_is_an_empty_list():
 async def test_rank_measures_resolves_the_code_through_the_catalog_function():
     client = AsyncMock()
     client.rpc.return_value = [{"cbs_code": "GM0599", "name": "Rotterdam"}]
-    client.get.return_value = []
+
+    async def get(table: str, **kwargs):  # type: ignore[no-untyped-def]
+        if table == "policy_profiles":
+            return [{"id": 1, "name": "Balanced", "policy_weights": [{"goal": "flood", "weight": 1}]}]
+        return []
+
+    client.get.side_effect = get
     result = await catalog_tools.rank_measures(client, " gm0599 ")
     assert client.rpc.call_args.args == ("mcp_find_municipalities",)
     assert client.rpc.call_args.kwargs["params"]["p_code"] == "GM0599"
@@ -251,7 +257,7 @@ async def test_rank_measures_unknown_code_is_not_found():
 async def test_rank_measures_blank_code_is_an_error_not_the_first_municipality():
     """fails_when=a blank code reaches the function, which then matches every municipality."""
     client = AsyncMock()
-    with pytest.raises(ToolError, match="invalid_input"):
+    with pytest.raises(ToolError, match="invalid_gemeente_code"):
         await catalog_tools.rank_measures(client, "   ")
     client.rpc.assert_not_called()
 

@@ -4,8 +4,10 @@ Two HTTP endpoints mounted alongside the MCP server:
 
 - ``POST /webhook/stripe`` — receives Stripe events (checkout completed,
   subscription deleted) and updates Supabase user scopes accordingly.
-- ``POST /checkout`` — creates a Stripe Checkout session and returns the URL.
-  Expects JSON body ``{"user_id": "...", "email": "..."}``.
+- ``POST /checkout`` — creates a Stripe Checkout session for the logged-in user and
+  returns the URL. The user comes from the ``Authorization: Bearer`` access token, never
+  from the request body: before 2026-12-07 anyone could start a checkout for any
+  ``user_id``.
 
 Both endpoints are only mounted when ``STRIPE_SECRET_KEY`` is set.
 """
@@ -130,16 +132,15 @@ async def _handle_subscription_deleted(subscription: dict) -> None:  # type: ign
 
 
 async def create_checkout_endpoint(request: Request) -> JSONResponse:
-    """Create a Stripe Checkout session and return the URL.
+    """Create a Stripe Checkout session for the logged-in user and return the URL.
 
-    Expects JSON body::
-
-        {"user_id": "supabase-uuid", "email": "user@example.com"}
-
-    Returns::
+    Needs ``Authorization: Bearer <Supabase access token>``; the Supabase user id and
+    e-mail address are taken from the verified token. Returns::
 
         {"checkout_url": "https://checkout.stripe.com/..."}
     """
+    from mcp_server.auth import extract_bearer
+
     _init_stripe()
 
     if not settings.stripe_price_id:
@@ -148,21 +149,27 @@ async def create_checkout_endpoint(request: Request) -> JSONResponse:
             status_code=503,
         )
 
-    try:
-        body = await request.json()
-    except Exception:
+    token = extract_bearer(request.headers.get("authorization", ""))
+    if token is None:
         return JSONResponse(
-            {"error": "invalid_body", "message": "Expected JSON with user_id and email"},
-            status_code=400,
+            {"error": "unauthorized", "message": "Log in first: send your access token as 'Authorization: Bearer'"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
         )
-
-    user_id = body.get("user_id")
-    email = body.get("email")
-    if not user_id:
+    caller = await request.app.state.authenticator_factory().jwt.verify(token)
+    if caller.auth_unavailable:
         return JSONResponse(
-            {"error": "missing_user_id", "message": "user_id is required"},
-            status_code=400,
+            {"error": "auth_unavailable", "message": "Your login could not be checked right now; retry shortly"},
+            status_code=503,
+            headers={"Retry-After": "30"},
         )
+    if not caller.authenticated or not caller.user_id:
+        return JSONResponse(
+            {"error": "invalid_token", "message": "The access token is not valid"},
+            status_code=401,
+            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+        )
+    user_id, email = caller.user_id, caller.email
 
     try:
         session = stripe.checkout.Session.create(

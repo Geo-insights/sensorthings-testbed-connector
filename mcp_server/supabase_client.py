@@ -64,6 +64,11 @@ class SupabaseReadClient:
             )
         logger.info("Supabase circuit breaker half-open, allowing probe request")
 
+    def reset_breaker(self) -> None:
+        """Close the breaker (tests; an operator could expose it later)."""
+        self._cb_failures = 0
+        self._cb_open_since = None
+
     def _record_success(self) -> None:
         if self._cb_failures > 0:
             logger.info("Supabase probe succeeded, closing circuit breaker")

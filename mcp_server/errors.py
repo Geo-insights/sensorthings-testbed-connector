@@ -76,7 +76,8 @@ def classify_frost_error(exc: Exception) -> dict[str, Any]:
             retry_after_seconds=60,
             cause="circuit_breaker_open (data source had repeated failures, backing off)",
         )
-    if isinstance(exc, httpx.ReadTimeout):
+    if isinstance(exc, (httpx.ReadTimeout, TimeoutError)):
+        # TimeoutError: the tool's own time budget ran out (MCP_TOOL_TIMEOUT_SECONDS).
         return sensor_data_unavailable(
             retry_after_seconds=30,
             cause="timeout (data source query took too long)",
@@ -132,7 +133,7 @@ def classify_supabase_error(exc: Exception) -> dict[str, Any]:
     }
     if isinstance(exc, SupabaseCircuitOpen):
         return {**base, "cause": "circuit_breaker_open", "fix": "Retry after 60 seconds", "retry_after_seconds": 60}
-    if isinstance(exc, httpx.ReadTimeout):
+    if isinstance(exc, (httpx.ReadTimeout, TimeoutError)):
         return {**base, "cause": "timeout", "fix": "Retry after 30 seconds", "retry_after_seconds": 30}
     if isinstance(exc, httpx.ConnectTimeout):
         return {**base, "cause": "connection_timeout", "fix": "Retry after 60 seconds", "retry_after_seconds": 60}
