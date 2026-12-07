@@ -86,7 +86,8 @@ one with production values. I have not run this option.
 **URL:** `http://127.0.0.1:8030/mcp`. Also `/health`, `/freshness` and
 `/.well-known/oauth-protected-resource/mcp`.
 
-Tokens die when you restart with a new secret. Make new ones with the same commands.
+Tokens die when you restart with a new secret. A token is also bound to the
+`MCP_RESOURCE_URL` it was minted with (its `aud`), so mint tokens after setting that variable.
 
 **Check the refusal:**
 
@@ -155,16 +156,16 @@ date.
 | 2 | `Bearer junk` | Connect | **401**, header ends with `error="invalid_token"` |
 | 3 | FREE | List Tools | 12 tools |
 | 4 | FREE | `get_data_freshness` `{}` | luchtmeetnet and knmi_weather `fresh`, sensor_community `offline`, the other sources `no_data` |
-| 5 | FREE | `get_latest_readings` `{"lat":51.93,"lon":4.45,"radius_km":5}` | Readings nearest first, Rotterdam-Statenweg first, each with `source_attribution`; plus `center_lat`, `center_lon` and `radius_km` |
+| 5 | FREE | `get_latest_readings` `{"lat":51.93,"lon":4.45,"radius_km":5}` | Readings nearest first, Rotterdam-Statenweg first, each with `source_attribution` and `unit_display` (`µg/m³`); plus `center_lat`, `center_lon` and `radius_km` |
 | 6 | FREE | `get_latest_readings` `{"lat":4.45,"lon":51.93}` | Error `outside_coverage`, fix: "lat and lon look swapped: try lat=51.93, lon=4.45" |
 | 7 | FREE | `get_latest_readings` `{"lat":51.93,"lon":4.45,"radius_km":500}` | Error `invalid_radius`, "at most 50 km" |
 | 8 | FREE | `get_latest_readings` `{"lat":51.93,"lon":4.45,"parameter":"unobtainium"}` | Error `invalid_parameter` with `valid_values` |
-| 9 | FREE | `search_bgi_measures` `{"keyword":"green roof"}` | "Extensive green roof", slug `extensive-green-roof` |
+| 9 | FREE | `search_bgi_measures` `{"keyword":"green roof"}` | Only "Extensive green roof", slug `extensive-green-roof` |
 | 10 | FREE | `get_measure_detail` `{"measure_id_or_slug":"does-not-exist"}` | Error `measure_not_found` |
 | 11 | FREE | `compare_measures` `{"measure_slugs":["extensive-green-roof"]}` | Error `invalid_input`: a comparison needs 2 to 5 slugs |
 | 12 | FREE | `lookup_municipality` `{"name":"%"}` | Error `invalid_name` (no wildcards) |
 | 13 | FREE | `rank_measures` `{"gemeente_code":"GM0599","goal":"heat"}` | Error `premium_required`, with `required_scope: mcp:tools:premium` |
-| 14 | PREMIUM | the same call as 13 | A ranked list for Rotterdam, rank 1 "Extensive green roof" |
+| 14 | PREMIUM | the same call as 13 | A ranked list for Rotterdam, rank 1 "Extensive green roof", with `goal: "heat"` and `goal_boosted: true` |
 | 15 | PREMIUM | `get_policy_requirements` `{"gemeente_code_or_name":"Rotterdam"}` | A subsidy rule with `measure_names`, `valid_until` and `validity` |
 | 16 | PREMIUM | `get_readings_history` `{"lat":51.93,"lon":4.45,"parameter":"pm25","start":"<yesterday>T00:00:00Z"}` | Rotterdam-Statenweg with its readings in time order. With `start` 2026-10-01: error `time_window_too_large` |
 

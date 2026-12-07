@@ -156,15 +156,68 @@ one branch built on the previous one:
   `resourceDomains`. With the flag off, nothing changes in tools/list or resources/list.
 - **Dev dependency**: `pglast` (parses every SQL file in `tests/test_supabase_sql.py`).
 
+## Fixes after the first local test round (`mcp/local-dev-login`)
+
+- **GET /mcp returns 405.** The server is stateless and issues no `Mcp-Session-Id`, but the SDK
+  still held a GET (SSE) stream open that could never carry a message. The Streamable HTTP spec
+  allows 405 there, and clients then use POST only. The Inspector's "Session-based" label came
+  with that stream. `serve_fakes.py` and production build the same app (`build_app()`), so both
+  behave the same.
+- **Resources**: three are listed: `sensorthings://sources`, `sensorthings://parameters` and
+  `ui://geo-insights/history-chart.html`, the chart App of `get_readings_history` that existed
+  before this release. The map App is registered only with `MCP_MAP_APP_ENABLED=true`
+  (tested both ways).
+- **`rank_measures`** returns `goal` and `goal_boosted`. `goal_boosted` is false when the
+  profile has no weight for that goal, so the ranking is the profile's own.
+- **Display units**: readings carry `unit_display` (`°C`, `µg/m³`) next to `unit` (the UCUM code
+  `Cel`). It is built from `app/sta/canonical.py`, and the chart and map Apps use it.
+- **`data_completeness`** is a percentage (0–100), as production returns it. The schema says so,
+  and the fake now uses 88.8 / 72.5.
+- **Keyword search**: `search_bgi_measures` always sent the filter
+  (`or=(name.ilike…,name_nl.ilike…,description.ilike…)`). The fake Supabase ignored it, which
+  made "green roof" return the bioswale. The fake now applies it, with tests.
+- **Test warnings**: `test_get_things_builds_params` mocked `httpx.Response` as an AsyncMock,
+  so `json()` returned an un-awaited coroutine and the result was never checked. It is a
+  MagicMock now, and the test asserts the result. One test key was lengthened to stop a key
+  length warning.
+
+### Token audience
+
+Every Supabase access token of the project carries `aud: "authenticated"`, the platform web
+app's session tokens included. So the audience check proves only that the token comes from our
+Supabase project (`iss` + signature), is not expired, and names a user. It does not prove the
+token was issued for this MCP server. The MCP authorization spec asks servers to check that
+(RFC 8707 resource indicators).
+
+What limits the risk today: the server never forwards the token (upstream calls use its own
+keys), so a token lets its holder do only what that same user may do here anyway.
+
+- **Dev tokens: fixed in this PR.** `aud` is the server's own `MCP_RESOURCE_URL`. A token
+  minted for another URL, or with `authenticated`, is refused. Existing local tokens need to be
+  minted again.
+- **Supabase tokens: proposal, to do when OAuth goes live (item 2).**
+  1. If the OAuth server puts the resource in `aud` (clients send
+     `resource=https://mcp.geo-insights.nl/mcp`), set
+     `MCP_JWT_AUDIENCE=https://mcp.geo-insights.nl/mcp`. That is config only, and session
+     tokens from the web app stop working on /mcp, as they should.
+  2. If it cannot, require a `client_id` claim from an allowlist of registered MCP clients.
+     That needs a small code change (`MCP_ALLOWED_CLIENT_IDS`), not built yet.
+
+  Until then, accepting `authenticated` is a deliberate transition: with OAuth off, session
+  tokens are the only way to log in.
+
 ## For Mathis: do or check before anything is pushed
 
 ### Supabase (dashboard, not in code; I changed nothing there)
 1. Enable the **OAuth 2.1 server** and **dynamic client registration**. Add the redirect URIs of
    the clients we support (claude.ai, ChatGPT, MCP Inspector on localhost) and the consent page.
    Until this is on, only API keys and tokens copied from a logged-in session work.
+   **Confirmed blocker:** MCP Inspector v2.13 against our real Supabase stops at "Incompatible
+   auth server: does not support dynamic client registration".
 2. Issue a token through that OAuth flow and check its claims:
    - `iss` = `<SUPABASE_URL>/auth/v1`?
-   - `aud`: is it `authenticated` or the resource URL? If it is the resource URL, set `MCP_JWT_AUDIENCE`.
+   - `aud`: is it `authenticated` or the resource URL? See "Token audience" above: the goal is
+     `MCP_JWT_AUDIENCE=https://mcp.geo-insights.nl/mcp`.
    - Does `app_metadata.mcp_scopes` reach the token? Premium users need `mcp:tools:premium` there.
 3. Check that the project signs with asymmetric keys (JWKS at `/auth/v1/.well-known/jwks.json`
    lists keys). If it still uses the legacy secret, `SUPABASE_JWT_SECRET` must stay set.
@@ -231,6 +284,15 @@ one branch built on the previous one:
     `mcp_server/auth.py` ("Local development login"). How to test locally:
     `docs/MCP_LOCAL_TESTING.md`.
 
+### Round 2: local test with real data (read-only)
+22. Run the server locally against the real FROST and Supabase (`docs/MCP_LOCAL_TESTING.md`,
+    option B: FROST URL + anon key) and check:
+    - how fast `get_data_freshness` is (first call, and after the cache expires);
+    - the keyword search: "green roof" should not return unrelated measures;
+    - `data_completeness` is on the 0–100 scale;
+    - the status of sensor_community in `get_data_freshness`;
+    - `unit_display` for temperature readings.
+
 ## Test results
 
 | | pytest (tests/) | ruff | mypy |
@@ -242,6 +304,7 @@ one branch built on the previous one:
 | After Phase 3 | 2089 passed, 1 skipped | clean | clean |
 | After Phase 4 | 2112 passed, 1 skipped | clean | clean |
 | After dev login | 2146 passed, 1 skipped | clean | clean |
+| After review fixes | 2159 passed, 1 skipped | clean | clean |
 
 The Phase 1 xfail was `get_measure_detail`'s missing output schema. Phase 2 closed it.
 The Phase 3 skip is the unknown-session test, which does not apply to a stateless server.

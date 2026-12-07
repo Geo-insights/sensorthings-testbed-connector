@@ -81,7 +81,7 @@ def _forged(**overrides: Any) -> str:
     pytest.param(lambda: _forged(issuer="https://evil.example/auth/v1"), id="wrong-issuer"),
     pytest.param(lambda: _forged(kid="unknown-kid"), id="unknown-kid"),
     pytest.param(lambda: jwt.encode({"sub": "x", "aud": "authenticated", "iss": mcp_fakes.ISSUER,
-                                     "exp": 9_999_999_999}, "guess", algorithm="HS256"), id="hs256-no-secret"),
+                                     "exp": 9_999_999_999}, "a-guessed-secret-of-at-least-32-bytes", algorithm="HS256"), id="hs256-no-secret"),
     pytest.param(lambda: jwt.encode({"sub": "x", "aud": "authenticated", "iss": mcp_fakes.ISSUER,
                                      "exp": 9_999_999_999}, None, algorithm="none"), id="alg-none"),
     pytest.param(lambda: _forged()[:-8] + "AAAAAAAA", id="bad-signature"),

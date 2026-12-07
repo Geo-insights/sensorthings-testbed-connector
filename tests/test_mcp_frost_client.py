@@ -8,7 +8,7 @@ no_claim: real HTTP behavior (httpx mocked)
 from __future__ import annotations
 
 import time
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -101,14 +101,18 @@ def test_circuit_does_not_open_below_threshold(client: FrostReadClient):
 @pytest.mark.asyncio
 async def test_get_things_builds_params(client: FrostReadClient):
     """protects=OData param construction; fails_when=wrong params; no_claim=HTTP (mocked)"""
-    mock_response = AsyncMock()
-    mock_response.json.return_value = {"value": []}
-    mock_response.raise_for_status = lambda: None
+    # httpx.Response.json() and raise_for_status() are plain methods: a MagicMock, not an
+    # AsyncMock, or json() returns an un-awaited coroutine and the result goes unchecked.
+    mock_response = MagicMock()
+    mock_response.json.return_value = {"value": [], "@iot.count": 0}
 
-    with patch.object(client._client, "get", return_value=mock_response) as mock_get:
-        await client.get_things(top=10, count=True, filter_="name eq 'test'")
-        call_kwargs = mock_get.call_args
-        params = call_kwargs.kwargs.get("params", {})
+    with patch.object(client._client, "get", AsyncMock(return_value=mock_response)) as mock_get:
+        result = await client.get_things(top=10, count=True, filter_="name eq 'test'")
+        assert result == {"value": [], "@iot.count": 0}
+        mock_get.assert_awaited_once()
+        assert mock_get.call_args.args[0].endswith("/Things")
+        params = mock_get.call_args.kwargs.get("params", {})
         assert params["$top"] == "10"
+        assert params["$skip"] == "0"
         assert params["$count"] == "true"
         assert params["$filter"] == "name eq 'test'"
