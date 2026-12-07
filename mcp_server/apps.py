@@ -19,20 +19,15 @@ inside the iframe, and avoids pinning an external version.
 
 from __future__ import annotations
 
-import json
 import logging
-import time
 from pathlib import Path
 
-import httpx
 from mcp.server.apps import Apps
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.context import Context
 from mcp_types import ToolAnnotations
 
 from mcp_server import tools as tool_impls
 from mcp_server.errors import classify_frost_error
-from mcp_server.frost_client import CircuitOpen
-from mcp_server.middleware import request_logger
 from mcp_server.schemas import HistoryResult
 
 logger = logging.getLogger(__name__)
@@ -88,6 +83,7 @@ async def get_readings_history(
     end: str | None = None,
     radius_km: float = 10.0,
     limit: int = 100,
+    ctx: Context | None = None,
 ) -> HistoryResult:
     """Get historical environmental readings near a location over a time range.
 
@@ -115,21 +111,15 @@ async def get_readings_history(
     Invalid coordinates, radius, limit, unrecognized parameters, or unparseable
     dates return a structured error. Data source errors carry "retryable": if
     false (query_rejected), retrying will not help.
+
+    Premium tool: needs a premium account or an organization API key on API Pro.
     """
     # Imported at call time: ``server.py`` imports this module, so a top-level
     # import would be circular. Mirrors ``freshness.py``.
-    from mcp_server.server import _get_client
+    from mcp_server.server import _get_client, _run
 
-    start_t = time.monotonic()
-    try:
-        result = await tool_impls.get_readings_history(
-            _get_client(), lat, lon, parameter, start, end, radius_km, limit
-        )
-        request_logger.log("get_readings_history", int((time.monotonic() - start_t) * 1000), "", "", "ok")
-        return result
-    except ToolError:
-        request_logger.log("get_readings_history", int((time.monotonic() - start_t) * 1000), "", "", "validation_error")
-        raise
-    except (CircuitOpen, httpx.HTTPError, Exception) as exc:
-        request_logger.log("get_readings_history", int((time.monotonic() - start_t) * 1000), "", "", "error")
-        raise ToolError(json.dumps(classify_frost_error(exc))) from exc
+    return await _run(
+        "get_readings_history", ctx,
+        lambda: tool_impls.get_readings_history(_get_client(), lat, lon, parameter, start, end, radius_km, limit),
+        classify_frost_error,
+    )

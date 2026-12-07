@@ -1,4 +1,16 @@
-"""Rate limiting and request logging middleware for the MCP server."""
+"""Login, rate limiting and request logging around the MCP transport.
+
+``McpAccessMiddleware`` sits in front of /mcp. For every HTTP request there it:
+
+1. works out the caller (``Authenticator``: API key or access token),
+2. rate-limits per organization, else per user, else per client IP (429 + Retry-After),
+3. refuses a caller without a valid login: 401 with ``WWW-Authenticate`` pointing at the
+   protected resource metadata (RFC 9728), or 503 when the login could not be checked,
+4. leaves the caller and client IP in the ASGI scope's state, where tool handlers read
+   them (``caller_from_request``) for tier checks and the request log.
+
+Other paths (/health, /freshness, the metadata itself, the HTML pages) pass through.
+"""
 
 from __future__ import annotations
 
@@ -6,11 +18,21 @@ import json
 import logging
 import sys
 import time
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from typing import Any
 
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from mcp_server.auth import FAIL_INVALID, SCOPE_FREE, AuthContext, Authenticator
 from mcp_server.config import settings
 
 logger = logging.getLogger(__name__)
+
+STATE_CALLER = "mcp_caller"
+STATE_CLIENT_IP = "mcp_client_ip"
+STATE_USER_AGENT = "mcp_user_agent"
 
 # Known crawler/bot user-agent substrings
 _BOT_SIGNATURES = frozenset({
@@ -27,34 +49,26 @@ def is_crawler(user_agent: str) -> bool:
 
 
 class TokenBucketRateLimiter:
-    """IP-based token bucket rate limiter with tiered limits.
+    """Token buckets keyed by caller ("org:..", "user:..", "ip:..").
 
-    RPM=0 disables rate limiting (for local dev).
-    Authenticated callers get a separate (higher) bucket capacity.
+    Each bucket holds up to ``rpm`` tokens and refills at ``rpm`` per minute. RPM=0
+    disables limiting (local runs). The number of buckets is bounded (least recently
+    used goes first), so a flood of distinct IPs or keys cannot grow memory without limit.
     """
 
     def __init__(
         self,
         rpm: int = settings.rate_limit_rpm,
         authenticated_rpm: int = settings.rate_limit_authenticated_rpm,
+        *,
+        max_buckets: int = 50_000,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._rpm = rpm
         self._authenticated_rpm = authenticated_rpm
-        self._buckets: dict[str, dict[str, Any]] = {}
-
-    def _get_bucket(self, key: str, rpm: int) -> dict[str, Any]:
-        if key not in self._buckets:
-            self._buckets[key] = {
-                "tokens": float(rpm),
-                "last_refill": time.monotonic(),
-                "rpm": rpm,
-            }
-        bucket = self._buckets[key]
-        # If the tier changed (e.g. user authenticated mid-session), update
-        if bucket["rpm"] != rpm:
-            bucket["rpm"] = rpm
-            bucket["tokens"] = min(float(rpm), bucket["tokens"])
-        return bucket
+        self._max = max_buckets
+        self._clock = clock
+        self._buckets: OrderedDict[str, list[float]] = OrderedDict()  # key -> [tokens, last_refill, rpm]
 
     @property
     def enabled(self) -> bool:
@@ -64,39 +78,42 @@ class TokenBucketRateLimiter:
     def limit(self) -> int:
         return self._rpm
 
-    def check(self, ip: str, *, authenticated: bool = False) -> tuple[bool, int]:
-        """Check if the request is allowed.
+    def rpm_for(self, *, authenticated: bool) -> int:
+        """Requests per minute for a signed-in caller or one known only by IP."""
+        return self._authenticated_rpm if authenticated else self._rpm
 
-        Returns (allowed, retry_after_seconds).
-        """
+    def check_key(self, key: str, rpm: int) -> tuple[bool, int]:
+        """Take one token from ``key``'s bucket. Returns (allowed, retry_after_seconds)."""
+        if rpm <= 0:
+            return True, 0
+        now = self._clock()
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            bucket = [float(rpm), now, float(rpm)]
+            self._buckets[key] = bucket
+            while len(self._buckets) > self._max:
+                self._buckets.popitem(last=False)
+        else:
+            self._buckets.move_to_end(key)
+            if bucket[2] != rpm:  # tier changed (e.g. plan upgraded)
+                bucket[0] = min(float(rpm), bucket[0])
+                bucket[2] = float(rpm)
+        bucket[0] = min(float(rpm), bucket[0] + (now - bucket[1]) * (rpm / 60.0))
+        bucket[1] = now
+        if bucket[0] >= 0.999:
+            bucket[0] -= 1.0
+            return True, 0
+        return False, int((1.0 - bucket[0]) / (rpm / 60.0)) + 1
+
+    def check(self, ip: str, *, authenticated: bool = False) -> tuple[bool, int]:
+        """Per-IP check with the anonymous or authenticated limit (kept for callers by IP)."""
         if not self.enabled:
             return True, 0
-
-        rpm = self._authenticated_rpm if authenticated else self._rpm
-        # Authenticated callers get a separate bucket keyed by "auth:{ip}"
-        key = f"auth:{ip}" if authenticated else ip
-
-        now = time.monotonic()
-        bucket = self._get_bucket(key, rpm)
-
-        # Refill tokens based on elapsed time
-        elapsed = now - bucket["last_refill"]
-        tokens_to_add = elapsed * (rpm / 60.0)
-        bucket["tokens"] = min(float(rpm), bucket["tokens"] + tokens_to_add)
-        bucket["last_refill"] = now
-
-        if bucket["tokens"] >= 0.999:
-            bucket["tokens"] -= 1.0
-            return True, 0
-
-        # Calculate how long until a token is available
-        deficit = 1.0 - bucket["tokens"]
-        retry_after = int(deficit / (rpm / 60.0)) + 1
-        return False, retry_after
+        return self.check_key(f"auth:{ip}" if authenticated else ip, self.rpm_for(authenticated=authenticated))
 
 
 class RequestLogger:
-    """Structured JSON request logger to stdout."""
+    """One structured JSON line per tool call on stdout. No tokens, keys or e-mail addresses."""
 
     def __init__(self) -> None:
         self._stdout = sys.stdout
@@ -111,6 +128,10 @@ class RequestLogger:
         *,
         authenticated: bool = False,
         user_id: str | None = None,
+        org_id: str | None = None,
+        auth_method: str | None = None,
+        client_id: str | None = None,
+        error_code: str | None = None,
     ) -> None:
         record: dict[str, Any] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -122,8 +143,10 @@ class RequestLogger:
             "crawler": is_crawler(user_agent),
             "authenticated": authenticated,
         }
-        if user_id:
-            record["user_id"] = user_id
+        for key, value in (("user_id", user_id), ("org_id", org_id), ("auth_method", auth_method),
+                           ("client_id", client_id), ("error_code", error_code)):
+            if value:
+                record[key] = value
         try:
             self._stdout.write(json.dumps(record) + "\n")
             self._stdout.flush()
@@ -133,3 +156,98 @@ class RequestLogger:
 
 rate_limiter = TokenBucketRateLimiter()
 request_logger = RequestLogger()
+
+
+def client_ip(scope: Scope, headers: Mapping[str, str]) -> str:
+    """The caller's IP: the last X-Forwarded-For hop when a trusted proxy sets it."""
+    if settings.trust_forwarded_for:
+        forwarded = headers.get("x-forwarded-for", "")
+        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+        if hops:
+            return hops[-1]
+    client = scope.get("client")
+    return str(client[0]) if client else ""
+
+
+def www_authenticate(failure: str | None) -> str:
+    value = f'Bearer resource_metadata="{settings.resource_metadata_url}", scope="{SCOPE_FREE}"'
+    if failure == FAIL_INVALID:
+        value += ', error="invalid_token", error_description="The access token or API key is not valid"'
+    return value
+
+
+async def _send_json(send: Send, status: int, body: dict[str, Any], headers: dict[str, str]) -> None:
+    payload = json.dumps(body).encode()
+    raw = [(b"content-type", b"application/json"), (b"content-length", str(len(payload)).encode())]
+    raw += [(k.lower().encode(), v.encode()) for k, v in headers.items()]
+    await send({"type": "http.response.start", "status": status, "headers": raw})
+    await send({"type": "http.response.body", "body": payload})
+
+
+class McpAccessMiddleware:
+    """ASGI middleware: login, rate limit and caller identity for the MCP endpoint."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        authenticator: Callable[[], Authenticator],
+        limiter: TokenBucketRateLimiter | None = None,
+        paths: tuple[str, ...] = ("/mcp", "/mcp/"),
+    ) -> None:
+        self.app = app
+        self._authenticator = authenticator
+        self._limiter = limiter or rate_limiter
+        self._paths = paths
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("path") not in self._paths:
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        ip = client_ip(scope, headers)
+        caller = await self._authenticator().authenticate(headers)
+
+        bucket = caller.rate_limit_key or f"ip:{ip}"
+        rpm = self._limiter.rpm_for(authenticated=caller.authenticated) if self._limiter.enabled else 0
+        allowed, retry_after = self._limiter.check_key(bucket, rpm)
+        if not allowed:
+            await _send_json(send, 429, {
+                "error": "rate_limit_exceeded",
+                "message": f"Rate limit of {rpm} requests per minute exceeded",
+                "fix": f"Wait {retry_after} seconds before retrying",
+                "retry_after_seconds": retry_after,
+            }, {"Retry-After": str(retry_after)})
+            return
+
+        if settings.require_auth and not caller.authenticated:
+            if caller.auth_unavailable:
+                await _send_json(send, 503, {
+                    "error": "auth_unavailable",
+                    "message": "Your login could not be checked right now.",
+                    "fix": "Retry in 30 seconds.",
+                    "retry_after_seconds": 30,
+                }, {"Retry-After": "30"})
+                return
+            await _send_json(send, 401, {
+                "error": "invalid_token" if caller.failure == FAIL_INVALID else "unauthorized",
+                "message": "This MCP server needs a login: an OAuth access token "
+                           "(Authorization: Bearer) or an organization API key (X-API-Key).",
+                "fix": f"Log in through the OAuth flow described at {settings.resource_metadata_url}, "
+                       "or send your organization's API key.",
+            }, {"WWW-Authenticate": www_authenticate(caller.failure)})
+            return
+
+        state = scope.setdefault("state", {})
+        state[STATE_CALLER] = caller
+        state[STATE_CLIENT_IP] = ip
+        state[STATE_USER_AGENT] = headers.get("user-agent", "")
+        await self.app(scope, receive, send)
+
+
+def caller_from_request(request: Any) -> tuple[AuthContext | None, str, str]:
+    """(caller, client IP, user agent) the middleware stored for this HTTP request."""
+    scope = getattr(request, "scope", None)
+    state = scope.get("state", {}) if isinstance(scope, dict) else {}
+    return state.get(STATE_CALLER), str(state.get(STATE_CLIENT_IP, "")), str(state.get(STATE_USER_AGENT, ""))

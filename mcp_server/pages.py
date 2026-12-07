@@ -331,11 +331,11 @@ async def pricing_page(request: Request) -> HTMLResponse:
             try {{
                 const resp = await fetch('/checkout', {{
                     method: 'POST',
-                    headers: {{ 'Content-Type': 'application/json' }},
-                    body: JSON.stringify({{
-                        user_id: data.session.user.id,
-                        email: data.session.user.email,
-                    }}),
+                    headers: {{
+                        'Content-Type': 'application/json',
+                        'Authorization': 'Bearer ' + data.session.access_token,
+                    }},
+                    body: '{{}}',
                 }});
                 const result = await resp.json();
                 if (result.checkout_url) {{

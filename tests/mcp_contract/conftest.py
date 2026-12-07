@@ -70,6 +70,7 @@ def _free_port() -> int:
 def install_fakes() -> tuple[mcp_fakes.FakeUpstream, mcp_fakes.FakeUpstream]:
     """Point the server's upstream singletons at fresh fakes."""
     from mcp_server import server
+    from mcp_server.auth import ApiKeyResolver, JwtVerifier
     from mcp_server.frost_client import FrostReadClient
     from mcp_server.supabase_client import SupabaseReadClient
 
@@ -77,6 +78,11 @@ def install_fakes() -> tuple[mcp_fakes.FakeUpstream, mcp_fakes.FakeUpstream]:
     server._frost_client = FrostReadClient(base_url=mcp_fakes.FROST_BASE, transport=frost.transport())
     server._supabase_client = SupabaseReadClient(url=mcp_fakes.SUPABASE_URL, anon_key="anon",
                                                  transport=supabase.transport())
+    server._jwt_verifier = JwtVerifier(issuer=mcp_fakes.ISSUER, jwks_url=mcp_fakes.JWKS_URL,
+                                       audiences=["authenticated"], hs256_secret="",
+                                       transport=supabase.transport())
+    server._key_resolver = ApiKeyResolver(mcp_fakes.SUPABASE_URL, "service-role-test",
+                                          transport=supabase.transport())
     return frost, supabase
 
 
@@ -107,20 +113,35 @@ def mcp_target() -> Iterator[Target]:
             raise RuntimeError("in-process MCP server did not start")
         time.sleep(0.05)
     try:
-        yield Target(url=f"http://127.0.0.1:{port}/mcp", frost=frost, supabase=supabase)
+        yield Target(
+            url=f"http://127.0.0.1:{port}/mcp",
+            headers={"Authorization": f"Bearer {mcp_fakes.issue_token('user-free')}"},
+            premium_headers={"Authorization": f"Bearer {mcp_fakes.issue_token('user-premium', premium=True)}"},
+            frost=frost,
+            supabase=supabase,
+        )
     finally:
         uv.should_exit = True
         thread.join(timeout=10)
 
 
+def reset_breakers() -> None:
+    """Close the upstream circuit breakers (an outage test opens them for minutes)."""
+    from mcp_server import server
+
+    for client in (server._frost_client, server._supabase_client):
+        if client is not None and hasattr(client, "reset_breaker"):
+            client.reset_breaker()
+
+
 @pytest.fixture
 def fakes(mcp_target: Target) -> Iterator[Target]:
-    """The in-process target with both fakes healthy again after the test."""
+    """The in-process target with healthy fakes and closed breakers, before and after."""
+    mcp_fakes.clear(mcp_target.frost, mcp_target.supabase)
+    reset_breakers()
     yield mcp_target
-    for upstream in (mcp_target.frost, mcp_target.supabase):
-        if upstream is not None:
-            upstream.fail = None
-            upstream.requests.clear()
+    mcp_fakes.clear(mcp_target.frost, mcp_target.supabase)
+    reset_breakers()
 
 
 def error_body(result: Any) -> dict[str, Any]:

@@ -10,20 +10,55 @@ the outage tests.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import hashlib
 import json
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote_plus, urlparse
 
 import httpx
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 FROST_BASE = "http://frost.test/FROST-Server/v1.1"
 SUPABASE_URL = "http://supabase.test"
 
 ROTTERDAM = (51.9225, 4.47917)
+
+# -- Login ---------------------------------------------------------------------
+# Supabase Auth as the server sees it: an issuer, a JWKS with one RSA key, and
+# organization API keys resolved through bgi_catalog.resolve_mcp_access.
+
+ISSUER = f"{SUPABASE_URL}/auth/v1"
+JWKS_URL = f"{ISSUER}/.well-known/jwks.json"
+KID = "contract-test-key"
+_PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_PUBLIC_JWK = {**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(_PRIVATE_KEY.public_key())),
+               "kid": KID, "use": "sig", "alg": "RS256"}
+
+PRO_KEY = "gi_0000aaaa_" + "p" * 32
+FREE_KEY = "gi_0000bbbb_" + "f" * 32
+_KEY_ROWS = {
+    hashlib.sha256(PRO_KEY.encode()).hexdigest(): {"org_id": "org-pro", "scopes": ["read"], "api_tier": "pro"},
+    hashlib.sha256(FREE_KEY.encode()).hexdigest(): {"org_id": "org-free", "scopes": ["read"], "api_tier": "free"},
+}
+
+
+def issue_token(sub: str = "user-free", *, premium: bool = False, exp_delta: int = 3600,
+                audience: str = "authenticated", issuer: str = ISSUER, kid: str = KID) -> str:
+    """An access token as Supabase Auth would sign it."""
+    now = int(time.time())
+    claims: dict[str, Any] = {
+        "sub": sub, "aud": audience, "iss": issuer, "iat": now, "exp": now + exp_delta,
+        "role": "authenticated", "email": f"{sub}@example.test",
+        "app_metadata": {"mcp_scopes": ["mcp:tools:free", "mcp:tools:premium"] if premium else ["mcp:tools:free"]},
+    }
+    return jwt.encode(claims, _PRIVATE_KEY, algorithm="RS256", headers={"kid": kid})
 
 
 def _now_iso(minutes_ago: int = 5) -> str:
@@ -46,6 +81,10 @@ THINGS = [
     _thing(2, "Rotterdam The Hague Airport", "knmi_weather", 51.9569, 4.4375, 1),
     _thing(3, "SC 12345", "sensor_community", 51.9200, 4.4800, 1),
 ]
+
+# Sources that sent an observation in the last 24 hours. sensor_community has a station
+# but nothing recent (offline); the other known sources have no stations here (no_data).
+RECENT_SOURCES = {"luchtmeetnet", "knmi_weather"}
 
 # (datastream id, thing id, observed property display name, unit symbol)
 DATASTREAMS = [
@@ -139,10 +178,16 @@ class FakeUpstream:
     handler: Callable[[httpx.Request], httpx.Response]
     fail: str | None = None  # None, "timeout", "connect", "http_500", "http_400"
     requests: list[httpx.Request] = field(default_factory=list)
+    # (substring of the decoded URL, seconds): requests matching it answer that much later.
+    delays: list[tuple[str, float]] = field(default_factory=list)
 
     def transport(self) -> httpx.MockTransport:
-        def route(request: httpx.Request) -> httpx.Response:
+        async def route(request: httpx.Request) -> httpx.Response:
             self.requests.append(request)
+            url = unquote_plus(str(request.url))
+            for needle, seconds in self.delays:
+                if needle in url:
+                    await asyncio.sleep(seconds)
             if self.fail == "timeout":
                 raise httpx.ReadTimeout("fake timeout", request=request)
             if self.fail == "connect":
@@ -195,6 +240,8 @@ def _frost_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=body)
 
     if path == "Observations":
+        if source is not None and source not in RECENT_SOURCES:
+            return httpx.Response(200, json={"value": []})
         return httpx.Response(200, json={"value": [{"phenomenonTime": _now_iso(5), "result": 12.0}]})
 
     return httpx.Response(404, json={"message": f"no fake for {path}"})
@@ -210,6 +257,8 @@ def _eq(params: dict[str, str], key: str) -> str | None:
 
 def _supabase_handler(request: httpx.Request) -> httpx.Response:
     url = urlparse(str(request.url))
+    if url.path == urlparse(JWKS_URL).path:
+        return httpx.Response(200, json={"keys": [_PUBLIC_JWK]})
     path = url.path.split("/rest/v1/", 1)[-1]
     params = {k: v[0] for k, v in parse_qs(url.query).items()}
 
@@ -232,7 +281,8 @@ def _supabase_handler(request: httpx.Request) -> httpx.Response:
                 "match": "contains",
             }])
         if fn == "resolve_mcp_access":
-            return httpx.Response(200, json=[])
+            row = _KEY_ROWS.get(str(args.get("p_key_hash")))
+            return httpx.Response(200, json=[row] if row else [])
         return httpx.Response(404, json={"code": "PGRST202", "message": f"no fake for rpc {fn}"})
 
     if path == "bgi_measures":
@@ -261,6 +311,14 @@ def _supabase_handler(request: httpx.Request) -> httpx.Response:
                 "measure_constraints", "measure_site_requirements", "measure_evidence"):
         return httpx.Response(200, json=[])
     return httpx.Response(404, json={"code": "PGRST205", "message": f"no fake for {path}"})
+
+
+def clear(*upstreams: FakeUpstream | None) -> None:
+    for upstream in upstreams:
+        if upstream is not None:
+            upstream.fail = None
+            upstream.requests.clear()
+            upstream.delays.clear()
 
 
 def make_frost() -> FakeUpstream:

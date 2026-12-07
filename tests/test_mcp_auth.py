@@ -1,319 +1,248 @@
-"""Tests for MCP server auth module.
+"""Tests for MCP server auth: access-token checks, scopes, the authenticator.
 
-protects: JWT validation, bearer extraction, tiered rate limits, OAuth discovery
-fails_when: valid tokens rejected, invalid tokens accepted as authenticated,
-            tiered rate limits not applied, discovery endpoint wrong shape
-no_claim: actual Supabase auth flow, real network behavior
+protects: JwtVerifier (JWKS keys, rotation, outage, HS256 legacy secret; exp, iss, aud,
+          sub required), scope extraction, require_scope errors, Authenticator precedence
+fails_when: a forged, expired or foreign token is accepted, a valid one is refused, an
+            unreachable JWKS reads as "invalid" (it must read as "unavailable"), unknown
+            scopes from app_metadata are trusted
+no_claim: Supabase's real token contents (check before go-live, see docs/MCP_RELEASE_NOTES.md)
 """
 
 from __future__ import annotations
 
+import json
 import time
-from unittest.mock import patch
+from typing import Any
 
+import httpx
 import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from mcp.server.mcpserver.exceptions import ToolError
 
-# Shared test secret (never used in production)
-_TEST_SECRET = "test-jwt-secret-for-unit-tests-only-32chars!"
+from mcp_server.auth import (
+    ANONYMOUS,
+    FAIL_INVALID,
+    FAIL_MISSING,
+    FAIL_UNAVAILABLE,
+    SCOPE_FREE,
+    SCOPE_PREMIUM,
+    AuthContext,
+    Authenticator,
+    JwtVerifier,
+    extract_bearer,
+    require_scope,
+)
+
+ISSUER = "https://sb.example.test/auth/v1"
+JWKS_URL = f"{ISSUER}/.well-known/jwks.json"
+SECRET = "test-jwt-secret-for-unit-tests-only-32chars!"
+
+_RSA = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_EC = ec.generate_private_key(ec.SECP256R1())
 
 
-def _make_token(
-    sub: str = "user-123",
-    email: str = "test@example.com",
-    role: str = "authenticated",
-    exp_delta: int = 3600,
-    secret: str = _TEST_SECRET,
-    audience: str = "authenticated",
-    mcp_scopes: list[str] | None = None,
-) -> str:
-    """Create a test Supabase-style JWT."""
-    payload: dict[str, object] = {
-        "sub": sub,
-        "email": email,
-        "role": role,
-        "aud": audience,
-        "exp": int(time.time()) + exp_delta,
-        "iat": int(time.time()),
-    }
-    if mcp_scopes is not None:
-        payload["app_metadata"] = {"mcp_scopes": mcp_scopes}
-    return jwt.encode(payload, secret, algorithm="HS256")
+def _jwk(private: Any, kid: str, alg: str) -> dict[str, Any]:
+    algo = jwt.algorithms.RSAAlgorithm if alg.startswith("RS") else jwt.algorithms.ECAlgorithm
+    return {**json.loads(algo.to_jwk(private.public_key())), "kid": kid, "use": "sig", "alg": alg}
+
+
+class Jwks:
+    """A JWKS endpoint whose keys and availability the test controls."""
+
+    def __init__(self, *keys: dict[str, Any]) -> None:
+        self.keys = list(keys)
+        self.calls = 0
+        self.down = False
+
+    def transport(self) -> httpx.MockTransport:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.calls += 1
+            if self.down:
+                raise httpx.ConnectError("down", request=request)
+            return httpx.Response(200, json={"keys": self.keys})
+        return httpx.MockTransport(handler)
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _claims(**overrides: Any) -> dict[str, Any]:
+    now = int(time.time())
+    claims: dict[str, Any] = {"sub": "user-1", "aud": "authenticated", "iss": ISSUER, "iat": now,
+                              "exp": now + 3600, "email": "u@example.test", "role": "authenticated"}
+    claims.update(overrides)
+    return {k: v for k, v in claims.items() if v is not None}
+
+
+def _rs(claims: dict[str, Any], kid: str = "rsa-1") -> str:
+    return jwt.encode(claims, _RSA, algorithm="RS256", headers={"kid": kid})
+
+
+def _verifier(jwks: Jwks, *, secret: str = "", clock: Clock | None = None) -> JwtVerifier:
+    return JwtVerifier(issuer=ISSUER, jwks_url=JWKS_URL, audiences=["authenticated"], hs256_secret=secret,
+                       transport=jwks.transport(), clock=clock or Clock())
+
+
+@pytest.fixture
+def jwks() -> Jwks:
+    return Jwks(_jwk(_RSA, "rsa-1", "RS256"), _jwk(_EC, "ec-1", "ES256"))
 
 
 # -- extract_bearer --------------------------------------------------------
 
 
-def test_extract_bearer_valid():
-    from mcp_server.auth import extract_bearer
-
-    token = "eyJhbGciOiJIUzI1NiJ9.test"
-    assert extract_bearer(f"Bearer {token}") == token
-
-
-def test_extract_bearer_case_insensitive():
-    from mcp_server.auth import extract_bearer
-
+def test_extract_bearer() -> None:
+    assert extract_bearer("Bearer eyJ.x") == "eyJ.x"
     assert extract_bearer("bearer tok123") == "tok123"
     assert extract_bearer("BEARER tok123") == "tok123"
-
-
-def test_extract_bearer_missing():
-    from mcp_server.auth import extract_bearer
-
     assert extract_bearer("") is None
     assert extract_bearer("Basic dXNlcjpwYXNz") is None
     assert extract_bearer("just-a-token") is None
+    assert extract_bearer("Bearer    ") is None
 
 
-# -- validate_token --------------------------------------------------------
+# -- JwtVerifier ------------------------------------------------------------
 
 
-def test_validate_token_disabled():
-    """When JWT secret is empty, all tokens return ANONYMOUS."""
-    from mcp_server.auth import ANONYMOUS, validate_token
-
-    with patch("mcp_server.auth.settings") as mock_settings:
-        mock_settings.supabase_jwt_secret = ""
-        result = validate_token("any-token")
-        assert result is ANONYMOUS
-        assert not result.authenticated
-
-
-def test_validate_token_valid():
-    """A valid Supabase JWT returns an authenticated context."""
-    from mcp_server.auth import validate_token
-
-    token = _make_token()
-    with patch("mcp_server.auth.settings") as mock_settings:
-        mock_settings.supabase_jwt_secret = _TEST_SECRET
-        result = validate_token(token)
-        assert result.authenticated
-        assert result.user_id == "user-123"
-        assert result.email == "test@example.com"
-        assert result.role == "authenticated"
+@pytest.mark.asyncio
+async def test_rs256_and_es256_tokens_from_the_jwks_are_accepted(jwks: Jwks) -> None:
+    v = _verifier(jwks)
+    rs = await v.verify(_rs(_claims()))
+    es = await v.verify(jwt.encode(_claims(sub="user-2"), _EC, algorithm="ES256", headers={"kid": "ec-1"}))
+    assert rs.authenticated and rs.user_id == "user-1" and rs.email == "u@example.test"
+    assert es.authenticated and es.user_id == "user-2"
+    assert rs.failure is None and rs.auth_method == "jwt"
+    assert jwks.calls == 1, "the JWKS is fetched once and cached"
 
 
-def test_validate_token_expired():
-    """An expired JWT returns ANONYMOUS."""
-    from mcp_server.auth import ANONYMOUS, validate_token
-
-    token = _make_token(exp_delta=-3600)  # expired 1h ago
-    with patch("mcp_server.auth.settings") as mock_settings:
-        mock_settings.supabase_jwt_secret = _TEST_SECRET
-        result = validate_token(token)
-        assert result is ANONYMOUS
-
-
-def test_validate_token_wrong_secret():
-    """A JWT signed with a different secret returns ANONYMOUS."""
-    from mcp_server.auth import ANONYMOUS, validate_token
-
-    token = _make_token(secret="wrong-secret-xxxxxxxxxxxxxxxxxxxxxxxx")
-    with patch("mcp_server.auth.settings") as mock_settings:
-        mock_settings.supabase_jwt_secret = _TEST_SECRET
-        result = validate_token(token)
-        assert result is ANONYMOUS
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claims", [
+    pytest.param(_claims(exp=int(time.time()) - 3600), id="expired"),
+    pytest.param(_claims(aud="other"), id="wrong-aud"),
+    pytest.param(_claims(iss="https://evil.example/auth/v1"), id="wrong-iss"),
+    pytest.param(_claims(exp=None), id="no-exp"),
+    pytest.param(_claims(iss=None), id="no-iss"),
+    pytest.param(_claims(aud=None), id="no-aud"),
+    pytest.param(_claims(sub=None), id="no-sub"),
+])
+async def test_claims_are_checked(jwks: Jwks, claims: dict[str, Any]) -> None:
+    assert (await _verifier(jwks).verify(_rs(claims))).failure == FAIL_INVALID
 
 
-def test_validate_token_wrong_audience():
-    """A JWT with the wrong audience claim returns ANONYMOUS."""
-    from mcp_server.auth import ANONYMOUS, validate_token
-
-    token = _make_token(audience="wrong-audience")
-    with patch("mcp_server.auth.settings") as mock_settings:
-        mock_settings.supabase_jwt_secret = _TEST_SECRET
-        result = validate_token(token)
-        assert result is ANONYMOUS
-
-
-def test_validate_token_malformed():
-    """A garbage string returns ANONYMOUS."""
-    from mcp_server.auth import ANONYMOUS, validate_token
-
-    with patch("mcp_server.auth.settings") as mock_settings:
-        mock_settings.supabase_jwt_secret = _TEST_SECRET
-        result = validate_token("not.a.jwt")
-        assert result is ANONYMOUS
+@pytest.mark.asyncio
+async def test_signature_kid_and_alg_are_checked(jwks: Jwks) -> None:
+    v = _verifier(jwks)
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    assert (await v.verify(jwt.encode(_claims(), other, algorithm="RS256", headers={"kid": "rsa-1"}))).failure == FAIL_INVALID
+    assert (await v.verify(_rs(_claims(), kid="nope"))).failure == FAIL_INVALID
+    assert (await v.verify(jwt.encode(_claims(), _RSA, algorithm="RS256"))).failure == FAIL_INVALID  # no kid
+    assert (await v.verify(jwt.encode(_claims(), None, algorithm="none"))).failure == FAIL_INVALID
+    assert (await v.verify("garbage")).failure == FAIL_INVALID
 
 
-# -- AuthContext.rate_limit_rpm --------------------------------------------
+@pytest.mark.asyncio
+async def test_hs256_only_with_the_legacy_secret(jwks: Jwks) -> None:
+    token = jwt.encode(_claims(), SECRET, algorithm="HS256")
+    assert (await _verifier(jwks).verify(token)).failure == FAIL_INVALID
+    assert (await _verifier(jwks, secret=SECRET).verify(token)).authenticated
+    # The legacy path checks the same claims.
+    stale = jwt.encode(_claims(iss="https://other.example/auth/v1"), SECRET, algorithm="HS256")
+    assert (await _verifier(jwks, secret=SECRET).verify(stale)).failure == FAIL_INVALID
 
 
-def test_auth_context_rate_limit_tiers():
-    """Authenticated users get a higher rate limit."""
-    from mcp_server.auth import ANONYMOUS, AuthContext
-
-    with patch("mcp_server.auth.settings") as mock_settings:
-        mock_settings.rate_limit_rpm = 100
-        mock_settings.rate_limit_authenticated_rpm = 500
-        assert ANONYMOUS.rate_limit_rpm == 100
-        authed = AuthContext(authenticated=True, user_id="u1")
-        assert authed.rate_limit_rpm == 500
-
-
-# -- Tiered rate limiter ---------------------------------------------------
-
-
-def test_rate_limiter_tiered():
-    """Authenticated callers get a separate, higher-capacity bucket."""
-    from mcp_server.middleware import TokenBucketRateLimiter
-
-    limiter = TokenBucketRateLimiter(rpm=2, authenticated_rpm=5)
-    ip = "1.2.3.4"
-
-    # Anonymous: 2 RPM → 2 allowed, then blocked
-    assert limiter.check(ip, authenticated=False) == (True, 0)
-    assert limiter.check(ip, authenticated=False) == (True, 0)
-    allowed, _ = limiter.check(ip, authenticated=False)
-    assert not allowed
-
-    # Authenticated same IP: separate bucket, 5 RPM
-    assert limiter.check(ip, authenticated=True) == (True, 0)
-    assert limiter.check(ip, authenticated=True) == (True, 0)
-    assert limiter.check(ip, authenticated=True) == (True, 0)
-    assert limiter.check(ip, authenticated=True) == (True, 0)
-    assert limiter.check(ip, authenticated=True) == (True, 0)
-    allowed, _ = limiter.check(ip, authenticated=True)
-    assert not allowed
+@pytest.mark.asyncio
+async def test_rotated_key_is_picked_up_but_unknown_kids_do_not_hammer_the_jwks(jwks: Jwks) -> None:
+    clock = Clock()
+    v = _verifier(jwks, clock=clock)
+    assert (await v.verify(_rs(_claims()))).authenticated
+    new_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwks.keys.append(_jwk(new_key, "rsa-2", "RS256"))
+    rotated = jwt.encode(_claims(), new_key, algorithm="RS256", headers={"kid": "rsa-2"})
+    clock.now += 61
+    assert (await v.verify(rotated)).authenticated, "an unknown kid refreshes the JWKS"
+    calls = jwks.calls
+    for _ in range(5):
+        await v.verify(_rs(_claims(), kid="made-up"))
+    assert jwks.calls == calls, "no refetch within the refresh interval"
 
 
-# -- RequestLogger auth fields ---------------------------------------------
+@pytest.mark.asyncio
+async def test_jwks_outage_is_unavailable_not_invalid(jwks: Jwks) -> None:
+    jwks.down = True
+    assert (await _verifier(jwks).verify(_rs(_claims()))).failure == FAIL_UNAVAILABLE
 
 
-def test_request_logger_includes_auth_fields(capsys):
-    """Logger records authenticated flag and user_id."""
-    import json
-
-    from mcp_server.middleware import RequestLogger
-
-    logger = RequestLogger()
-    logger.log("test_tool", 42, "1.2.3.4", "TestAgent", "ok", authenticated=True, user_id="u-abc")
-    output = capsys.readouterr().out.strip()
-    record = json.loads(output)
-    assert record["authenticated"] is True
-    assert record["user_id"] == "u-abc"
+@pytest.mark.asyncio
+async def test_scopes_come_from_app_metadata_and_unknown_ones_are_dropped(jwks: Jwks) -> None:
+    v = _verifier(jwks)
+    free = await v.verify(_rs(_claims()))
+    premium = await v.verify(_rs(_claims(app_metadata={"mcp_scopes": [SCOPE_PREMIUM, "admin:everything"]})))
+    assert free.scopes == {SCOPE_FREE}
+    assert premium.scopes == {SCOPE_FREE, SCOPE_PREMIUM}
 
 
-def test_request_logger_anon_no_user_id(capsys):
-    """Anonymous calls don't include user_id in the log."""
-    import json
-
-    from mcp_server.middleware import RequestLogger
-
-    logger = RequestLogger()
-    logger.log("test_tool", 42, "1.2.3.4", "TestAgent", "ok")
-    output = capsys.readouterr().out.strip()
-    record = json.loads(output)
-    assert record["authenticated"] is False
-    assert "user_id" not in record
+# -- Authenticator ----------------------------------------------------------
 
 
-# -- Scope extraction from JWT app_metadata --------------------------------
+class _Keys:
+    def __init__(self, result: AuthContext) -> None:
+        self.result = result
+        self.seen: list[str] = []
+
+    async def resolve(self, key: str) -> AuthContext:
+        self.seen.append(key)
+        return self.result
 
 
-def test_validate_token_extracts_scopes():
-    """Scopes from app_metadata.mcp_scopes are extracted into AuthContext."""
-    from mcp_server.auth import SCOPE_FREE, SCOPE_PREMIUM, validate_token
-
-    token = _make_token(mcp_scopes=[SCOPE_FREE, SCOPE_PREMIUM])
-    with patch("mcp_server.auth.settings") as mock_settings:
-        mock_settings.supabase_jwt_secret = _TEST_SECRET
-        result = validate_token(token)
-        assert result.authenticated
-        assert result.has_scope(SCOPE_FREE)
-        assert result.has_scope(SCOPE_PREMIUM)
-
-
-def test_validate_token_default_free_scope():
-    """Without app_metadata, authenticated users still get mcp:tools:free."""
-    from mcp_server.auth import SCOPE_FREE, SCOPE_PREMIUM, validate_token
-
-    token = _make_token()  # no mcp_scopes
-    with patch("mcp_server.auth.settings") as mock_settings:
-        mock_settings.supabase_jwt_secret = _TEST_SECRET
-        result = validate_token(token)
-        assert result.authenticated
-        assert result.has_scope(SCOPE_FREE)
-        assert not result.has_scope(SCOPE_PREMIUM)
+@pytest.mark.asyncio
+async def test_authenticator_precedence(jwks: Jwks) -> None:
+    org = AuthContext(authenticated=True, org_id="o1", auth_method="api_key", failure=None)
+    keys = _Keys(org)
+    auth = Authenticator(_verifier(jwks), keys)  # type: ignore[arg-type]
+    assert await auth.authenticate({"x-api-key": "gi_k", "authorization": f"Bearer {_rs(_claims())}"}) is org
+    assert (await auth.authenticate({"authorization": f"Bearer {_rs(_claims())}"})).user_id == "user-1"
+    assert (await auth.authenticate({"authorization": "Basic abc"})).failure == FAIL_INVALID
+    assert (await auth.authenticate({})).failure == FAIL_MISSING
+    assert await auth.authenticate(None) is ANONYMOUS
 
 
-def test_anonymous_has_free_scope():
-    """Anonymous callers have mcp:tools:free by default."""
-    from mcp_server.auth import ANONYMOUS, SCOPE_FREE, SCOPE_PREMIUM
+# -- AuthContext --------------------------------------------------------------
 
-    assert ANONYMOUS.has_scope(SCOPE_FREE)
-    assert not ANONYMOUS.has_scope(SCOPE_PREMIUM)
+
+def test_rate_limit_key_prefers_org_then_user() -> None:
+    assert AuthContext(org_id="o", user_id="u").rate_limit_key == "org:o"
+    assert AuthContext(user_id="u").rate_limit_key == "user:u"
+    assert ANONYMOUS.rate_limit_key is None
+
+
+def test_anonymous_has_no_scopes() -> None:
+    """There is no anonymous tier any more: no login, no tools."""
+    assert not ANONYMOUS.has_scope(SCOPE_FREE)
+    assert not ANONYMOUS.authenticated
 
 
 # -- require_scope ---------------------------------------------------------
 
 
-def test_require_scope_passes_with_correct_scope():
-    """require_scope does nothing when the caller has the required scope."""
-    from mcp_server.auth import SCOPE_PREMIUM, AuthContext, require_scope
-
-    ctx = AuthContext(
-        authenticated=True, user_id="u1",
-        scopes=frozenset({"mcp:tools:free", SCOPE_PREMIUM}),
-    )
-    require_scope(ctx, SCOPE_PREMIUM)  # should not raise
-
-
-def test_require_scope_raises_without_scope():
-    """require_scope raises ToolError when scope is missing."""
-    import json
-
-    from mcp.server.mcpserver.exceptions import ToolError
-
-    from mcp_server.auth import SCOPE_PREMIUM, AuthContext, require_scope
-
-    ctx = AuthContext(authenticated=True, user_id="u1")  # only free scope
-    with pytest.raises(ToolError) as exc_info:
-        require_scope(ctx, SCOPE_PREMIUM)
-
-    error = json.loads(str(exc_info.value))
-    assert error["error"] == "premium_required"
-    assert error["required_scope"] == SCOPE_PREMIUM
-    assert error["authenticated"] is True
-    assert "geo-insights.nl" in error["fix"]
+def test_require_scope() -> None:
+    require_scope(AuthContext(authenticated=True, scopes=frozenset({SCOPE_FREE, SCOPE_PREMIUM})), SCOPE_PREMIUM)
+    with pytest.raises(ToolError) as exc:
+        require_scope(AuthContext(authenticated=True, scopes=frozenset({SCOPE_FREE})), SCOPE_PREMIUM)
+    body = json.loads(str(exc.value))
+    assert body["error"] == "premium_required"
+    assert body["required_scope"] == SCOPE_PREMIUM
+    assert body["retryable"] is False
+    assert "API Pro" in body["fix"]
 
 
-def test_require_scope_raises_for_anonymous():
-    """require_scope raises for anonymous callers requesting premium."""
-    import json
-
-    from mcp.server.mcpserver.exceptions import ToolError
-
-    from mcp_server.auth import ANONYMOUS, SCOPE_PREMIUM, require_scope
-
-    with pytest.raises(ToolError) as exc_info:
-        require_scope(ANONYMOUS, SCOPE_PREMIUM)
-
-    error = json.loads(str(exc_info.value))
-    assert error["error"] == "premium_required"
-    assert error["authenticated"] is False
-
-
-# -- auth_from_headers -----------------------------------------------------
-
-
-def test_auth_from_headers_valid_token():
-    """auth_from_headers extracts auth from an Authorization header."""
-    from mcp_server.auth import SCOPE_PREMIUM, auth_from_headers
-
-    token = _make_token(mcp_scopes=["mcp:tools:free", SCOPE_PREMIUM])
-    with patch("mcp_server.auth.settings") as mock_settings:
-        mock_settings.supabase_jwt_secret = _TEST_SECRET
-        ctx = auth_from_headers({"authorization": f"Bearer {token}"})
-        assert ctx.authenticated
-        assert ctx.has_scope(SCOPE_PREMIUM)
-
-
-def test_auth_from_headers_no_header():
-    """Missing headers return ANONYMOUS."""
-    from mcp_server.auth import ANONYMOUS, auth_from_headers
-
-    assert auth_from_headers(None) is ANONYMOUS
-    assert auth_from_headers({}) is ANONYMOUS
-    assert auth_from_headers({"content-type": "application/json"}) is ANONYMOUS
+def test_require_scope_when_the_login_could_not_be_checked() -> None:
+    with pytest.raises(ToolError) as exc:
+        require_scope(AuthContext(failure=FAIL_UNAVAILABLE), SCOPE_PREMIUM)
+    body = json.loads(str(exc.value))
+    assert body["error"] == "auth_unavailable" and body["retryable"] is True

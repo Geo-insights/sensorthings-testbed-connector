@@ -41,31 +41,58 @@ def _ds(ds_id: int, lat: float, lon: float, *, obs: bool = True, name: str | Non
     return row
 
 
+class SourceFrost:
+    """A FROST that answers the per-source count and freshness queries.
+
+    counts: source -> (Things, Datastreams); latest: source -> phenomenonTime within the
+    last 24 h, None for nothing recent, or an exception to raise.
+    """
+
+    def __init__(self, counts: dict[str, tuple[int, int]], latest: dict[str, object] | None = None) -> None:
+        self.counts = counts
+        self.latest = latest or {}
+        self.filters: list[str] = []
+
+    @staticmethod
+    def _source(filter_: str | None) -> str:
+        import re
+
+        m = re.search(r"properties/source eq '([^']*)'", filter_ or "")
+        return m.group(1) if m else ""
+
+    async def get_things(self, top=1000, skip=0, expand=None, filter_=None, count=False):  # type: ignore[no-untyped-def]
+        self.filters.append(filter_ or "")
+        return {"value": [], "@iot.count": self.counts.get(self._source(filter_), (0, 0))[0]}
+
+    async def get_datastreams(self, top=1000, skip=0, expand=None, filter_=None, count=False):  # type: ignore[no-untyped-def]
+        self.filters.append(filter_ or "")
+        return {"value": [], "@iot.count": self.counts.get(self._source(filter_), (0, 0))[1]}
+
+    async def get_observations(self, top=100, skip=0, expand=None, filter_=None, orderby=None,  # type: ignore[no-untyped-def]
+                               count=False, select=None):
+        self.filters.append(filter_ or "")
+        value = self.latest.get(self._source(filter_))
+        if isinstance(value, BaseException):
+            raise value
+        return {"value": [{"phenomenonTime": value}] if value else []}
+
+
 # -- list_sources ----------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_list_sources_groups_by_source():
-    """protects=source grouping; fails_when=sources not grouped; no_claim=FROST query (mocked)"""
-    mock_client = AsyncMock()
-    mock_client.get_things.return_value = {"value": [
-            {"name": "Station A", "properties": {"source": "knmi"},
-             "Locations": [{"location": {"coordinates": [4.5, 52.0]}}],
-             "Datastreams@iot.count": 3},
-            {"name": "Station B", "properties": {"source": "knmi"},
-             "Locations": [{"location": {"coordinates": [4.6, 52.1]}}],
-             "Datastreams@iot.count": 2},
-            {"name": "Station C", "properties": {"source": "luchtmeetnet"},
-             "Locations": [{"location": {"coordinates": [4.7, 52.2]}}],
-             "Datastreams@iot.count": 5},
-    ]}
+async def test_list_sources_counts_every_known_source():
+    """protects=per-source counts; fails_when=a source is missing or miscounted; no_claim=FROST (faked)"""
+    from mcp_server.sources import SOURCES
 
-    result = await tool_impls.list_sources(mock_client)
+    frost = SourceFrost({"knmi_weather": (2, 5), "luchtmeetnet": (1, 5)})
+    result = await tool_impls.list_sources(frost)  # type: ignore[arg-type]
     assert isinstance(result, SourcesResult)
-    assert len(result.sources) == 2
-    knmi = next(s for s in result.sources if s.name == "knmi")
-    assert knmi.station_count == 2
-    assert knmi.datastream_count == 5
-    assert "KNMI" in knmi.source_attribution
+    assert [s.name for s in result.sources] == [s.key for s in SOURCES]
+    knmi = next(s for s in result.sources if s.name == "knmi_weather")
+    assert (knmi.station_count, knmi.datastream_count) == (2, 5)
+    assert "KNMI" in knmi.source_attribution  # the attribution key matches the Thing property
+    assert next(s for s in result.sources if s.name == "ohnics").station_count == 0
+    assert "properties/source eq 'knmi_weather'" in frost.filters
 
 
 @pytest.mark.asyncio
@@ -75,6 +102,15 @@ async def test_list_sources_circuit_open():
     mock_client.get_things.side_effect = CircuitOpen("test")
     with pytest.raises(CircuitOpen):
         await tool_impls.list_sources(mock_client)
+
+
+@pytest.mark.parametrize("source,expected", [
+    ("knmi_weather", "KNMI"), ("bro_groundwater", "BRO"), ("kafka", "TGV"),
+    ("knmi", "KNMI"), ("bro", "BRO"), ("tgv", "TGV"), ("sensor_community", "ODbL"),
+])
+def test_attribution_matches_the_connector_source_keys(source: str, expected: str) -> None:
+    """fails_when=a reading of a known source gets the generic attribution (CC-BY)."""
+    assert expected in tool_impls._get_attribution(source)
 
 
 # -- get_parameters --------------------------------------------------------
@@ -198,30 +234,22 @@ async def test_get_data_freshness_classifies_status():
     import datetime
 
     now = datetime.datetime.now(datetime.UTC)
-    fresh_time = (now - datetime.timedelta(minutes=30)).isoformat()
-    stale_time = (now - datetime.timedelta(hours=12)).isoformat()
-    offline_time = (now - datetime.timedelta(days=3)).isoformat()
-
-    mock_client = AsyncMock()
-    # Step 1: get_things returns sources
-    mock_client.get_things.return_value = {"value": [
-        {"@iot.id": 1, "properties": {"source": "knmi"}},
-        {"@iot.id": 2, "properties": {"source": "bro"}},
-        {"@iot.id": 3, "properties": {"source": "bridge"}},
-    ]}
-    # Step 2: get_observations called per source in sorted order: bridge, bro, knmi
-    mock_client.get_observations.side_effect = [
-        {"value": [{"phenomenonTime": offline_time}]},   # bridge
-        {"value": [{"phenomenonTime": stale_time}]},     # bro
-        {"value": [{"phenomenonTime": fresh_time}]},     # knmi
-    ]
-
-    result = await tool_impls.get_data_freshness(mock_client)
+    frost = SourceFrost(
+        counts={"knmi_weather": (1, 1), "bro_groundwater": (1, 1), "sensor_community": (1, 1)},
+        latest={"knmi_weather": (now - datetime.timedelta(minutes=30)).isoformat(),
+                "bro_groundwater": (now - datetime.timedelta(hours=12)).isoformat(),
+                "sensor_community": None},
+    )
+    result = await tool_impls.get_data_freshness(frost)  # type: ignore[arg-type]
     assert isinstance(result, FreshnessResult)
     statuses = {r.source: r.status for r in result.sources}
-    assert statuses["knmi"] == "fresh"
-    assert statuses["bro"] == "stale"
-    assert statuses["bridge"] == "offline"
+    assert statuses["knmi_weather"] == "fresh"
+    assert statuses["bro_groundwater"] == "stale"
+    assert statuses["sensor_community"] == "offline"  # a station, nothing in 24 h
+    assert statuses["ohnics"] == "no_data"  # no stations
+    assert [r.status for r in result.sources][:3] == ["fresh", "stale", "offline"]
+    obs_filters = [f for f in frost.filters if f.startswith("Datastream/")]
+    assert obs_filters and all("phenomenonTime ge " in f for f in obs_filters)
 
 
 @pytest.mark.asyncio
@@ -229,28 +257,17 @@ async def test_get_data_freshness_marks_unreachable():
     """protects=partial failure resilience; fails_when=entire call fails on one source timeout; no_claim=none"""
     import datetime
 
-    now = datetime.datetime.now(datetime.UTC)
-    fresh_time = (now - datetime.timedelta(minutes=5)).isoformat()
-
-    mock_client = AsyncMock()
-    mock_client.get_things.return_value = {"value": [
-        {"@iot.id": 1, "properties": {"source": "knmi"}},
-        {"@iot.id": 2, "properties": {"source": "bro"}},
-    ]}
     import httpx
-    # Sorted order: bro, knmi
-    mock_client.get_observations.side_effect = [
-        httpx.ReadTimeout("timeout"),                      # bro
-        {"value": [{"phenomenonTime": fresh_time}]},       # knmi
-    ]
 
-    result = await tool_impls.get_data_freshness(mock_client)
-    assert isinstance(result, FreshnessResult)
-    assert len(result.sources) == 2
-    knmi = next(r for r in result.sources if r.source == "knmi")
-    bro = next(r for r in result.sources if r.source == "bro")
-    assert knmi.status == "fresh"
-    assert bro.status == "unreachable"
+    now = datetime.datetime.now(datetime.UTC)
+    frost = SourceFrost(counts={"knmi_weather": (1, 1), "bro_groundwater": (1, 1)},
+                        latest={"knmi_weather": (now - datetime.timedelta(minutes=5)).isoformat(),
+                                "bro_groundwater": httpx.ReadTimeout("timeout")})
+    result = await tool_impls.get_data_freshness(frost)  # type: ignore[arg-type]
+    by_source = {r.source: r for r in result.sources}
+    assert by_source["knmi_weather"].status == "fresh"
+    assert by_source["bro_groundwater"].status == "unreachable"
+    assert by_source["bro_groundwater"].error == "timeout"
 
 
 # -- get_readings_history --------------------------------------------------

@@ -12,10 +12,13 @@ from pydantic import BaseModel, Field
 
 
 class SourceInfo(BaseModel):
-    name: str
-    station_count: int
-    datastream_count: int
+    name: str = Field(description="Source key, as in the 'source' field of readings")
+    display_name: str
+    station_count: int | None = Field(description="Stations (FROST Things); null when the source could not be counted")
+    datastream_count: int | None
     source_attribution: str
+    available: bool = Field(default=True, description="False when this source could not be queried just now")
+    error: str | None = None
 
 
 class SourcesResult(BaseModel):
@@ -72,7 +75,8 @@ class FreshnessEntry(BaseModel):
     source_attribution: str
     latest_observation: str | None = None
     age_seconds: int | None = None
-    status: str = Field(description="One of: fresh (<1h), stale (<24h), offline (>24h), no_data, unreachable")
+    status: str = Field(description="One of: fresh (latest reading <1h old), stale (<24h), offline (nothing in "
+                                    "the last 24h), no_data (no stations), unreachable (query failed or timed out)")
     error: str | None = None
 
 

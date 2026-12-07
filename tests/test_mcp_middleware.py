@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 from io import StringIO
 
+import pytest
+
 from mcp_server.middleware import (
     RequestLogger,
     TokenBucketRateLimiter,
@@ -114,3 +116,132 @@ def test_request_logger_flags_crawler():
 
     record = json.loads(buf.getvalue().strip())
     assert record["crawler"] is True
+
+
+# -- McpAccessMiddleware: login, rate limit per org > user > IP --------------------
+
+import dataclasses  # noqa: E402
+
+from mcp_server.auth import FAIL_UNAVAILABLE, SCOPE_FREE, AuthContext  # noqa: E402
+from mcp_server.middleware import McpAccessMiddleware  # noqa: E402
+
+
+class _Callers:
+    """Header 'x-who' picks the caller: 'org:<id>', 'user:<id>', 'down' or nothing."""
+
+    async def authenticate(self, headers):  # type: ignore[no-untyped-def]
+        who = headers.get("x-who", "")
+        if who.startswith("org:"):
+            return AuthContext(authenticated=True, org_id=who[4:], user_id=None, auth_method="api_key",
+                               scopes=frozenset({SCOPE_FREE}), failure=None)
+        if who.startswith("user:"):
+            return AuthContext(authenticated=True, user_id=who[5:], auth_method="jwt",
+                               scopes=frozenset({SCOPE_FREE}), failure=None)
+        if who == "down":
+            return AuthContext(failure=FAIL_UNAVAILABLE)
+        return AuthContext()
+
+
+async def _call(mw: McpAccessMiddleware, *, who: str = "", ip: str = "10.0.0.1",
+                xff: str | None = None) -> tuple[int, dict[str, str], dict]:  # type: ignore[type-arg]
+    headers = [(b"x-who", who.encode())] if who else []
+    if xff:
+        headers.append((b"x-forwarded-for", xff.encode()))
+    scope = {"type": "http", "path": "/mcp", "method": "POST", "headers": headers, "client": (ip, 1234)}
+    sent: list[dict] = []  # type: ignore[type-arg]
+
+    async def receive():  # type: ignore[no-untyped-def]
+        return {"type": "http.request", "body": b""}
+
+    async def send(message):  # type: ignore[no-untyped-def]
+        sent.append(message)
+
+    await mw(scope, receive, send)
+    start = sent[0]
+    hdrs = {k.decode(): v.decode() for k, v in start.get("headers", [])}
+    return start["status"], hdrs, scope.get("state", {})
+
+
+async def _ok_app(scope, receive, send):  # type: ignore[no-untyped-def]
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"{}"})
+
+
+def _mw(rpm: int = 2) -> McpAccessMiddleware:
+    return McpAccessMiddleware(_ok_app, authenticator=lambda: _Callers(),
+                               limiter=TokenBucketRateLimiter(rpm=rpm, authenticated_rpm=rpm))
+
+
+@pytest.mark.asyncio
+async def test_users_of_one_org_share_the_org_bucket() -> None:
+    mw = _mw(rpm=2)
+    assert (await _call(mw, who="org:acme", ip="1.1.1.1"))[0] == 200
+    assert (await _call(mw, who="org:acme", ip="2.2.2.2"))[0] == 200
+    status, headers, _ = await _call(mw, who="org:acme", ip="3.3.3.3")
+    assert status == 429
+    assert int(headers["retry-after"]) >= 1
+    assert (await _call(mw, who="org:other", ip="3.3.3.3"))[0] == 200
+
+
+@pytest.mark.asyncio
+async def test_users_behind_one_ip_have_their_own_buckets() -> None:
+    mw = _mw(rpm=1)
+    assert (await _call(mw, who="user:a"))[0] == 200
+    assert (await _call(mw, who="user:b"))[0] == 200
+    assert (await _call(mw, who="user:a"))[0] == 429
+
+
+@pytest.mark.asyncio
+async def test_no_login_is_rate_limited_by_ip_before_the_401() -> None:
+    mw = _mw(rpm=1)
+    assert (await _call(mw, ip="9.9.9.9"))[0] == 401
+    assert (await _call(mw, ip="9.9.9.9"))[0] == 429  # guessing keys costs a token too
+    assert (await _call(mw, ip="8.8.8.8"))[0] == 401
+
+
+@pytest.mark.asyncio
+async def test_login_check_down_is_503() -> None:
+    status, headers, _ = await _call(_mw(), who="down")
+    assert status == 503 and headers["retry-after"] == "30"
+
+
+@pytest.mark.asyncio
+async def test_caller_and_ip_are_left_for_the_tools() -> None:
+    status, _, state = await _call(_mw(), who="user:a", ip="5.5.5.5")
+    assert status == 200
+    assert state["mcp_caller"].user_id == "a"
+    assert state["mcp_client_ip"] == "5.5.5.5"
+
+
+@pytest.mark.asyncio
+async def test_forwarded_for_is_only_trusted_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp_server import middleware
+
+    _, _, state = await _call(_mw(), who="user:a", ip="172.18.0.2", xff="6.6.6.6")
+    assert state["mcp_client_ip"] == "172.18.0.2"
+    monkeypatch.setattr(middleware, "settings", dataclasses.replace(middleware.settings, trust_forwarded_for=True))
+    _, _, state = await _call(_mw(), who="user:a", ip="172.18.0.2", xff="1.2.3.4, 6.6.6.6")
+    assert state["mcp_client_ip"] == "6.6.6.6"  # the hop our proxy saw, not the spoofable first entry
+
+
+def test_bucket_count_is_bounded() -> None:
+    limiter = TokenBucketRateLimiter(rpm=10, max_buckets=100)
+    for i in range(1000):
+        limiter.check_key(f"ip:{i}", 10)
+    assert len(limiter._buckets) == 100
+
+
+@pytest.mark.asyncio
+async def test_other_paths_pass_through() -> None:
+    mw = _mw()
+    scope = {"type": "http", "path": "/health", "method": "GET", "headers": [], "client": ("1.1.1.1", 1)}
+    sent: list[dict] = []  # type: ignore[type-arg]
+
+    async def receive():  # type: ignore[no-untyped-def]
+        return {"type": "http.request"}
+
+    async def send(message):  # type: ignore[no-untyped-def]
+        sent.append(message)
+
+    await mw(scope, receive, send)
+    assert sent[0]["status"] == 200

@@ -1,22 +1,20 @@
-"""Optional Supabase JWT authentication for the MCP server.
+"""Who is calling: Supabase access tokens (OAuth or session) and organization API keys.
 
-When ``SUPABASE_JWT_SECRET`` is set, Bearer tokens are validated and the caller
-gets an elevated rate limit. When the secret is empty, auth is disabled and all
-callers are treated as anonymous (free tier).
+Decisions (MCP release checklist, 2026-12-07):
 
-Design:
-- **Permissive by default** — a missing or invalid token never blocks the
-  request; it just falls back to anonymous (lower rate limit).
-- **Scope-based gating** — tools can require ``mcp:tools:premium`` via
-  ``require_scope()``. Scopes are read from the JWT ``app_metadata.mcp_scopes``
-  claim (a JSON array set by Supabase admin or Stripe webhook).
-- **Zero extra latency** — JWT signature verification is local (HMAC-SHA256),
-  no round-trip to Supabase.
-- **Organization API keys** (platform Epic 2 step 12, option B, 2026-11-19) — an
-  agent sends its organization's platform API key in ``X-API-Key``; the key
-  resolves to the org, and the org's ``api`` plan decides premium: API Pro (or
-  Enterprise) unlocks ``mcp:tools:premium``. One plan, billed per org, for the
-  REST API and MCP alike. Per-user premium from a JWT keeps working.
+- **/mcp requires a login.** Any account works for the free tier; there is no anonymous
+  use. The middleware (``mcp_server.middleware``) answers a request without valid
+  credentials with 401 and a ``WWW-Authenticate`` header that points at the protected
+  resource metadata, which is how claude.ai and other OAuth clients find the login.
+- **Two ways to log in.** ``Authorization: Bearer <access token>`` issued by Supabase Auth
+  (its OAuth 2.1 server for claude.ai, or a session token from the /auth page), or
+  ``X-API-Key: gi_...``, an organization's platform API key.
+- **Token validation** is local: signature (asymmetric keys from Supabase's JWKS, or the
+  legacy HS256 secret when configured), ``exp``, ``iss`` (this project's Supabase Auth) and
+  ``aud``. The token is never sent anywhere: upstream calls use the server's own keys.
+- **Tiers.** Every account has ``mcp:tools:free``. ``mcp:tools:premium`` comes from the
+  user's ``app_metadata.mcp_scopes`` (set by the Stripe webhook or an admin) or from an
+  API key whose organization has the API Pro (or Enterprise) plan.
 """
 
 from __future__ import annotations
@@ -43,116 +41,73 @@ logger = logging.getLogger(__name__)
 SCOPE_FREE = "mcp:tools:free"
 SCOPE_PREMIUM = "mcp:tools:premium"
 
+# Why a request carries no usable login (None: it does).
+FAIL_MISSING = "missing"  # no Authorization / X-API-Key at all
+FAIL_INVALID = "invalid_token"  # credentials present but not valid
+FAIL_UNAVAILABLE = "unavailable"  # could not be checked now (JWKS or Supabase unreachable)
+
 
 @dataclass(frozen=True)
 class AuthContext:
-    """Caller identity extracted from a validated JWT (or anonymous fallback)."""
+    """The caller: an account, an organization (API key), or nobody."""
 
     authenticated: bool = False
     user_id: str | None = None
     email: str | None = None
     role: str = "anon"
-    scopes: frozenset[str] = field(default_factory=lambda: frozenset({SCOPE_FREE}))
+    scopes: frozenset[str] = field(default_factory=frozenset)
     # Set when the caller used an organization API key.
     org_id: str | None = None
     auth_method: str = "anon"  # "anon", "jwt" or "api_key"
-    # The key could not be checked (Supabase unreachable). Free tools still work;
-    # a premium tool says "retry" instead of wrongly saying "upgrade".
-    auth_unavailable: bool = False
+    # OAuth client that obtained the token (claude.ai, ...), when the token names one.
+    client_id: str | None = None
+    failure: str | None = FAIL_MISSING
 
     @property
-    def rate_limit_rpm(self) -> int:
-        """Return the rate limit tier for this caller."""
-        if self.authenticated:
-            return settings.rate_limit_authenticated_rpm
-        return settings.rate_limit_rpm
+    def auth_unavailable(self) -> bool:
+        """The credentials could not be checked (not: they were wrong)."""
+        return self.failure == FAIL_UNAVAILABLE
+
+    @property
+    def rate_limit_key(self) -> str | None:
+        """Organization first, then user; None for a caller identified only by IP."""
+        if self.org_id:
+            return f"org:{self.org_id}"
+        if self.user_id:
+            return f"user:{self.user_id}"
+        return None
 
     def has_scope(self, scope: str) -> bool:
-        """Check if the caller has a specific scope."""
         return scope in self.scopes
 
 
-# Singleton anonymous context (avoids allocation on every unauthenticated request)
 ANONYMOUS = AuthContext()
-
-
-def auth_enabled() -> bool:
-    """True when a JWT secret is configured."""
-    return bool(settings.supabase_jwt_secret)
-
-
-def validate_token(bearer_token: str) -> AuthContext:
-    """Validate a Supabase JWT and return the caller context.
-
-    Returns ``ANONYMOUS`` (not raises) when:
-    - Auth is disabled (no JWT secret configured)
-    - Token is expired, malformed, or has an invalid signature
-
-    This keeps auth **permissive** — bad tokens degrade to anon, never block.
-    """
-    if not auth_enabled():
-        return ANONYMOUS
-
-    try:
-        payload: dict[str, Any] = jwt.decode(
-            bearer_token,
-            settings.supabase_jwt_secret,
-            algorithms=["HS256"],
-            audience="authenticated",
-        )
-    except jwt.ExpiredSignatureError:
-        logger.debug("JWT expired")
-        return ANONYMOUS
-    except jwt.InvalidTokenError as exc:
-        logger.debug("JWT invalid: %s", exc)
-        return ANONYMOUS
-
-    # Extract scopes from app_metadata.mcp_scopes (set by admin/webhook)
-    app_metadata = payload.get("app_metadata", {})
-    raw_scopes = app_metadata.get("mcp_scopes", [])
-    if isinstance(raw_scopes, list):
-        scopes = frozenset(raw_scopes) | {SCOPE_FREE}
-    else:
-        scopes = frozenset({SCOPE_FREE})
-
-    return AuthContext(
-        authenticated=True,
-        user_id=payload.get("sub"),
-        email=payload.get("email"),
-        role=payload.get("role", "authenticated"),
-        scopes=scopes,
-        auth_method="jwt",
-    )
+INVALID = AuthContext(failure=FAIL_INVALID)
+UNAVAILABLE = AuthContext(failure=FAIL_UNAVAILABLE)
 
 
 def require_scope(ctx: AuthContext, scope: str) -> None:
-    """Raise ToolError if the caller lacks the required scope.
-
-    Call this at the top of any premium tool handler::
-
-        require_scope(auth_ctx, SCOPE_PREMIUM)
-
-    Anonymous callers and authenticated callers without the scope both get a
-    structured error telling them how to upgrade.
-    """
+    """Raise a ToolError that tells the caller how to get ``scope`` if they lack it."""
     if ctx.has_scope(scope):
         return
     if ctx.auth_unavailable:
         raise ToolError(json.dumps({
             "error": "auth_unavailable",
-            "message": "Your API key could not be checked right now.",
-            "fix": "Retry in a moment; free tools keep working meanwhile.",
+            "message": "Your login could not be checked right now.",
+            "fix": "Retry in a moment.",
             "retryable": True,
+            "retry_after_seconds": 30,
         }))
     raise ToolError(json.dumps({
         "error": "premium_required",
-        "message": f"This tool requires the '{scope}' scope",
+        "message": f"This tool needs the '{scope}' scope, which your account does not have.",
         "fix": (
-            "Send your organization's Geo Insights API key in the X-API-Key header; "
-            "premium MCP tools come with the API Pro plan: visit https://geo-insights.nl "
-            "(organization settings, billing). A Supabase JWT carrying this scope, sent as "
-            "'Authorization: Bearer <token>', also works (get one at https://mcp.geo-insights.nl/auth)."
+            "Premium MCP tools come with the API Pro plan of your organization (https://geo-insights.nl, "
+            "organization settings, billing), used through an organization API key in the X-API-Key "
+            "header, or with a premium subscription on the account you log in with "
+            "(https://mcp.geo-insights.nl/pricing)."
         ),
+        "retryable": False,
         "authenticated": ctx.authenticated,
         "scopes": sorted(ctx.scopes),
         "required_scope": scope,
@@ -160,38 +115,137 @@ def require_scope(ctx: AuthContext, scope: str) -> None:
 
 
 def extract_bearer(authorization: str) -> str | None:
-    """Extract the token from an ``Authorization: Bearer <token>`` header.
-
-    Returns ``None`` if the header is missing, empty, or not a Bearer scheme.
-    """
+    """The token from ``Authorization: Bearer <token>``; None if absent or another scheme."""
     if not authorization:
         return None
     parts = authorization.split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer":
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
         return None
-    return parts[1]
+    return parts[1].strip()
 
 
-def auth_from_headers(headers: dict[str, str] | None) -> AuthContext:
-    """Extract and validate auth from HTTP request headers.
+# -- Access tokens ---------------------------------------------------------------
 
-    Convenience for use inside MCP tool handlers via the SDK Context::
+ASYMMETRIC_ALGS = frozenset({"RS256", "RS384", "RS512", "PS256", "ES256", "ES384", "EdDSA"})
+_LEEWAY_SECONDS = 30
 
-        @mcp.tool()
-        async def my_premium_tool(x: int, ctx: Context) -> str:
-            auth = auth_from_headers(ctx.headers)
-            require_scope(auth, SCOPE_PREMIUM)
-            ...
 
-    Returns ANONYMOUS if headers are None or no valid Bearer token is present.
+class JwtVerifier:
+    """Checks Supabase-issued access tokens: signature, exp, iss, aud.
+
+    Asymmetric keys come from the issuer's JWKS, fetched with httpx (never blocking the
+    event loop) and cached for ``jwks_ttl`` seconds. A token with an unknown ``kid``
+    refreshes the cache at most once per ``refresh_interval`` seconds (key rotation),
+    so made-up kids cannot turn every request into a JWKS fetch. HS256 is accepted only
+    when the legacy secret is configured.
     """
-    if not headers:
-        return ANONYMOUS
-    auth_header = headers.get("authorization", "")
-    token = extract_bearer(auth_header)
-    if not token:
-        return ANONYMOUS
-    return validate_token(token)
+
+    def __init__(
+        self,
+        *,
+        issuer: str | None = None,
+        jwks_url: str | None = None,
+        audiences: list[str] | None = None,
+        hs256_secret: str | None = None,
+        jwks_ttl: float = 600.0,
+        refresh_interval: float = 60.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.issuer = issuer if issuer is not None else settings.oauth_issuer
+        self.jwks_url = jwks_url if jwks_url is not None else settings.jwks_url
+        self.audiences = audiences if audiences is not None else settings.jwt_audiences
+        self._hs256 = hs256_secret if hs256_secret is not None else settings.supabase_jwt_secret
+        self._ttl = jwks_ttl
+        self._refresh_interval = refresh_interval
+        self._clock = clock
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(5.0), transport=transport)
+        self._keys: dict[str, jwt.PyJWK] = {}
+        self._fetched_at: float | None = None
+        self._last_attempt: float | None = None
+
+    async def _fetch_jwks(self) -> None:
+        self._last_attempt = self._clock()
+        resp = await self._client.get(self.jwks_url)
+        resp.raise_for_status()
+        keys: dict[str, jwt.PyJWK] = {}
+        for raw in resp.json().get("keys", []):
+            if raw.get("use", "sig") != "sig" or not raw.get("kid"):
+                continue
+            try:
+                keys[str(raw["kid"])] = jwt.PyJWK(raw)
+            except jwt.PyJWTError as exc:  # an algorithm we do not support: skip that key
+                logger.warning("Skipping JWKS key %s: %s", raw.get("kid"), exc)
+        self._keys = keys
+        self._fetched_at = self._clock()
+
+    async def _key_for(self, kid: str) -> jwt.PyJWK | None:
+        """The key for ``kid``. Raises httpx errors when the JWKS cannot be fetched."""
+        now = self._clock()
+        stale = self._fetched_at is None or now - self._fetched_at > self._ttl
+        if stale or (kid not in self._keys and (self._last_attempt is None or now - self._last_attempt > self._refresh_interval)):
+            await self._fetch_jwks()
+        return self._keys.get(kid)
+
+    async def verify(self, token: str) -> AuthContext:
+        """The caller this token proves, ``INVALID``, or ``UNAVAILABLE`` (JWKS unreachable)."""
+        try:
+            header = jwt.get_unverified_header(token)
+        except jwt.PyJWTError:
+            return INVALID
+        alg = header.get("alg")
+        key: Any
+        if alg == "HS256":
+            if not self._hs256:
+                return INVALID
+            key = self._hs256
+        elif alg in ASYMMETRIC_ALGS:
+            kid = header.get("kid")
+            if not kid:
+                return INVALID
+            try:
+                jwk = await self._key_for(str(kid))
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("JWKS fetch failed: %s", type(exc).__name__)
+                return UNAVAILABLE
+            if jwk is None:
+                return INVALID
+            key = jwk.key
+        else:
+            return INVALID  # "none" and anything unexpected
+
+        try:
+            payload: dict[str, Any] = jwt.decode(
+                token,
+                key,
+                algorithms=[alg],
+                audience=self.audiences,
+                issuer=self.issuer,
+                leeway=_LEEWAY_SECONDS,
+                options={"require": ["exp", "iss", "aud", "sub"]},
+            )
+        except jwt.PyJWTError as exc:
+            logger.debug("Token rejected: %s", exc)
+            return INVALID
+
+        app_metadata = payload.get("app_metadata") or {}
+        raw_scopes = app_metadata.get("mcp_scopes") if isinstance(app_metadata, dict) else None
+        scopes = {SCOPE_FREE}
+        if isinstance(raw_scopes, list):
+            scopes |= {s for s in raw_scopes if s in (SCOPE_FREE, SCOPE_PREMIUM)}
+        return AuthContext(
+            authenticated=True,
+            user_id=str(payload["sub"]),
+            email=payload.get("email"),
+            role=str(payload.get("role", "authenticated")),
+            scopes=frozenset(scopes),
+            auth_method="jwt",
+            client_id=payload.get("client_id"),
+            failure=None,
+        )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
 
 
 # -- Organization API keys (option B) ----------------------------------------
@@ -207,16 +261,14 @@ class ApiKeyResolver:
 
     Calls ``bgi_catalog.resolve_mcp_access`` (platform migration 049; executable by
     service_role only), which wraps the platform's own rules: ``public.resolve_api_key``
-    and the effective-tier rule (active or trialing, not expired; no row is free). It
-    lives in bgi_catalog because that is the only schema this project exposes over
-    REST; ``public`` is not reachable at all (found in production on 2026-11-19). The
-    key never leaves this process: only its sha256 is sent, as the platform stores it.
+    (keys stored as sha256, revocable, per organization) and the effective-tier rule
+    (active or trialing, not expired; no row is free). The key never leaves this
+    process: only its sha256 is sent.
 
-    Results are cached for ``ttl`` seconds, unknown keys included, so a burst of
-    calls (or of made-up keys) costs one lookup. A revoked key or a cancelled plan
-    therefore takes up to ``ttl`` seconds to stop working. The cache is bounded,
-    oldest first, so many distinct keys cannot grow it without limit. Failures are
-    not cached: the next call tries again.
+    Results are cached for ``ttl`` seconds, unknown keys included, so a burst of calls
+    (or of made-up keys) costs one lookup. A revoked key or a cancelled plan therefore
+    takes up to ``ttl`` seconds to stop working. The cache is bounded, oldest first.
+    Failures are not cached: the next call tries again.
     """
 
     def __init__(
@@ -252,9 +304,12 @@ class ApiKeyResolver:
         return ctx
 
     async def resolve(self, raw_key: str) -> AuthContext:
+        """The organization behind ``raw_key``, ``INVALID``, or ``UNAVAILABLE``."""
         raw_key = raw_key.strip()
-        if not self.enabled or not API_KEY_RE.match(raw_key):
-            return ANONYMOUS
+        if not self.enabled:
+            return UNAVAILABLE if raw_key else INVALID
+        if not API_KEY_RE.match(raw_key):
+            return INVALID
         key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
         hit = self._cache.get(key_hash)
         if hit is not None and hit[0] > self._clock():
@@ -265,34 +320,41 @@ class ApiKeyResolver:
             rows = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
             logger.warning("API key check failed: %s", type(exc).__name__)
-            return AuthContext(auth_unavailable=True)
+            return UNAVAILABLE
         row = rows[0] if isinstance(rows, list) and rows else None
         if row is None or not row.get("org_id") or "read" not in (row.get("scopes") or []):
-            return self._remember(key_hash, ANONYMOUS)
-        org_id = str(row["org_id"])
+            return self._remember(key_hash, INVALID)
         premium = row.get("api_tier") in PREMIUM_TIERS
         return self._remember(key_hash, AuthContext(
             authenticated=True,
             role="api_key",
-            org_id=org_id,
+            org_id=str(row["org_id"]),
             auth_method="api_key",
             scopes=frozenset({SCOPE_FREE, SCOPE_PREMIUM} if premium else {SCOPE_FREE}),
+            failure=None,
         ))
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
 
-async def auth_from_request(headers: Mapping[str, str] | None, resolver: ApiKeyResolver) -> AuthContext:
-    """The caller's context: an organization API key if one is sent, else a JWT, else anonymous.
+class Authenticator:
+    """Headers -> caller. An API key wins over a bearer token when both are sent."""
 
-    Async because checking a key is a network call; running that inside a sync
-    helper on the event loop would stall every concurrent request.
-    """
-    if not headers:
-        return ANONYMOUS
-    key = headers.get(API_KEY_HEADER) or headers.get("X-API-Key")
-    if key:
-        return await resolver.resolve(key)
-    return auth_from_headers(dict(headers))
+    def __init__(self, jwt_verifier: JwtVerifier | None = None, key_resolver: ApiKeyResolver | None = None) -> None:
+        self.jwt = jwt_verifier or JwtVerifier()
+        self.keys = key_resolver or ApiKeyResolver()
 
+    async def authenticate(self, headers: Mapping[str, str] | None) -> AuthContext:
+        if not headers:
+            return ANONYMOUS
+        key = headers.get(API_KEY_HEADER) or headers.get("X-API-Key")
+        if key:
+            return await self.keys.resolve(key)
+        auth_header = headers.get("authorization") or headers.get("Authorization") or ""
+        if not auth_header:
+            return ANONYMOUS
+        token = extract_bearer(auth_header)
+        if token is None:
+            return INVALID
+        return await self.jwt.verify(token)
