@@ -1,0 +1,271 @@
+"""Fake FROST and Supabase upstreams for the in-process MCP contract tests.
+
+They answer at the HTTP level (httpx.MockTransport), so the server's real clients,
+query building, breakers and error classification all run; only the network is fake.
+The data is small and fixed: two measures, one municipality, three sensor sources.
+
+``FakeUpstream.fail`` makes every request to that upstream fail in a chosen way, for
+the outage tests.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+
+FROST_BASE = "http://frost.test/FROST-Server/v1.1"
+SUPABASE_URL = "http://supabase.test"
+
+ROTTERDAM = (51.9225, 4.47917)
+
+
+def _now_iso(minutes_ago: int = 5) -> str:
+    t = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=minutes_ago)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _thing(thing_id: int, name: str, source: str, lat: float, lon: float, n_ds: int) -> dict[str, Any]:
+    return {
+        "@iot.id": thing_id,
+        "name": name,
+        "properties": {"source": source},
+        "Locations": [{"location": {"type": "Point", "coordinates": [lon, lat]}}],
+        "Datastreams@iot.count": n_ds,
+    }
+
+
+THINGS = [
+    _thing(1, "Rotterdam-Statenweg", "luchtmeetnet", 51.9330, 4.4560, 2),
+    _thing(2, "Rotterdam The Hague Airport", "knmi_weather", 51.9569, 4.4375, 1),
+    _thing(3, "SC 12345", "sensor_community", 51.9200, 4.4800, 1),
+]
+
+# (datastream id, thing id, observed property display name, unit symbol)
+DATASTREAMS = [
+    (11, 1, "PM2.5 concentration", "ug/m3"),
+    (12, 1, "NO2 concentration", "ug/m3"),
+    (21, 2, "Air temperature", "Cel"),
+    (31, 3, "PM2.5 concentration", "ug/m3"),
+]
+
+
+def _datastream_row(ds_id: int, thing_id: int, prop: str, unit: str, *, n_obs: int) -> dict[str, Any]:
+    thing = next(t for t in THINGS if t["@iot.id"] == thing_id)
+    return {
+        "@iot.id": ds_id,
+        "name": f"{thing['name']} - {prop}",
+        "unitOfMeasurement": {"symbol": unit},
+        "ObservedProperty": {"name": prop},
+        "Thing": {k: thing[k] for k in ("name", "properties", "Locations")},
+        "Observations": [
+            {"phenomenonTime": _now_iso(5 + 10 * i), "result": 10.0 + ds_id + i} for i in range(n_obs)
+        ],
+    }
+
+
+MEASURES = [
+    {
+        "id": "11111111-1111-4111-8111-111111111111",
+        "name": "Extensive green roof",
+        "name_nl": "Extensief groen dak",
+        "slug": "extensive-green-roof",
+        "category": "water_retention",
+        "scale": "building",
+        "maintenance_level": "low",
+        "data_completeness": 0.9,
+        "updated_at": "2026-12-01T00:00:00+00:00",
+        "description": "Sedum roof",
+        "status": "active",
+        "bgi_measure_scores": [
+            {"goal": "flood", "score": 60, "confidence": "medium"},
+            {"goal": "heat", "score": 50, "confidence": "medium"},
+        ],
+        "measure_costs": [{"cost_type": "capex", "value_typical": 60.0}],
+    },
+    {
+        "id": "22222222-2222-4222-8222-222222222222",
+        "name": "Bioswale (street)",
+        "name_nl": "Wadi",
+        "slug": "bioswale-street",
+        "category": "water_retention",
+        "scale": "street",
+        "maintenance_level": "medium",
+        "data_completeness": 0.8,
+        "updated_at": "2026-11-30T00:00:00+00:00",
+        "description": "Vegetated swale",
+        "status": "active",
+        "bgi_measure_scores": [
+            {"goal": "flood", "score": 80, "confidence": "high"},
+            {"goal": "heat", "score": 30, "confidence": "low"},
+        ],
+        "measure_costs": [{"cost_type": "capex", "value_typical": 120.0}],
+    },
+]
+
+MUNICIPALITIES = [
+    {"cbs_code": "GM0599", "name": "Rotterdam", "province": "Zuid-Holland", "population": 664311, "area_km2": 324.1},
+    {"cbs_code": "GM0344", "name": "Utrecht", "province": "Utrecht", "population": 374238, "area_km2": 99.2},
+]
+
+POLICY_ROWS = [
+    {
+        "requirement_type": "subsidy",
+        "requirement_text": "Subsidie groene daken: EUR 30 per m2",
+        "gemeente_code": "GM0599",
+        "gemeente_name": "Rotterdam",
+        "document_title": "Subsidieregeling Duurzaam Dak",
+        "document_date": "2025-01-15",
+        "source_url": "https://zoek.officielebekendmakingen.nl/gmb-2025-1",
+        "subsidy_amount": 30.0,
+        "subsidy_unit": "EUR/m2",
+        "quantitative_value": None,
+        "quantitative_unit": None,
+        "bgi_measures": {"name": "Extensive green roof", "slug": "extensive-green-roof"},
+    },
+]
+
+
+@dataclass
+class FakeUpstream:
+    """One fake upstream: a handler plus a switch to make it fail."""
+
+    handler: Callable[[httpx.Request], httpx.Response]
+    fail: str | None = None  # None, "timeout", "connect", "http_500", "http_400"
+    requests: list[httpx.Request] = field(default_factory=list)
+
+    def transport(self) -> httpx.MockTransport:
+        def route(request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            if self.fail == "timeout":
+                raise httpx.ReadTimeout("fake timeout", request=request)
+            if self.fail == "connect":
+                raise httpx.ConnectError("fake connect error", request=request)
+            if self.fail and self.fail.startswith("http_"):
+                return httpx.Response(int(self.fail[5:]), json={"message": "fake"})
+            return self.handler(request)
+
+        return httpx.MockTransport(route)
+
+
+# -- FROST ---------------------------------------------------------------------
+
+
+def _frost_handler(request: httpx.Request) -> httpx.Response:
+    path = urlparse(str(request.url)).path.rsplit("/", 1)[-1]
+    params = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+    flt = params.get("$filter", "")
+    m_source = re.search(r"properties/source eq '([^']*)'", flt)
+    source = m_source.group(1) if m_source else None
+
+    if path == "Things":
+        things = [t for t in THINGS if source is None or t["properties"]["source"] == source]
+        body: dict[str, Any] = {"value": [] if params.get("$top") == "0" else things}
+        if params.get("$count") == "true":
+            body["@iot.count"] = len(things)
+        return httpx.Response(200, json=body)
+
+    if path == "Datastreams":
+        rows = DATASTREAMS
+        m_ids = re.search(r"id in \(([\d,]+)\)", flt)
+        if m_ids:
+            wanted = {int(x) for x in m_ids.group(1).split(",")}
+            rows = [r for r in rows if r[0] in wanted]
+        m_prop = re.search(r"ObservedProperty/name eq '([^']*)'", flt)
+        if m_prop:
+            rows = [r for r in rows if r[2] == m_prop.group(1)]
+        if source is not None:
+            src_things = {t["@iot.id"] for t in THINGS if t["properties"]["source"] == source}
+            rows = [r for r in rows if r[1] in src_things]
+        expand = params.get("$expand", "")
+        n_obs = 0 if "Observations" not in expand else (1 if "$top=1;" in expand else 3)
+        out = [_datastream_row(*r, n_obs=n_obs) for r in rows]
+        if "Observations" not in expand:
+            for row in out:
+                row.pop("Observations")
+        body = {"value": [] if params.get("$top") == "0" else out}
+        if params.get("$count") == "true":
+            body["@iot.count"] = len(out)
+        return httpx.Response(200, json=body)
+
+    if path == "Observations":
+        return httpx.Response(200, json={"value": [{"phenomenonTime": _now_iso(5), "result": 12.0}]})
+
+    return httpx.Response(404, json={"message": f"no fake for {path}"})
+
+
+# -- Supabase (PostgREST) ------------------------------------------------------
+
+
+def _eq(params: dict[str, str], key: str) -> str | None:
+    v = params.get(key)
+    return v[3:] if v and v.startswith("eq.") else None
+
+
+def _supabase_handler(request: httpx.Request) -> httpx.Response:
+    url = urlparse(str(request.url))
+    path = url.path.split("/rest/v1/", 1)[-1]
+    params = {k: v[0] for k, v in parse_qs(url.query).items()}
+
+    if path.startswith("rpc/"):
+        fn = path[4:]
+        args = json.loads(request.content or b"{}")
+        if fn == "mcp_find_municipalities":
+            rows = MUNICIPALITIES
+            if args.get("p_code"):
+                rows = [m for m in rows if m["cbs_code"] == str(args["p_code"]).upper()]
+            if args.get("p_name"):
+                rows = [m for m in rows if str(args["p_name"]).lower() in m["name"].lower()]
+            if args.get("p_province"):
+                rows = [m for m in rows if str(args["p_province"]).lower() in (m["province"] or "").lower()]
+            return httpx.Response(200, json=rows[: int(args.get("p_limit") or 20)])
+        if fn == "mcp_context_at":
+            return httpx.Response(200, json=[{
+                "buurt_code": "BU05990110", "buurt_name": "Stadsdriehoek", "wijk_code": "WK059901",
+                "gemeente_code": "GM0599", "gemeente_name": "Rotterdam", "population_density": 9000.0,
+                "match": "contains",
+            }])
+        if fn == "resolve_mcp_access":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404, json={"code": "PGRST202", "message": f"no fake for rpc {fn}"})
+
+    if path == "bgi_measures":
+        rows = [m for m in MEASURES if m["status"] == "active"]
+        if (slug := _eq(params, "slug")) is not None:
+            rows = [m for m in rows if m["slug"] == slug]
+        if (mid := _eq(params, "id")) is not None:
+            rows = [m for m in rows if m["id"] == mid]
+        if (cat := _eq(params, "category")) is not None:
+            rows = [m for m in rows if m["category"] == cat]
+        return httpx.Response(200, json=rows[: int(params.get("limit", "100"))])
+    if path == "measure_policy_context":
+        rows = POLICY_ROWS
+        if (code := _eq(params, "gemeente_code")) is not None:
+            rows = [r for r in rows if r["gemeente_code"] == code]
+        return httpx.Response(200, json=rows)
+    if path == "policy_profiles":
+        name = _eq(params, "name")
+        if name not in ("Balanced", "Heat-focused"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json=[{
+            "id": 1, "name": name,
+            "policy_weights": [{"goal": "flood", "weight": 1.0}, {"goal": "heat", "weight": 2.0 if name == "Heat-focused" else 1.0}],
+        }])
+    if path in ("measure_performance", "measure_costs", "measure_co_benefits",
+                "measure_constraints", "measure_site_requirements", "measure_evidence"):
+        return httpx.Response(200, json=[])
+    return httpx.Response(404, json={"code": "PGRST205", "message": f"no fake for {path}"})
+
+
+def make_frost() -> FakeUpstream:
+    return FakeUpstream(_frost_handler)
+
+
+def make_supabase() -> FakeUpstream:
+    return FakeUpstream(_supabase_handler)

@@ -82,20 +82,29 @@ python -m pytest tests/ -q
 python -m pytest tests/ -q -m integration
 
 # Lint
-python -m ruff check app/ tests/ scripts/
+python -m ruff check app/ tests/ scripts/ mcp_server/
 
 # Lint auto-fix
-python -m ruff check app/ tests/ scripts/ --fix
+python -m ruff check app/ tests/ scripts/ mcp_server/ --fix
 
-# Type-check (mypy, strict on app/)
-python -m mypy app/
+# Type-check (mypy over the connector and the MCP server)
+python -m mypy app/ mcp_server/
+
+# MCP contract tests only (official MCP client against a real in-process server with fake
+# FROST/Supabase; part of the unit run above). Against staging instead:
+#   MCP_CONTRACT_URL=https://mcp-staging.geo-insights.nl/mcp MCP_CONTRACT_TOKEN=... python -m pytest tests/mcp_contract
+# After an intended change to tools/list, refresh the snapshot and commit it with the change:
+#   MCP_UPDATE_SNAPSHOTS=1 python -m pytest tests/mcp_contract
+python -m pytest tests/mcp_contract -q
 ```
+
+CI (`.github/workflows/ci.yml`) runs the same gate plus gitleaks and pip-audit.
 
 ### Done-gate (verification gate for any task)
 A task is done when **all three** pass with zero errors, in an environment with `requirements-dev.txt` installed:
 ```bash
 python -m pip install -r requirements-dev.txt
-python -m pytest tests/ -q && python -m ruff check app/ tests/ scripts/ && python -m mypy app/
+python -m pytest tests/ -q && python -m ruff check app/ tests/ scripts/ mcp_server/ && python -m mypy app/ mcp_server/
 ```
 
 ## Parallel work

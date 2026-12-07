@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from typing import NoReturn
 
 import httpx
 from mcp.server.caching import CacheHint
@@ -16,6 +17,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.streamable_http import TransportSecuritySettings
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mcp_server import catalog_tools
@@ -91,7 +95,7 @@ def _get_client() -> FrostReadClient:
     return _frost_client
 
 
-def _raise_frost_error(exc: Exception) -> None:
+def _raise_frost_error(exc: Exception) -> NoReturn:
     """Convert FROST errors to ToolError (sets isError=true at protocol level)."""
     raise ToolError(json.dumps(classify_frost_error(exc)))
 
@@ -119,7 +123,7 @@ def _get_key_resolver() -> ApiKeyResolver:
     return _key_resolver
 
 
-def _raise_supabase_error(exc: Exception) -> None:
+def _raise_supabase_error(exc: Exception) -> NoReturn:
     """Convert Supabase errors to ToolError."""
     raise ToolError(json.dumps(classify_supabase_error(exc)))
 
@@ -533,55 +537,16 @@ async def compare_measures(measure_slugs: list[str]) -> CompareResult:
         _raise_supabase_error(exc)
 
 
-# Combine MCP transport with the freshness monitoring endpoint.
-# The MCP app owns /mcp; we mount it inside a parent Starlette app
-# that also serves /freshness for healthchecks and operational monitoring.
-app = mcp.streamable_http_app(
-    host="0.0.0.0",
-    transport_security=TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=[
-            "mcp.geo-insights.nl",
-            "localhost",
-            "localhost:8030",
-        ],
-        # Browser clients send an Origin; anything not listed gets 403 "Invalid
-        # Origin header". claude.ai connectors call server-side (no Origin), but
-        # its browser features and the MCP Inspector (localhost) do send one.
-        allowed_origins=[
-            "https://claude.ai",
-            "https://claude.com",
-            "http://localhost:*",
-            "http://127.0.0.1:*",
-        ],
-    ),
-)
-app.routes.insert(0, Route("/freshness", freshness_endpoint))
+# -- HTTP app ----------------------------------------------------------------
 
 
-async def health_endpoint(request):  # type: ignore[no-untyped-def]
+async def health_endpoint(request: Request) -> JSONResponse:
     """Liveness for the container healthcheck (GET /health in the FROST host's compose file).
 
     Answers without calling FROST or Supabase: Caddy waits for this container to be healthy,
     so a slow upstream must not mark it unhealthy. Upstream state is what /freshness reports."""
-    from starlette.responses import JSONResponse as _JSONResponse
-    return _JSONResponse({"status": "ok"})
+    return JSONResponse({"status": "ok"})
 
-
-app.routes.insert(0, Route("/health", health_endpoint))
-
-# Auth + Pricing HTML pages
-app.routes.insert(0, Route("/auth", auth_page))
-app.routes.insert(0, Route("/pricing", pricing_page))
-app.routes.insert(0, Route("/payment/success", payment_success_page))
-# Consent page of Supabase's OAuth 2.1 server (issue #50): Supabase sends users to
-# Site URL + "/oauth/consent", so the Site URL must be https://mcp.geo-insights.nl.
-app.routes.insert(0, Route("/oauth/consent", consent_page))
-# No /.well-known/oauth-protected-resource yet: Supabase's OAuth server is on
-# (2026-12-07), but this server does not challenge with a 401 or check OAuth tokens
-# yet, and advertising the metadata before that makes strict clients try a login flow
-# that cannot finish. Anonymous calls get the free tier; premium comes from X-API-Key
-# or a Supabase JWT. Real OAuth: GitHub issue #50.
 
 # Glama connector ownership verification
 # https://glama.ai/mcp/connectors — must be served at /.well-known/glama.json
@@ -591,14 +556,71 @@ _GLAMA_CLAIM = {
 }
 
 
-async def _glama_claim_endpoint(request):  # type: ignore[no-untyped-def]
-    from starlette.responses import JSONResponse as _JSONResponse
-    return _JSONResponse(_GLAMA_CLAIM)
+async def _glama_claim_endpoint(request: Request) -> JSONResponse:
+    return JSONResponse(_GLAMA_CLAIM)
 
 
-app.routes.insert(0, Route("/.well-known/glama.json", _glama_claim_endpoint))
+ALLOWED_HOSTS = [
+    "mcp.geo-insights.nl",
+    "mcp-staging.geo-insights.nl",
+    # Local runs, the MCP Inspector and the in-process contract tests (any port).
+    "localhost:*",
+    "127.0.0.1:*",
+    "localhost",
+]
 
-# Stripe payment endpoints (only when STRIPE_SECRET_KEY is configured)
-if stripe_enabled():
-    app.routes.insert(0, Route("/webhook/stripe", stripe_webhook_endpoint, methods=["POST"]))
-    app.routes.insert(0, Route("/checkout", create_checkout_endpoint, methods=["POST"]))
+# Browser clients send an Origin; anything not listed gets 403 "Invalid Origin header".
+# claude.ai connectors call server-side (no Origin), but its browser features and the MCP
+# Inspector (localhost) do send one.
+ALLOWED_ORIGINS = [
+    "https://claude.ai",
+    "https://claude.com",
+    "http://localhost:*",
+    "http://127.0.0.1:*",
+]
+
+
+def build_app() -> Starlette:
+    """The ASGI app: the MCP transport at /mcp plus the plain HTTP routes.
+
+    A function so tests can build a fresh app: each app owns a session manager, and a
+    session manager can be started only once.
+    """
+    starlette_app = mcp.streamable_http_app(
+        host="0.0.0.0",
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=ALLOWED_HOSTS,
+            allowed_origins=ALLOWED_ORIGINS,
+        ),
+    )
+    routes = [
+        Route("/freshness", freshness_endpoint),
+        Route("/health", health_endpoint),
+        # Auth + Pricing HTML pages
+        Route("/auth", auth_page),
+        Route("/pricing", pricing_page),
+        Route("/payment/success", payment_success_page),
+        # Consent page of Supabase's OAuth 2.1 server (#50): Supabase sends users to
+        # Site URL + "/oauth/consent", so the Site URL must be https://mcp.geo-insights.nl.
+        Route("/oauth/consent", consent_page),
+        Route("/.well-known/glama.json", _glama_claim_endpoint),
+    ]
+    # Stripe payment endpoints (only when STRIPE_SECRET_KEY is configured)
+    if stripe_enabled():
+        routes += [
+            Route("/webhook/stripe", stripe_webhook_endpoint, methods=["POST"]),
+            Route("/checkout", create_checkout_endpoint, methods=["POST"]),
+        ]
+    # In front of /mcp, so these paths never reach the MCP transport.
+    for route in reversed(routes):
+        starlette_app.routes.insert(0, route)
+    return starlette_app
+
+
+# No /.well-known/oauth-protected-resource: there is no OAuth authorization server
+# behind this resource yet (Supabase's OAuth server is off), and advertising one
+# makes strict clients try a login flow that cannot work. Anonymous calls get the
+# free tier; premium comes from X-API-Key or a Supabase JWT. Real OAuth: see the
+# GitHub issue "MCP server: OAuth login for claude.ai custom connectors".
+app = build_app()
