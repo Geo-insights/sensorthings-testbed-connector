@@ -118,6 +118,10 @@ class PolicyResult(BaseModel):
     gemeente_name: str
     requirements: list[PolicyRequirement]
     count: int
+    truncated: bool = Field(
+        default=False,
+        description="More requirements are on record than were returned: raise limit or filter by measure_slug",
+    )
     last_updated: str | None = None
 
 

@@ -38,6 +38,7 @@ from mcp_server.validation import (
     POLICY_PROFILES,
     check_cbs_code,
     check_choice,
+    check_coverage,
     check_keyword,
     check_name,
     check_slug,
@@ -51,7 +52,7 @@ logger = logging.getLogger(__name__)
 
 def _error_json(error: str, message: str, fix: str) -> str:
     import json
-    return json.dumps({"error": error, "message": message, "fix": fix})
+    return json.dumps({"error": error, "message": message, "fix": fix, "retryable": False})
 
 
 VALID_GOALS = GOALS
@@ -316,8 +317,10 @@ async def get_policy_requirements(
     client: SupabaseReadClient,
     gemeente_code_or_name: str,
     measure_slug: str | None = None,
+    limit: int = 20,
 ) -> PolicyResult:
     """Per-municipality regulatory requirements from Officiele Bekendmakingen."""
+    limit = _check_limit(limit, 100)
     # Resolve name to code if needed
     raw = gemeente_code_or_name.strip()
     if not raw:
@@ -360,7 +363,7 @@ async def get_policy_requirements(
                   "bgi_measures(name,slug)",
         "gemeente_code": f"eq.{gemeente_code}",
         "order": "requirement_type,document_date.desc",
-        "limit": "100",
+        "limit": str(limit + 1),  # one more than asked: tells whether there are more
     }
 
     if measure_slug and measure_slug.strip():
@@ -377,6 +380,8 @@ async def get_policy_requirements(
         params["bgi_measures.slug"] = f"eq.{slug}"
 
     rows = await client.get("measure_policy_context", params=params)
+    truncated = len(rows) > limit
+    rows = rows[:limit]
 
     requirements = [
         PolicyRequirement(
@@ -400,6 +405,7 @@ async def get_policy_requirements(
         gemeente_name=gemeente_name,
         requirements=requirements,
         count=len(requirements),
+        truncated=truncated,
         last_updated=None,
     )
 
@@ -586,6 +592,7 @@ async def get_context_summary(
             f"Coordinates lat={lat}, lon={lon} are outside valid range",
             "Latitude must be -90..90, longitude -180..180",
         ))
+    check_coverage(lat, lon, "context")
 
     # The buurt containing the point (else the nearest within 2 km), with its
     # municipality and CBS indicators, in one call to bgi_catalog.mcp_context_at.

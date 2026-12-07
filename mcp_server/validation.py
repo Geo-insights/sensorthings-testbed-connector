@@ -141,3 +141,36 @@ def check_name(field: str, value: str | None) -> str | None:
                     f"Use letters, spaces, apostrophes, hyphens and parentheses, at most {MAX_NAME_LENGTH} "
                     "characters (e.g. 'Rotterdam', \"'s-Gravenhage\", 'Zuid-Holland')")
     return value
+
+
+# -- Coverage ------------------------------------------------------------------------
+#
+# The data covers the Netherlands. A point elsewhere is a valid coordinate that can only
+# ever return nothing, so it gets its own error instead of an empty result: the usual
+# cause is lat and lon swapped (Rotterdam as lat=4.47, lon=51.92).
+
+# (south, north, west, east), WGS84 degrees, with a margin of a few km.
+COVERAGE: dict[str, tuple[float, float, float, float]] = {
+    # Land, plus the Dutch North Sea where KNMI has platform stations.
+    "sensors": (50.65, 55.80, 2.50, 7.30),
+    # Neighbourhood (CBS buurt) data: land only.
+    "context": (50.70, 53.60, 3.30, 7.25),
+}
+
+
+def in_coverage(lat: float, lon: float, area: str = "sensors") -> bool:
+    south, north, west, east = COVERAGE[area]
+    return south <= lat <= north and west <= lon <= east
+
+
+def check_coverage(lat: float, lon: float, area: str = "sensors") -> None:
+    """outside_coverage for a valid coordinate outside the Netherlands."""
+    if in_coverage(lat, lon, area):
+        return
+    south, north, west, east = COVERAGE[area]
+    fix = f"Use a point in the Netherlands: lat {south:g} to {north:g}, lon {west:g} to {east:g}"
+    if in_coverage(lon, lat, area):
+        fix = f"lat and lon look swapped: try lat={lon}, lon={lat}"
+    raise error("outside_coverage",
+                f"lat={lat}, lon={lon} is outside the area this server has data for (the Netherlands)",
+                fix)

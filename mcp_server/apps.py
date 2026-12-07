@@ -28,6 +28,7 @@ from mcp_types import ToolAnnotations
 
 from mcp_server import tools as tool_impls
 from mcp_server.errors import classify_frost_error
+from mcp_server.params import End, HistoryLimit, Lat, Lon, ParameterName, RadiusKm, Start
 from mcp_server.schemas import HistoryResult
 
 logger = logging.getLogger(__name__)
@@ -76,41 +77,23 @@ apps.add_html_resource(
     annotations=READ_ONLY_ANNOTATIONS,
 )
 async def get_readings_history(
-    lat: float,
-    lon: float,
-    parameter: str,
-    start: str,
-    end: str | None = None,
-    radius_km: float = 10.0,
-    limit: int = 100,
+    lat: Lat,
+    lon: Lon,
+    parameter: ParameterName,
+    start: Start,
+    end: End = None,
+    radius_km: RadiusKm = 10.0,
+    limit: HistoryLimit = 100,
     ctx: Context | None = None,
 ) -> HistoryResult:
-    """Get historical environmental readings near a location over a time range.
+    """Get the readings of one parameter near a point over a time range (at most 30 days).
 
-    Use this for trend analysis, comparisons, and time-series queries.
-    Unlike get_latest_readings (which returns only the most recent value),
-    this returns multiple observations per station within the time window.
+    For trends and comparisons: unlike get_latest_readings, it returns every observation
+    in the window. Returns up to 100 stations, nearest first, each with distance_km and
+    its readings in time order, plus the parameter's unit and the time range covered.
 
-    Args:
-        lat: Latitude in WGS84 (e.g. 51.92 for Rotterdam)
-        lon: Longitude in WGS84 (e.g. 4.47 for Rotterdam)
-        parameter: Parameter name or alias (required — e.g. "temperature",
-                   "pm25", "no2"). Use get_parameters() for valid names.
-        start: Start of time range in ISO 8601 (e.g. "2026-11-01T00:00:00Z")
-        end: End of time range in ISO 8601 (default: now)
-        radius_km: Search radius in kilometers (greater than 0, at most 50; default 10)
-        limit: Maximum readings per station (at least 1; default 100, capped at 1000)
-
-    Returns up to 100 stations, nearest first, each with distance_km and a
-    time-ordered array of readings, plus parameter info and the actual time
-    range covered. end must be after start; the window is at most 30 days.
-
-    Hosts that support MCP Apps render this as an interactive chart; other
-    clients receive the same structured result as plain data.
-
-    Invalid coordinates, radius, limit, unrecognized parameters, or unparseable
-    dates return a structured error. Data source errors carry "retryable": if
-    false (query_rejected), retrying will not help.
+    Hosts that support MCP Apps show the result as an interactive chart; other clients
+    get the same structured result.
 
     Premium tool: needs a premium account or an organization API key on API Pro.
     """

@@ -44,11 +44,6 @@ HAPPY_CALLS: dict[str, dict[str, Any]] = {
 }
 
 
-# Known gaps, each closed by a later phase of the release checklist. Remove a name here
-# when its gap is fixed; the strict xfail makes a fixed gap fail until it is removed.
-NO_OUTPUT_SCHEMA = {"get_measure_detail"}  # returns a JSON string today (phase 2)
-
-
 def _snapshot_of(tools: list[Any]) -> list[dict[str, Any]]:
     return [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in sorted(tools, key=lambda t: t.name)]
 
@@ -98,19 +93,11 @@ def _describes_the_result(schema: dict[str, Any] | None) -> bool:
 async def test_every_tool_declares_an_output_schema(mcp_target: Target) -> None:
     async with mcp_target.client() as client:
         missing = {t.name for t in await _tools(client) if not _describes_the_result(t.output_schema)}
-    assert missing == NO_OUTPUT_SCHEMA
-
-
-def _happy_params() -> list[Any]:
-    return [
-        pytest.param(name, marks=pytest.mark.xfail(strict=True, reason="no outputSchema yet"))
-        if name in NO_OUTPUT_SCHEMA else name
-        for name in sorted(HAPPY_CALLS)
-    ]
+    assert missing == set()
 
 
 @pytest.mark.inprocess_only
-@pytest.mark.parametrize("name", _happy_params())
+@pytest.mark.parametrize("name", sorted(HAPPY_CALLS))
 async def test_happy_call_returns_valid_structured_content(mcp_target: Target, name: str) -> None:
     async with mcp_target.client(headers=mcp_target.premium_headers or mcp_target.headers) as client:
         tools = {t.name: t for t in await _tools(client)}
