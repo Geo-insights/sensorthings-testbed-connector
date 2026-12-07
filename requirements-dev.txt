@@ -7,3 +7,4 @@
 -r mcp_server/requirements.txt
 pytest-asyncio>=1.0,<2.0
 mypy>=2.4,<3.0
+pglast>=8.0,<9.0  # parses deploy/supabase/*.sql in tests/test_supabase_sql.py
