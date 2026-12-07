@@ -194,6 +194,60 @@ async def test_policy_unknown_name_is_not_found():
         await catalog_tools.get_policy_requirements(client, "Atlantis")
 
 
+def _policy_row(text: str, measure: str | None, *, valid_until: str | None = None, **extra: object) -> dict:
+    row = {"requirement_type": "subsidy", "requirement_text": text, "gemeente_name": "Rotterdam",
+           "document_title": "Subsidieregeling Duurzaam Dak", "document_date": "2021-03-01",
+           "source_url": "https://example.test/gmb-2021-1",
+           "bgi_measures": {"name": measure, "slug": None} if measure else None, **extra}
+    if valid_until is not None:
+        row["valid_until"] = valid_until
+    return row
+
+
+@pytest.mark.asyncio
+async def test_policy_rule_linked_to_several_measures_is_shown_once():
+    """#51: the same subsidy was listed three times, once per linked measure."""
+    client = AsyncMock()
+    client.get.return_value = [
+        _policy_row("Subsidie groen dak", "Extensive green roof"),
+        _policy_row("Subsidie groen dak", "Intensive green roof"),
+        _policy_row("Subsidie groen dak", "Blue-green roof"),
+        _policy_row("Subsidie geveltuin", "Facade garden"),
+    ]
+    result = await catalog_tools.get_policy_requirements(client, "GM0599")
+    assert result.count == 2
+    roof = result.requirements[0]
+    assert roof.measure_names == ["Extensive green roof", "Intensive green roof", "Blue-green roof"]
+    assert roof.measure_name == "Extensive green roof"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("valid_until", "validity"), [
+    (None, "unknown"),          # before mcp_04, or no end date in the document
+    ("2022-12-31", "expired"),
+    ("2999-01-01", "valid"),
+    ("not a date", "unknown"),
+])
+async def test_policy_without_end_date_is_never_open(valid_until: str | None, validity: str):
+    """#51: 2021/2022 subsidies without an end date looked open."""
+    client = AsyncMock()
+    client.get.return_value = [_policy_row("Subsidie groen dak", "Extensive green roof", valid_until=valid_until)]
+    result = await catalog_tools.get_policy_requirements(client, "GM0599")
+    assert result.requirements[0].validity == validity
+    assert result.requirements[0].valid_until == valid_until
+
+
+@pytest.mark.asyncio
+async def test_policy_query_asks_for_every_column():
+    """"*" so valid_until shows up once the migration adds it, without breaking before."""
+    client = AsyncMock()
+    client.get.return_value = []
+    await catalog_tools.get_policy_requirements(client, "GM0599")
+    assert client.get.call_args.kwargs["params"]["select"] == "*,bgi_measures(name,slug)"
+    await catalog_tools.get_policy_requirements(client, "GM0599", "extensive-green-roof")
+    assert client.get.call_args.kwargs["params"]["select"] == "*,bgi_measures!inner(name,slug)"
+
+
 # -- geo_context through bgi_catalog functions ---------------------------------
 # Iust's report: lookup_municipality, get_context_summary and rank_measures queried
 # geo_context over REST and got PGRST106 (HTTP 406) on every call. They now call

@@ -60,6 +60,9 @@ class Reading(BaseModel):
 class ReadingsResult(BaseModel):
     readings: list[Reading]
     count: int
+    center_lat: float | None = Field(default=None, description="The requested point")
+    center_lon: float | None = Field(default=None, description="The requested point")
+    radius_km: float | None = Field(default=None, description="The requested radius")
     truncated: bool = Field(
         default=False,
         description="More datastreams lie in the radius than one query can scan; "

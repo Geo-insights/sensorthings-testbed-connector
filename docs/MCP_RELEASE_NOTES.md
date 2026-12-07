@@ -132,6 +132,30 @@ one branch built on the previous one:
   numbers (see `tests/load/README.md`). One process does about 100 calls/s; about 6 ms
   per call is SDK overhead. k6 itself was not installed here.
 
+## Phase 4: #51 data fixes, RLS, map App (`mcp/phase4-migrations-map`)
+
+- **SQL files only, none run.** `deploy/supabase/` holds a read-only audit
+  (`checks/051_mcp_data_audit.sql`, runs in a `READ ONLY` transaction that rolls back) and five
+  migrations, each in one `BEGIN … COMMIT` with guards that abort on surprises. Run order and
+  review notes are in `deploy/supabase/README.md`:
+  1. `mcp_01_measure_slugs.sql`: slugs for the 14 measures without one, format check, unique index.
+  2. `mcp_02_municipality_aliases.sql`: "Den Haag", "The Hague", "Den Bosch", Frisian names.
+  3. `mcp_03_municipality_backfill.sql`: province, population, area from a CBS CSV you load first.
+  4. `mcp_04_policy_quality.sql`: `excluded` + reason for the wrong Rotterdam matches (graves,
+     lamps, cremation), `valid_until` for subsidies.
+  5. `mcp_05_catalog_rls.sql`: revoke anon writes, RLS on, RESTRICTIVE anon policies (active
+     measures only, no excluded policy rows), `measure_id` indexes, checks run as anon.
+- **Policy rules** (`get_policy_requirements`): one rule linked to several measures is returned
+  once with `measure_names`; new `valid_until` and `validity` (valid / expired / unknown).
+  Works before and after `mcp_04` (the columns are read only when present).
+- **Readings result** gained `center_lat`, `center_lon`, `radius_km` (the request echoed back).
+  Snapshot refreshed; the change only adds fields.
+- **Map MCP App** (`mcp_server/ui/readings_map.html`), behind `MCP_MAP_APP_ENABLED=false`:
+  markers coloured by value per parameter, tooltips, zoom and pan, attribution. No libraries;
+  the only external load is PDOK base-map tiles as images, declared as the resource's CSP
+  `resourceDomains`. With the flag off, nothing changes in tools/list or resources/list.
+- **Dev dependency**: `pglast` (parses every SQL file in `tests/test_supabase_sql.py`).
+
 ## For Mathis: do or check before anything is pushed
 
 ### Supabase (dashboard, not in code; I changed nothing there)
@@ -189,6 +213,18 @@ one branch built on the previous one:
     and are not a capacity figure.
 15. New variables in `deploy/mcp.env.example`: `MCP_SOURCE_BREAKER_*`, `MCP_CACHE_*`.
 
+### Phase 4: database and map
+16. Run `checks/051_mcp_data_audit.sql` first and compare it with #51. Then review and run the
+    migrations in the README's order, on a branch database first. Nothing was run anywhere.
+17. `mcp_03` needs a CBS CSV (province, population, area per gemeente code) loaded into its
+    staging table; the file says which.
+18. `mcp_04` marks policy rows by regex. Check the rows it would exclude (the audit lists them)
+    before running it.
+19. `mcp_05` changes who can read what. Check that the platform app does not read the
+    catalog as anon in a way the new policies block (inactive measures, excluded rows).
+20. **Map App**: decide whether to ship it. Shipping means setting `MCP_MAP_APP_ENABLED=true`
+    and accepting PDOK as an image origin in the CSP. Look at it in a host that renders MCP Apps first.
+
 ## Test results
 
 | | pytest (tests/) | ruff | mypy |
@@ -198,6 +234,7 @@ one branch built on the previous one:
 | After Phase 1 | 1976 passed, 1 xfailed | clean | clean |
 | After Phase 2 | 2064 passed | clean | clean |
 | After Phase 3 | 2089 passed, 1 skipped | clean | clean |
+| After Phase 4 | 2112 passed, 1 skipped | clean | clean |
 
 The Phase 1 xfail was `get_measure_detail`'s missing output schema. Phase 2 closed it.
 The Phase 3 skip is the unknown-session test, which does not apply to a stateless server.
