@@ -16,6 +16,7 @@ runs it, in this order:
 | 4 | `data/cbs_municipality_figures_2024.sql`, then `migrations/mcp_03_municipality_backfill.sql` | CBS 2024 figures (342 municipalities) into a staging table, then province, population and land area from it | yes |
 | 5 | `migrations/mcp_04_policy_quality.sql` | `excluded` / `valid_until` columns; marks unrelated policy rows (graves, lighting) | yes (marks, deletes nothing) |
 | 6 | `migrations/mcp_05_catalog_rls.sql` | RLS: anon never writes (tables and views) and sees only active measures and non-excluded policy rows | yes (permissions) |
+| 7 | `data/cbs_buurt_indicators_2024_1.sql` … `_4.sql` | CBS 2024 key figures (WOZ, income, density) for all 14,574 buurten in `geo_context.buurt_indicators`; any time, any order, each part about 1 s | yes (upsert) |
 
 How every migration behaves:
 
@@ -73,9 +74,19 @@ How every migration behaves:
 
 ## What is not covered here (issue #51)
 
-- **`buurt_indicators` holds 16 rows** (item 3), a partial load from CBS 85618NED. The fix
-  is a full load (about 14,600 buurten) with the codes of the same year as
-  `geo_context.neighborhoods`.
+- **`buurt_indicators` held 16 rows** (item 3): the MVP backend filled it per area of
+  interest, on request, from CBS 85618NED (2023, not 2024 as its code says). Step 7 loads
+  every buurt from 85984NED, the 2024 division that `geo_context.neighborhoods` uses (same
+  14,574 codes). WOZ for 12,781 buurten, density for 13,829, income for 11,779 (9,829 of
+  them from the 2023 table: CBS has 2024 income for only 1,950 buurten so far). Rebuild the
+  files with `python scripts/build_cbs_buurt_indicators_sql.py`. Only the MCP server and the
+  suspended MVP backend (`compute_location_multipliers`) read this table.
+- **Distances to green, park and water stay empty.** CBS leaves them empty in its proximity
+  tables (86134NED for 2024, and every edition back to 2020). They need another source,
+  for example our own distances to BGT/Top10NL green. The MCP server reads `dist_green_km`;
+  the MVP loader wrote `dist_public_green_km`.
+- **Health and Leefbaarometer per buurt** are not loaded: CBS health figures exist per
+  municipality only (Gezondheidsmonitor), and Leefbaarometer is a grid.
 - **The policy miner** (item 5) needs the same exclusions as mcp_04, or it will add such
   rows again.
 - **End dates** (item 6) must come from the documents. mcp_04 adds `valid_until`; the MCP
