@@ -34,6 +34,7 @@ class FrostReadClient:
         timeout: float = settings.frost_timeout_seconds,
         cb_threshold: int = settings.circuit_breaker_threshold,
         cb_cooldown: float = settings.circuit_breaker_cooldown_seconds,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
@@ -46,6 +47,7 @@ class FrostReadClient:
         self._client = httpx.AsyncClient(
             headers=headers,
             timeout=httpx.Timeout(timeout),
+            transport=transport,
         )
 
         # Circuit breaker state

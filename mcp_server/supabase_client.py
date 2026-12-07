@@ -31,6 +31,7 @@ class SupabaseReadClient:
         timeout: float = settings.frost_timeout_seconds,
         cb_threshold: int = settings.circuit_breaker_threshold,
         cb_cooldown: float = settings.circuit_breaker_cooldown_seconds,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = url.rstrip("/")
         self._rest_url = f"{self._base_url}/rest/v1"
@@ -43,6 +44,7 @@ class SupabaseReadClient:
                 "Accept": "application/json",
             },
             timeout=httpx.Timeout(timeout),
+            transport=transport,
         )
 
         # Circuit breaker state
