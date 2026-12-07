@@ -17,7 +17,11 @@
 --    unless they are also about trees, planting or wildlife (old trees on a cemetery,
 --    bat-friendly lighting). On prod (audit 2026-12-07) that marks 7 of the 12 candidate
 --    rows: 5 Rotterdam, 1 Bergeijk, 1 Molenlanden. Nothing is deleted:
---    `UPDATE ... SET excluded = false WHERE exclusion_reason = ...` undoes it. The policy miner should learn the same exclusions (platform side).
+--    `UPDATE ... SET excluded = false WHERE id = ...` undoes it for one row.
+--    The rule lives in one function, bgi_catalog.policy_row_is_unrelated, and a trigger
+--    applies it to every new row, so the policy miner cannot bring such rows back. Only on
+--    INSERT: a row someone set back to excluded = false stays that way, also when the miner
+--    upserts it again (its upsert does not send `excluded`).
 -- 3. valid_until is left empty: end dates must come from the documents. The MCP server of
 --    PR #52 reports a subsidy without valid_until as "end date unknown", never as open.
 --
@@ -45,17 +49,19 @@ COMMENT ON COLUMN bgi_catalog.measure_policy_context.excluded IS
 COMMENT ON COLUMN bgi_catalog.measure_policy_context.valid_until IS
   'Last day the subsidy or rule applies, when the document says. NULL: unknown, not open-ended.';
 
--- Same rule as section 5 of the audit (a test checks they are identical). \m and \M are
--- word boundaries, so "graf" does not match "grafiek" or "fotografie" and "urn" does not
+-- The rule. Same as section 5 of the audit (a test checks they are identical). \m and \M
+-- are word boundaries, so "graf" does not match "grafiek" or "fotografie" and "urn" does not
 -- match "turnen". Tested on sentences such as "sloten graven" and "het graven van een wadi"
 -- (kept), "grafvakken worden geruimd" and "urnenmuur" (marked), and on the 12 prod rows the
 -- audit listed on 2026-12-07 ("bomen op begraafplaatsen behouden", "vleermuisvriendelijke
 -- verlichting" kept).
-UPDATE bgi_catalog.measure_policy_context
-SET excluded = true,
-    exclusion_reason = 'mcp_04 (#51): about graves, cremation or street lighting, not BGI'
-WHERE NOT excluded
-  AND
+CREATE OR REPLACE FUNCTION bgi_catalog.policy_row_is_unrelated(requirement_text text, document_title text)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+SET search_path = ''
+AS $$
+  SELECT coalesce(
   -- exclusion rule: keep identical in checks/051_mcp_data_audit.sql and migrations/mcp_04_policy_quality.sql
   (   (   -- graves and cremation. Not the bare word "graven": it is also the verb (sloten graven,
           -- een wadi graven), and those are BGI rules. \m is a word start, \M a word end.
@@ -68,7 +74,38 @@ WHERE NOT excluded
       -- distance between a street tree and a lamp post, bat-friendly lighting (prod, 2026-12-07)
    AND requirement_text !~* '(boom|bomen|groen|beplant|planten|vegetatie|natuur|ecolog|ecodynam|fauna|vleermuis|insect|diervriendelijk|foerageer)')
   -- end exclusion rule
-;
+  , false);
+$$;
+
+COMMENT ON FUNCTION bgi_catalog.policy_row_is_unrelated(text, text) IS
+  'True for a policy row about graves, cremation or street lighting that is not also about '
+  'trees, planting or wildlife: a wrong match by the policy miner (issue #51, mcp_04).';
+
+UPDATE bgi_catalog.measure_policy_context
+SET excluded = true,
+    exclusion_reason = 'mcp_04 (#51): about graves, cremation or street lighting, not BGI'
+WHERE NOT excluded
+  AND bgi_catalog.policy_row_is_unrelated(requirement_text, document_title);
+
+-- New rows: the same rule, as they come in.
+CREATE OR REPLACE FUNCTION bgi_catalog.measure_policy_context_mark_unrelated()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+  IF bgi_catalog.policy_row_is_unrelated(NEW.requirement_text, NEW.document_title) THEN
+    NEW.excluded := true;
+    NEW.exclusion_reason := coalesce(NEW.exclusion_reason,
+      'mcp_04 trigger (#51): about graves, cremation or street lighting, not BGI');
+  END IF;
+  RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS measure_policy_context_mark_unrelated ON bgi_catalog.measure_policy_context;
+CREATE TRIGGER measure_policy_context_mark_unrelated
+  BEFORE INSERT ON bgi_catalog.measure_policy_context
+  FOR EACH ROW EXECUTE FUNCTION bgi_catalog.measure_policy_context_mark_unrelated();
 
 CREATE INDEX IF NOT EXISTS measure_policy_context_gemeente_visible_idx
   ON bgi_catalog.measure_policy_context (gemeente_code) WHERE NOT excluded;

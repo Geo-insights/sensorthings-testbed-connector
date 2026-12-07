@@ -14,7 +14,7 @@ runs it, in this order:
 | 2 | `migrations/mcp_01_measure_slugs.sql` | Slugs for the 14 active measures without one; a trigger fills a missing slug on every insert (measure_miner inserts none); well-formed and required | yes |
 | 3 | `migrations/mcp_02_municipality_aliases.sql` | Alias table ("Den Haag" → GM0518); the lookup searches it, ignores accents and takes "Friesland" for Fryslân | yes (new table) |
 | 4 | `data/cbs_municipality_figures_2024.sql`, then `migrations/mcp_03_municipality_backfill.sql` | CBS 2024 figures (342 municipalities) into a staging table, then province, population and land area from it | yes |
-| 5 | `migrations/mcp_04_policy_quality.sql` | `excluded` / `valid_until` columns; marks unrelated policy rows (graves, lighting) | yes (marks, deletes nothing) |
+| 5 | `migrations/mcp_04_policy_quality.sql` | `excluded` / `valid_until` columns; marks unrelated policy rows (graves, lighting), now and on every insert (trigger) | yes (marks, deletes nothing) |
 | 6 | `migrations/mcp_05_catalog_rls.sql` | RLS: anon never writes (tables and views) and sees only active measures and non-excluded policy rows | yes (permissions) |
 | 7 | `data/cbs_buurt_indicators_2024_1.sql` … `_4.sql` | CBS 2024 key figures (WOZ, income, density) for all 14,574 buurten in `geo_context.buurt_indicators`; any time, any order, each part about 1 s | yes (upsert) |
 
@@ -87,8 +87,12 @@ How every migration behaves:
   the MVP loader wrote `dist_public_green_km`.
 - **Health and Leefbaarometer per buurt** are not loaded: CBS health figures exist per
   municipality only (Gezondheidsmonitor), and Leefbaarometer is a grid.
-- **The policy miner** (item 5) needs the same exclusions as mcp_04, or it will add such
-  rows again.
+- **The policy miner** (item 5) no longer needs its own copy of the rule: mcp_04 puts it in
+  `bgi_catalog.policy_row_is_unrelated` and a BEFORE INSERT trigger marks every new row it
+  matches. Only on insert, so a row set back to `excluded = false` by hand stays visible
+  when the miner upserts it again (`supabase/write_back.py` does not send `excluded`).
+  The miner still spends LLM calls on such rows; filtering them before extraction is a
+  cost question, not a data one.
 - **End dates** (item 6) must come from the documents. mcp_04 adds `valid_until`; the MCP
   server of PR #52 reports a subsidy without one as `validity: "unknown"`, never as open.
 - **Rules linked to several measures** (item 6) can be right, so they are not changed. The
