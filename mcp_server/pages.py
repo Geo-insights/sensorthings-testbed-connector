@@ -11,7 +11,7 @@ client library from CDN. No build step needed.
 from __future__ import annotations
 
 from starlette.requests import Request
-from starlette.responses import HTMLResponse
+from starlette.responses import HTMLResponse, RedirectResponse
 
 from mcp_server.config import settings
 
@@ -170,7 +170,10 @@ async def auth_page(request: Request) -> HTMLResponse:
 
             let result;
             if (currentMode === 'signup') {{
-                result = await sbClient.auth.signUp({{ email, password }});
+                // The confirmation link comes back here, not to Supabase's Site URL.
+                result = await sbClient.auth.signUp({{
+                    email, password, options: {{ emailRedirectTo: window.location.origin + '/auth' }}
+                }});
             }} else {{
                 result = await sbClient.auth.signInWithPassword({{ email, password }});
             }}
@@ -206,6 +209,15 @@ async def auth_page(request: Request) -> HTMLResponse:
                 document.getElementById('auth-form').classList.remove('hidden');
                 document.getElementById('user-panel').classList.add('hidden');
             }}
+        }}
+
+        // An email link that failed (expired, already used) lands here with #error=...
+        const hashParams = new URLSearchParams(window.location.hash.slice(1));
+        if (hashParams.get('error')) {{
+            showMsg(hashParams.get('error_code') === 'otp_expired'
+                ? 'This email link has expired or was already used. Sign in, or sign up again for a new link.'
+                : (hashParams.get('error_description') || 'The email link did not work.'), 'error');
+            history.replaceState(null, '', window.location.pathname);
         }}
 
         // Listen for auth changes
@@ -360,3 +372,10 @@ async def payment_success_page(request: Request) -> HTMLResponse:
     </div>
 </body>
 </html>""")
+
+
+async def root_redirect(request: Request) -> RedirectResponse:
+    """``/`` -> ``/auth``. Supabase sends email links (confirm, reset) to its Site URL, which
+    is this host; the fragment (#access_token=... or #error=...) survives the redirect and
+    the /auth page handles it."""
+    return RedirectResponse("/auth", status_code=307)

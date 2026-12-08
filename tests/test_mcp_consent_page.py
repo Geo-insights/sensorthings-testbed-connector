@@ -141,3 +141,21 @@ def test_the_decision_goes_to_this_server_with_the_session_token() -> None:
     assert "'Authorization': 'Bearer ' + session.access_token" in script
     assert "fetch('/oauth/consent/request?id=' + encodeURIComponent(requestId)" in script
     assert "auth.oauth" not in script and "authorization_id" not in script
+
+
+def test_the_sign_in_view_says_where_to_create_an_account() -> None:
+    html, _ = cp.render(URL, ANON)
+    view = html[html.index('id="view-signin"'):html.index('id="view-consent"')]
+    assert 'href="/auth"' in view and 'rel="noopener"' in view
+
+
+def test_email_links_on_the_bare_host_reach_the_auth_page() -> None:
+    """Supabase's Site URL is this host: confirm and reset links land on / with a fragment."""
+    from mcp_server import pages, server
+
+    resp = TestClient(server.app).get("/", follow_redirects=False)
+    assert resp.status_code == 307 and resp.headers["location"] == "/auth"
+    html = TestClient(Starlette(routes=[Route("/auth", pages.auth_page)])).get("/auth").text
+    assert "emailRedirectTo: window.location.origin + '/auth'" in html
+    assert "hashParams.get('error')" in html and "otp_expired" in html
+
