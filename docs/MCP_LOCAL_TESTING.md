@@ -83,8 +83,9 @@ read-only functions). Leave `STRIPE_*` unset so `/checkout` does not exist.
 `mcp_server/config.py` loads a `.env` from the current directory, so check that you don't have
 one with production values. I have not run this option.
 
-**URL:** `http://127.0.0.1:8030/mcp`. Also `/health`, `/freshness` and
-`/.well-known/oauth-protected-resource/mcp`.
+**URLs:** `http://127.0.0.1:8030/mcp` (anonymous allowed, a token optional) and
+`http://127.0.0.1:8030/mcp/premium` (a token required). Also `/health`, `/freshness` and
+`/.well-known/oauth-protected-resource/mcp/premium`.
 
 Tokens die when you restart with a new secret. A token is also bound to the
 `MCP_RESOURCE_URL` it was minted with (its `aud`), so mint tokens after setting that variable.
@@ -135,12 +136,13 @@ claude mcp add --transport http geo-insights-local http://127.0.0.1:8030/mcp --h
 - When the token expires or the server restarts with a new secret, run
   `claude mcp remove geo-insights-local` and add it again.
 
-### Raw check without a client (the 401)
+### Raw check without a client (200 on /mcp, 401 on /mcp/premium)
 
 ```powershell
 $h = @{ Accept = "application/json, text/event-stream" }
-$body = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-try { Invoke-WebRequest http://127.0.0.1:8030/mcp -Method Post -ContentType application/json -Headers $h -Body $body }
+$body = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"raw","version":"0"}}}'
+(Invoke-WebRequest http://127.0.0.1:8030/mcp -Method Post -ContentType application/json -Headers $h -Body $body).StatusCode
+try { Invoke-WebRequest http://127.0.0.1:8030/mcp/premium -Method Post -ContentType application/json -Headers $h -Body $body }
 catch { $_.Exception.Response.StatusCode; $_.Exception.Response.Headers["WWW-Authenticate"] }
 ```
 
@@ -152,8 +154,9 @@ date.
 
 | # | Token | Call | What you should see |
 |---|---|---|---|
-| 1 | none | Connect, or the raw check above | **401** `unauthorized`, header `WWW-Authenticate: Bearer resource_metadata="http://127.0.0.1:8030/.well-known/oauth-protected-resource/mcp", scope="mcp:tools:free"` |
-| 2 | `Bearer junk` | Connect | **401**, header ends with `error="invalid_token"` |
+| 1 | none | Connect to `/mcp/premium`, or the raw check above | **401** `unauthorized`, header `WWW-Authenticate: Bearer resource_metadata="http://127.0.0.1:8030/.well-known/oauth-protected-resource/mcp/premium", scope="mcp:tools:free"` |
+| 1a | none | Connect to `/mcp`, `get_parameters` `{}`, then `rank_measures` `{"gemeente_code":"GM0599"}` | Connects; the parameter list; then `premium_required` with `login_url: "http://127.0.0.1:8030/mcp/premium"` |
+| 2 | `Bearer junk` | Connect to `/mcp` and to `/mcp/premium` | **401** on both, header has `error="invalid_token"`; only the premium one names `resource_metadata` |
 | 3 | FREE | List Tools | 12 tools |
 | 4 | FREE | `get_data_freshness` `{}` | luchtmeetnet and knmi_weather `fresh`, sensor_community `offline`, the other sources `no_data` |
 | 5 | FREE | `get_latest_readings` `{"lat":51.93,"lon":4.45,"radius_km":5}` | Readings nearest first, Rotterdam-Statenweg first, each with `source_attribution` and `unit_display` (`µg/m³`); plus `center_lat`, `center_lon` and `radius_km` |
@@ -172,7 +175,10 @@ date.
 Extra checks:
 - **Proxy spoof.** Add the header `X-Forwarded-For: 1.2.3.4` next to a valid token. You should get 401.
 - **"Den Haag".** `lookup_municipality` `{"name":"Den Haag"}` returns nothing in the fakes. On
-  the real database it starts working once `mcp_02_municipality_aliases.sql` has run.
+  the real database `mcp_02_municipality_aliases.sql` has run (12-07), so it should work there.
+- **Session vs OAuth tokens.** Dev tokens count as logins on both endpoints. The rule that a
+  Supabase session token works on `/mcp` but not on `/mcp/premium` is covered by the
+  contract tests (`tests/mcp_contract/test_auth_contract.py`), not by this script.
 - **Map App.** Restart with `$env:MCP_MAP_APP_ENABLED = "true"`. `get_latest_readings` then
   carries `_meta.ui.resourceUri`. The map renders only in hosts that support MCP Apps; the
   Inspector shows the resource under Resources.

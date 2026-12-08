@@ -1,8 +1,9 @@
 # MCP server: release notes and pre-push checklist
 
-Work from the MCP release checklist (7 Dec 2026), done on local branches only. Nothing
-here has been pushed, deployed or run against Supabase, FROST or the VPS. Each phase is
-one branch built on the previous one:
+Work from the MCP release checklist (7 Dec 2026). It is draft PR #52, rebased on `main` on
+8 Dec 2026; nothing here has been deployed or run against Supabase, FROST or the VPS. The
+phases below were built as one branch each; the PR carries them all, plus the commits
+under "After the #52 review", which change the login model of Phase 1.
 
 | Branch | Contents |
 |---|---|
@@ -11,9 +12,62 @@ one branch built on the previous one:
 | `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
 | `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
 
+## After the #52 review (8 Dec 2026)
+
+Mathis's review and the decisions taken with it change the login model. This section
+replaces Phase 1's "`/mcp` requires a login" and the "Token audience" section below.
+
+- **Rebased on `main`.** `deploy/supabase/` is gone from this PR: `main` has the reviewed
+  versions that ran on production on 12-07 (506f086), and a second copy would drift.
+  `tests/test_supabase_sql.py` and the `pglast` dev dependency are `main`'s too. The
+  consent page from #53 is wired into `build_app()` with the other routes.
+- **Keyword filter.** The injection fix that is live (2a6eed8, the quoted `or=(...)` value)
+  was already in this stack's base. `validation.check_keyword` only trims, caps at 100
+  characters and refuses control characters before `_pgrst_quoted` quotes once, so
+  they do not overlap. Its tests and the injection contract test pass.
+- **Two endpoints, one server** (`mcp_server/middleware.py`):
+
+  | | `/mcp` | `/mcp/premium` (`MCP_PREMIUM_PATH`) |
+  |---|---|---|
+  | No credentials | served, free tools | 401 + `WWW-Authenticate: Bearer resource_metadata=".../.well-known/oauth-protected-resource/mcp/premium"` |
+  | Invalid or expired token / key | 401 `invalid_token`, no metadata (so a client can refresh) | 401 `invalid_token` + metadata |
+  | OAuth token (hook-shaped) | yes | yes |
+  | Session token (`aud: authenticated`) | yes | **no** (401 `invalid_token`: not issued for this server) |
+  | Organization API key | yes | yes |
+  | Rate limit without a login | per IP, `MCP_RATE_LIMIT_ANONYMOUS_RPM` (30; the lower of it and `MCP_RATE_LIMIT_RPM`) | same |
+
+  Protected resource metadata exists only for the premium endpoint
+  (`resource` = `https://mcp.geo-insights.nl/mcp/premium`, `authorization_servers` =
+  `[<SUPABASE_URL>/auth/v1]`). The bare `/.well-known/oauth-protected-resource` and the
+  `/mcp` form are 404, so nothing sends a `/mcp` client into a login. `MCP_REQUIRE_AUTH` is gone.
+- **Token kinds** (`mcp_server/auth.py`, `JwtVerifier._kind`). `aud` and `role` must belong together:
+  - `aud` = `MCP_OAUTH_AUDIENCE` (`https://mcp.geo-insights.nl`), `role: anon` and a
+    `client_id` claim: an OAuth token, as the access token hook shapes it.
+  - `aud` in `MCP_SESSION_AUDIENCE` (`authenticated`) with `role: authenticated`: a session token.
+  - Anything else (our aud with role `authenticated`, no `client_id`, `service_role`, a
+    session aud with role `anon`) is invalid. `MCP_JWT_AUDIENCE` is replaced by these two.
+  - `MCP_SESSION_AUDIENCE=` (empty) turns session tokens off. That is the plan once OAuth via
+    claude.ai works, since the MCP spec wants tokens issued for this server.
+- **Premium only from `app_metadata.mcp_scopes`.** The token's `scope`/`scp` claims (what
+  an OAuth client asks for) and `user_metadata` (which the user can write) are never read.
+  Tested at the verifier and end to end.
+- **`premium_required` points at the premium endpoint**: a new `login_url` field
+  (`https://mcp.geo-insights.nl/mcp/premium`), and for a caller without a login the `fix`
+  says to connect there. The server instructions say so too.
+- **HS256.** The project signs with the legacy secret (Mathis: JWKS empty), so
+  `SUPABASE_JWT_SECRET` stays set. Whoever has it can sign any token of the project,
+  `service_role` included. The server logs a warning at start while it is set, and the env
+  examples say to treat the host and its env as critical. See item 26 for the plan.
+- **Consent page**: a test now holds that the consent view shows the client name and the
+  redirect host (and full URI) before the Allow button.
+- **Hook tests that need the real project**: `tests/mcp_contract/test_oauth_hook_live.py`,
+  skipped unless its `MCP_LIVE_*` variables are set (not run by me). It checks that a
+  refreshed OAuth token still has `aud` = `https://mcp.geo-insights.nl` and `role: anon`, and
+  that the platform API and monitoring refuse a hook-issued token.
+
 ## Phase 1: behaviour changes
 
-- **`/mcp` requires a login.** Without a credential it answers `401` with
+- **`/mcp` requires a login** (superseded: see "After the #52 review"). Without a credential it answers `401` with
   `WWW-Authenticate: Bearer resource_metadata="https://mcp.geo-insights.nl/.well-known/oauth-protected-resource/mcp"`.
   The metadata (RFC 9728) is served at `/.well-known/oauth-protected-resource` and
   `/.well-known/oauth-protected-resource/mcp`. It names Supabase (`<SUPABASE_URL>/auth/v1`) as the
@@ -134,17 +188,9 @@ one branch built on the previous one:
 
 ## Phase 4: #51 data fixes, RLS, map App (`mcp/phase4-migrations-map`)
 
-- **SQL files only, none run.** `deploy/supabase/` holds a read-only audit
-  (`checks/051_mcp_data_audit.sql`, runs in a `READ ONLY` transaction that rolls back) and five
-  migrations, each in one `BEGIN … COMMIT` with guards that abort on surprises. Run order and
-  review notes are in `deploy/supabase/README.md`:
-  1. `mcp_01_measure_slugs.sql`: slugs for the 14 measures without one, format check, unique index.
-  2. `mcp_02_municipality_aliases.sql`: "Den Haag", "The Hague", "Den Bosch", Frisian names.
-  3. `mcp_03_municipality_backfill.sql`: province, population, area from a CBS CSV you load first.
-  4. `mcp_04_policy_quality.sql`: `excluded` + reason for the wrong Rotterdam matches (graves,
-     lamps, cremation), `valid_until` for subsidies.
-  5. `mcp_05_catalog_rls.sql`: revoke anon writes, RLS on, RESTRICTIVE anon policies (active
-     measures only, no excluded policy rows), `measure_id` indexes, checks run as anon.
+- **SQL**: the audit and five migrations written here were reviewed, changed and run on
+  production by Mathis on 12-07. They are on `main` under `deploy/supabase/` (506f086) and
+  no longer part of this PR.
 - **Policy rules** (`get_policy_requirements`): one rule linked to several measures is returned
   once with `measure_names`; new `valid_until` and `validity` (valid / expired / unknown).
   Works before and after `mcp_04` (the columns are read only when present).
@@ -154,7 +200,6 @@ one branch built on the previous one:
   markers coloured by value per parameter, tooltips, zoom and pan, attribution. No libraries;
   the only external load is PDOK base-map tiles as images, declared as the resource's CSP
   `resourceDomains`. With the flag off, nothing changes in tools/list or resources/list.
-- **Dev dependency**: `pglast` (parses every SQL file in `tests/test_supabase_sql.py`).
 
 ## Fixes after the first local test round (`mcp/local-dev-login`)
 
@@ -183,44 +228,24 @@ one branch built on the previous one:
 
 ### Token audience
 
-Every Supabase access token of the project carries `aud: "authenticated"`, the platform web
-app's session tokens included. So the audience check proves only that the token comes from our
-Supabase project (`iss` + signature), is not expired, and names a user. It does not prove the
-token was issued for this MCP server. The MCP authorization spec asks servers to check that
-(RFC 8707 resource indicators).
+Settled in the #52 review: the custom access token hook gives OAuth tokens their own
+audience (`https://mcp.geo-insights.nl`) and role `anon`, and the server tells them apart
+from session tokens by `aud` + `role` (see "After the #52 review"). The `client_id`
+allowlist proposed here before is not needed. Dev tokens keep `aud` = `MCP_RESOURCE_URL`.
 
-What limits the risk today: the server never forwards the token (upstream calls use its own
-keys), so a token lets its holder do only what that same user may do here anyway.
+## For Mathis: status and what is left
 
-- **Dev tokens: fixed in this PR.** `aud` is the server's own `MCP_RESOURCE_URL`. A token
-  minted for another URL, or with `authenticated`, is refused. Existing local tokens need to be
-  minted again.
-- **Supabase tokens: proposal, to do when OAuth goes live (item 2).**
-  1. If the OAuth server puts the resource in `aud` (clients send
-     `resource=https://mcp.geo-insights.nl/mcp`), set
-     `MCP_JWT_AUDIENCE=https://mcp.geo-insights.nl/mcp`. That is config only, and session
-     tokens from the web app stop working on /mcp, as they should.
-  2. If it cannot, require a `client_id` claim from an allowlist of registered MCP clients.
-     That needs a small code change (`MCP_ALLOWED_CLIENT_IDS`), not built yet.
-
-  Until then, accepting `authenticated` is a deliberate transition: with OAuth off, session
-  tokens are the only way to log in.
-
-## For Mathis: do or check before anything is pushed
+Items 1–3, 8, 9 and 16–19 were answered in the #52 review (12-07); they stay here, marked,
+so the numbers in older comments still match.
 
 ### Supabase (dashboard, not in code; I changed nothing there)
-1. Enable the **OAuth 2.1 server** and **dynamic client registration**. Add the redirect URIs of
-   the clients we support (claude.ai, ChatGPT, MCP Inspector on localhost) and the consent page.
-   Until this is on, only API keys and tokens copied from a logged-in session work.
-   **Confirmed blocker:** MCP Inspector v2.13 against our real Supabase stops at "Incompatible
-   auth server: does not support dynamic client registration".
-2. Issue a token through that OAuth flow and check its claims:
-   - `iss` = `<SUPABASE_URL>/auth/v1`?
-   - `aud`: is it `authenticated` or the resource URL? See "Token audience" above: the goal is
-     `MCP_JWT_AUDIENCE=https://mcp.geo-insights.nl/mcp`.
-   - Does `app_metadata.mcp_scopes` reach the token? Premium users need `mcp:tools:premium` there.
-3. Check that the project signs with asymmetric keys (JWKS at `/auth/v1/.well-known/jwks.json`
-   lists keys). If it still uses the legacy secret, `SUPABASE_JWT_SECRET` must stay set.
+1. **Done (Mathis).** OAuth 2.1 server on, authorization path `/oauth/consent` (#53).
+   Dynamic registration stays off until the hook is live; clients are registered by hand,
+   so the Inspector needs a client ID until then. Site URL moves to
+   `https://mcp.geo-insights.nl` after #53 is deployed.
+2. **Answered.** `iss` = `<SUPABASE_URL>/auth/v1`; `aud`/`role` were `authenticated`; `client_id`
+   is a claim; `app_metadata` comes through whole. Led to the hook (item 23).
+3. **Answered.** HS256, JWKS empty: `SUPABASE_JWT_SECRET` stays set (item 26).
 4. Check the enums in `mcp_server/validation.py` against the database. The values come from
    the tool docstrings, not from the schema:
    ```sql
@@ -229,26 +254,28 @@ keys), so a token lets its holder do only what that same user may do here anyway
    ```
 
 ### Deploy (env and proxy; none of it applied)
-5. New variables in `deploy/mcp.env.example`: `MCP_REQUIRE_AUTH`, `MCP_RESOURCE_URL`,
-   `MCP_OAUTH_ISSUER`, `MCP_JWKS_URL`, `MCP_JWT_AUDIENCE`, `MCP_TRUST_FORWARDED_FOR` (true
-   behind Caddy), `MCP_SOURCE_TIMEOUT_SECONDS`, `MCP_TOOL_TIMEOUT_SECONDS`. `MCP_PREMIUM_GATING`
-   now defaults to `true`.
+5. Variables in `deploy/mcp.env.example`: `MCP_RESOURCE_URL`, `MCP_PREMIUM_PATH`,
+   `MCP_OAUTH_ISSUER`, `MCP_JWKS_URL`, `MCP_OAUTH_AUDIENCE`, `MCP_SESSION_AUDIENCE`,
+   `MCP_RATE_LIMIT_ANONYMOUS_RPM`, `MCP_TRUST_FORWARDED_FOR` (true behind Caddy),
+   `MCP_SOURCE_TIMEOUT_SECONDS`, `MCP_TOOL_TIMEOUT_SECONDS`. Gone: `MCP_REQUIRE_AUTH`,
+   `MCP_JWT_AUDIENCE` (remove them from the server's env). `MCP_PREMIUM_GATING` now defaults to `true`.
 6. `deploy/docker-compose.yml` (the connector VPS) still defines an `mcp` service whose
    healthcheck calls `/freshness`. Production MCP runs on the FROST VPS from `/opt/frost`, so
    this service looks stale: remove it, or switch its healthcheck to `/health` as staging does.
    `/freshness` is cached now, so it is cheap, but it still depends on FROST.
-7. Caddy must pass `/.well-known/oauth-protected-resource*` through to the MCP container.
+7. Caddy must pass `/mcp/premium` and `/.well-known/oauth-protected-resource/mcp/premium`
+   through to the MCP container (the staging block proxies the whole host, so it does).
 
 ### Product decisions
-8. **Registry and Glama**: a required login means directory crawlers get a 401. On
-   `mcp/phase2-schemas` the `server.json` description now reads "12 tools, 36 parameters.
-   Free login required." instead of "No auth". Re-publish the listing only when the login
-   goes live, and check whether Glama accepts an OAuth-only server.
-9. Existing users of the anonymous endpoint lose access on deploy. Announce it?
+8. **Decided: the anonymous free tier stays.** `server.json` now says "Free tools without
+   login; premium with a login." (it said "Free login required." since Phase 2). Re-publish
+   the registry listing after deploy.
+9. **Decided** with 8: nobody loses access on deploy.
 
 ### Repository
-10. Run **gitleaks** over the full history. I could not download it here; CI runs it. A grep
-    found only test placeholders.
+10. Run **gitleaks** over the full history. I could not download it here; CI runs it, but
+    Actions has not run on this repo yet (no runs at all, also after a re-trigger). Check the
+    org and repo Actions settings.
 11. `pytest` is in the production `requirements.txt` (pre-existing). Move it to
     `requirements-dev.txt`?
 
@@ -267,14 +294,10 @@ keys), so a token lets its holder do only what that same user may do here anyway
 15. New variables in `deploy/mcp.env.example`: `MCP_SOURCE_BREAKER_*`, `MCP_CACHE_*`.
 
 ### Phase 4: database and map
-16. Run `checks/051_mcp_data_audit.sql` first and compare it with #51. Then review and run the
-    migrations in the README's order, on a branch database first. Nothing was run anywhere.
-17. `mcp_03` needs a CBS CSV (province, population, area per gemeente code) loaded into its
-    staging table; the file says which.
-18. `mcp_04` marks policy rows by regex. Check the rows it would exclude (the audit lists them)
-    before running it.
-19. `mcp_05` changes who can read what. Check that the platform app does not read the
-    catalog as anon in a way the new policies block (inactive measures, excluded rows).
+16–18. **Done (Mathis, 12-07)**: audit run, migrations reviewed, changed and run on production;
+    on `main` under `deploy/supabase/`.
+19. **Answered**: `mcp_05` does not block the platform app (1,367 API tests and 354 SQL checks
+    pass with 068; production has run with it since 12-07).
 20. **Map App**: decide whether to ship it. Shipping means setting `MCP_MAP_APP_ENABLED=true`
     and accepting PDOK as an image origin in the CSP. Look at it in a host that renders MCP Apps first.
 
@@ -293,6 +316,27 @@ keys), so a token lets its holder do only what that same user may do here anyway
     - the status of sensor_community in `get_data_freshness`;
     - `unit_display` for temperature readings.
 
+### OAuth go-live, in order (#50)
+23. **Hook** (Mathis, platform migration + dashboard setting): every token with a `client_id`
+    gets `aud` = `https://mcp.geo-insights.nl` and `role` = `anon`. It must apply to
+    refreshed tokens too.
+24. Run `tests/mcp_contract/test_oauth_hook_live.py` with a test client (variables in its
+    docstring): a refreshed token keeps aud + role, and the platform API and monitoring
+    answer 401/403 to it. Check the token endpoint path it uses
+    (`<SUPABASE_URL>/auth/v1/oauth/token`).
+25. **Before dynamic registration goes on**: the consent page shows the client name and
+    redirect host (in #53; now held by a test). Then DCR on, then the end-to-end login from
+    claude.ai against `/mcp/premium`.
+26. **Asymmetric signing keys.** With HS256, the MCP host's `SUPABASE_JWT_SECRET` can sign any
+    token, `service_role` included (the host also holds `SUPABASE_SERVICE_ROLE_KEY` for API
+    keys, so it is critical either way, but the secret also lets its holder be any user on
+    every service). Plan: create an asymmetric (ES256/RS256) signing key in Supabase, let the
+    JWKS publish it, rotate it in as the signing key, wait out the longest token lifetime,
+    then unset `SUPABASE_JWT_SECRET` here. This server already verifies through the JWKS
+    (`MCP_JWKS_URL`), so no code change; monitoring and the platform API need the same switch.
+27. Once OAuth via claude.ai works: consider `MCP_SESSION_AUDIENCE=` (empty), so `/mcp` also
+    accepts only tokens issued for it. The /auth page and `/checkout` keep using session tokens.
+
 ## Test results
 
 | | pytest (tests/) | ruff | mypy |
@@ -305,6 +349,7 @@ keys), so a token lets its holder do only what that same user may do here anyway
 | After Phase 4 | 2112 passed, 1 skipped | clean | clean |
 | After dev login | 2146 passed, 1 skipped | clean | clean |
 | After review fixes | 2159 passed, 1 skipped | clean | clean |
+| After the #52 review (rebase + login model) | 2246 passed, 4 skipped (3 live hook tests, opt-in) | clean | clean |
 
 The Phase 1 xfail was `get_measure_detail`'s missing output schema. Phase 2 closed it.
 The Phase 3 skip is the unknown-session test, which does not apply to a stateless server.
