@@ -1,0 +1,11 @@
+# Findings in history that cannot be undone (gitleaks git scans every commit).
+# Add a line only with the reason; a real secret must be rotated first.
+
+# A made-up token in an old unit test ("eyJhbGciOiJIUzI1NiJ9.test").
+75ef6f95b45b769252b27123fe609e0b79b2f095:tests/test_mcp_auth.py:generic-api-key:50
+
+# Levellog OAuth client secret, hardcoded in scripts/discover_levellog.py from 2026-07-16
+# until 2026-12-08 in this public repository. Removing it from history does not un-leak it:
+# rotate it at Levellog and update LEVELLOG_CLIENT_SECRET on the connector server.
+fc5106daf05520b5d812e8fde3e8ac2b16ab4d0e:scripts/discover_levellog.py:generic-api-key:15
+c98bb9ab67e746efc289010f65342ed346b6a8f2:scripts/discover_levellog.py:generic-api-key:15
