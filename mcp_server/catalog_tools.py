@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+from collections.abc import Iterable
 from typing import Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -49,6 +50,26 @@ from mcp_server.validation import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _latest(values: Iterable[Any]) -> str | None:
+    """The newest of ``values`` (ISO 8601 strings as PostgREST returns them), as ISO 8601.
+
+    ``last_updated`` of a tool answer is the newest change among the catalog rows behind
+    it, so a client can say how current the answer is. None when no row has a date."""
+    best: datetime.datetime | None = None
+    for value in values:
+        if not isinstance(value, str) or not value:
+            continue
+        try:
+            moment = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=datetime.UTC)
+        if best is None or moment > best:
+            best = moment
+    return best.isoformat() if best else None
 
 
 def _error_json(error: str, message: str, fix: str) -> str:
@@ -163,7 +184,7 @@ async def search_bgi_measures(
     return SearchMeasuresResult(
         measures=measures,
         count=len(measures),
-        last_updated=measures[0].updated_at if measures else None,
+        last_updated=_latest(m.updated_at for m in measures),
     )
 
 
@@ -179,7 +200,7 @@ async def get_measure_detail(
     filter_val = f"eq.{ref}"
 
     params = {
-        "select": "*,bgi_measure_scores(goal,score,confidence)",
+        "select": "*,bgi_measure_scores(goal,score,confidence,updated_at)",
         filter_key: filter_val,
         "status": "eq.active",
         "limit": "1",
@@ -198,12 +219,12 @@ async def get_measure_detail(
     # Fetch related data in parallel-ish (sequential for simplicity)
     perf_rows = await client.get("measure_performance", params={
         "measure_id": f"eq.{measure_id}",
-        "select": "parameter_key,value_typical,value_min,value_max,confidence,"
+        "select": "parameter_key,value_typical,value_min,value_max,confidence,updated_at,"
                   "parameter_units(unit_symbol,display_name)",
     })
     cost_rows = await client.get("measure_costs", params={
         "measure_id": f"eq.{measure_id}",
-        "select": "cost_type,value_typical,value_low,value_high,unit_basis,currency,confidence",
+        "select": "cost_type,value_typical,value_low,value_high,unit_basis,currency,confidence,updated_at",
     })
     co_benefit_rows = await client.get("measure_co_benefits", params={
         "measure_id": f"eq.{measure_id}",
@@ -310,7 +331,12 @@ async def get_measure_detail(
         constraints=constraints,
         site_requirements=site_reqs,
         evidence_count=len(evidence_rows),
-        last_updated=measure.get("updated_at"),
+        last_updated=_latest([
+            measure.get("updated_at"),
+            *((s or {}).get("updated_at") for s in measure.get("bgi_measure_scores") or []),
+            *(p.get("updated_at") for p in perf_rows),
+            *(c.get("updated_at") for c in cost_rows),
+        ]),
     )
 
 
@@ -431,7 +457,8 @@ async def get_policy_requirements(
         requirements=requirements,
         count=len(requirements),
         truncated=truncated,
-        last_updated=None,
+        # When the requirements were extracted from their documents (document_date is per rule).
+        last_updated=_latest(r.get("extracted_at") for r in rows),
     )
 
 
@@ -540,9 +567,9 @@ async def rank_measures(
 
     # Get all active measures with scores and costs
     measures_rows = await client.get("bgi_measures", params={
-        "select": "id,name,name_nl,slug,category,maintenance_level,"
-                  "bgi_measure_scores(goal,score),"
-                  "measure_costs(cost_type,value_typical)",
+        "select": "id,name,name_nl,slug,category,maintenance_level,updated_at,"
+                  "bgi_measure_scores(goal,score,updated_at),"
+                  "measure_costs(cost_type,value_typical,updated_at)",
         "status": "eq.active",
         "limit": "100",
     })
@@ -604,7 +631,14 @@ async def rank_measures(
         goal_boosted=goal_boosted,
         measures=ranked,
         count=len(ranked),
-        last_updated=None,
+        # Every active measure took part in the ranking, so all of them date it.
+        last_updated=_latest(
+            stamp
+            for m in measures_rows
+            for stamp in (m.get("updated_at"),
+                          *(s.get("updated_at") for s in m.get("bgi_measure_scores") or []),
+                          *(c.get("updated_at") for c in m.get("measure_costs") or []))
+        ),
     )
 
 
@@ -663,6 +697,7 @@ async def compare_measures(
 
     entries: list[ComparisonEntry] = []
     not_found: list[str] = []
+    stamps: list[str | None] = []
     for slug in unique:
         # A slug or a UUID (14 measures have no slug yet); get_measure_detail checks it
         # before any query, so a malformed reference is simply not found.
@@ -672,6 +707,7 @@ async def compare_measures(
             not_found.append(echo(slug))
             continue
 
+        stamps.append(detail.last_updated)
         # Extract key performance params
         retention = next(
             (p.value_typical for p in detail.performance
@@ -720,5 +756,5 @@ async def compare_measures(
         measures=entries,
         count=len(entries),
         not_found=not_found,
-        last_updated=None,
+        last_updated=_latest(stamps),
     )

@@ -364,3 +364,76 @@ async def test_context_summary_rejects_impossible_coordinates():
     with pytest.raises(ToolError, match="invalid_coordinates"):
         await catalog_tools.get_context_summary(client, 95.0, 4.48)
     client.rpc.assert_not_called()
+
+
+# -- last_updated: the newest change among the rows behind an answer -------------------
+# claude.ai pointed out on 2026-12-08 that rank_measures said last_updated: null, so the
+# freshness of a ranking could not be judged.
+
+
+def test_latest_picks_the_newest_and_skips_what_is_not_a_date():
+    assert catalog_tools._latest([None, "", "garbage", 7, "2026-11-01T10:00:00Z",
+                                  "2026-11-20T09:00:00.123456+00:00", "2026-11-03"]) == \
+        "2026-11-20T09:00:00.123456+00:00"
+    assert catalog_tools._latest(["2026-11-20T12:00:00+02:00", "2026-11-20T11:00:00+00:00"]) == \
+        "2026-11-20T11:00:00+00:00"  # compared as moments, not as text
+    assert catalog_tools._latest([None, "x"]) is None
+
+
+@pytest.mark.asyncio
+async def test_rank_measures_is_dated_by_measures_scores_and_costs():
+    client = AsyncMock()
+    client.rpc.return_value = [{"cbs_code": "GM0599", "name": "Rotterdam"}]
+
+    async def get(table: str, **kwargs):  # type: ignore[no-untyped-def]
+        if table == "policy_profiles":
+            return [{"id": 1, "name": "Balanced", "policy_weights": [{"goal": "flood", "weight": 1}]}]
+        if table == "bgi_measures":
+            assert "updated_at" in kwargs["params"]["select"]
+            return [
+                {"id": "a", "name": "A", "category": "biodiversity", "updated_at": "2026-10-01T00:00:00+00:00",
+                 "bgi_measure_scores": [{"goal": "flood", "score": 50, "updated_at": "2026-11-15T00:00:00+00:00"}],
+                 "measure_costs": [{"cost_type": "capex", "value_typical": 40, "updated_at": "2026-11-01T00:00:00+00:00"}]},
+                {"id": "b", "name": "B", "category": "heat_mitigation", "updated_at": "2026-11-02T00:00:00+00:00",
+                 "bgi_measure_scores": [], "measure_costs": []},
+            ]
+        return []
+
+    client.get.side_effect = get
+    result = await catalog_tools.rank_measures(client, "GM0599", limit=1)
+    assert len(result.measures) == 1
+    assert result.last_updated == "2026-11-15T00:00:00+00:00"  # a score, of all ranked measures
+
+
+@pytest.mark.asyncio
+async def test_detail_and_compare_are_dated_by_their_rows():
+    async def get(table, *, schema="bgi_catalog", params=None):
+        if table == "bgi_measures":
+            slug = params.get("slug", "").removeprefix("eq.")
+            return [{"id": f"id-{slug}", "name": slug, "slug": slug, "category": "biodiversity",
+                     "updated_at": "2026-10-01T00:00:00+00:00",
+                     "bgi_measure_scores": [{"goal": "heat", "score": 3, "updated_at": None}]}]
+        if table == "measure_costs":
+            stamp = "2026-11-30T00:00:00+00:00" if params["measure_id"] == "eq.id-b" else "2026-11-01T00:00:00+00:00"
+            return [{"cost_type": "capex", "value_typical": 10, "updated_at": stamp}]
+        return []
+
+    client = AsyncMock()
+    client.get.side_effect = get
+    detail = await catalog_tools.get_measure_detail(client, "a")
+    assert detail.last_updated == "2026-11-01T00:00:00+00:00"
+    compared = await catalog_tools.compare_measures(client, ["a", "b"])
+    assert compared.last_updated == "2026-11-30T00:00:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_policy_requirements_are_dated_by_extraction():
+    client = AsyncMock()
+    client.get.return_value = [
+        {"requirement_type": "subsidy", "requirement_text": "t", "document_title": "d", "document_date": "2024-01-01",
+         "extracted_at": "2026-11-12T08:00:00+00:00", "bgi_measures": None},
+        {"requirement_type": "norm", "requirement_text": "u", "document_title": "d", "document_date": "2025-01-01",
+         "extracted_at": "2026-11-13T08:00:00+00:00", "bgi_measures": None},
+    ]
+    result = await catalog_tools.get_policy_requirements(client, "GM0599")
+    assert result.last_updated == "2026-11-13T08:00:00+00:00"

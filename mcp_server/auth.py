@@ -189,27 +189,39 @@ def require_scope(ctx: AuthContext, scope: str) -> None:
             "retryable": True,
             "retry_after_seconds": 30,
         }))
-    if ctx.authenticated:
-        message = f"This tool needs the '{scope}' scope, which your account does not have."
+    pricing = f"{settings.oauth_issuer.rstrip('/')}/pricing"
+    link: dict[str, str]
+    # The fix names only what this caller can do: a connector such as claude.ai cannot send
+    # an X-API-Key header, and a signed-in user gains nothing from logging in again.
+    if ctx.authenticated and ctx.auth_method == "api_key":
+        message = f"This tool needs the '{scope}' scope; your organization's plan does not include it."
         fix = (
-            "Premium MCP tools come with the API Pro plan of your organization (https://geo-insights.nl, "
-            "organization settings, billing), used through an organization API key in the X-API-Key "
-            "header, or with a premium subscription on the account you log in with "
-            "(https://mcp.geo-insights.nl/pricing)."
+            "Premium MCP tools come with your organization's API Pro plan. An organization admin can "
+            "upgrade it in the organization settings (billing) on https://geo-insights.nl; the same API "
+            "key in the X-API-Key header then gets the premium tools."
         )
+        link = {}
+    elif ctx.authenticated:
+        message = f"This tool needs the '{scope}' scope; the account you are signed in with is on the free plan."
+        fix = (
+            f"Upgrade this account to premium at {pricing} (sign in there with the same account). "
+            "Premium counts on this connection within a minute: no need to log in again or reconnect."
+        )
+        link = {"upgrade_url": pricing}
     else:
         message = f"This tool needs the '{scope}' scope, and this connection has no login."
         fix = (
-            f"Connect to {settings.premium_url} instead: it asks you to log in (OAuth), and an "
-            "account with a premium subscription (https://mcp.geo-insights.nl/pricing) gets the "
-            "premium tools there. Or send your organization's API key (API Pro plan) in the "
-            "X-API-Key header."
+            f"Connect to {settings.premium_url} instead: your MCP client then asks you to sign in with a "
+            f"Geo-Insights account, and an account with a premium subscription ({pricing}) gets the "
+            "premium tools there. Clients that can send headers can also use an organization API key "
+            "(API Pro plan) in the X-API-Key header."
         )
+        link = {"login_url": settings.premium_url}
     raise ToolError(json.dumps({
         "error": "premium_required",
         "message": message,
         "fix": fix,
-        "login_url": settings.premium_url,
+        **link,
         "retryable": False,
         "authenticated": ctx.authenticated,
         "scopes": sorted(ctx.scopes),
