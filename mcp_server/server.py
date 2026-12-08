@@ -82,7 +82,7 @@ from mcp_server.oauth_server import (
     oauth_routes,
 )
 from mcp_server.oauth_store import OAuthStore
-from mcp_server.pages import auth_page, payment_success_page, pricing_page
+from mcp_server.pages import auth_page, payment_success_page, pricing_page, root_redirect
 from mcp_server.params import (
     DEFAULT_POLICY_LIMIT,
     Category,
@@ -743,6 +743,7 @@ def build_app() -> Starlette:
         Route("/freshness", freshness_endpoint),
         Route("/health", health_endpoint),
         # Auth + Pricing HTML pages
+        Route("/", root_redirect, methods=["GET", "HEAD"]),
         Route("/auth", auth_page),
         Route("/pricing", pricing_page),
         Route("/payment/success", payment_success_page),
