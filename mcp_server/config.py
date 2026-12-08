@@ -48,9 +48,11 @@ class McpSettings:
     # use localhost: postgresql://sensorthings:pass@localhost:5432/sensorthings
 
     rate_limit_rpm: int = int(os.getenv("MCP_RATE_LIMIT_RPM", "100"))
-    # Callers without a login (anonymous use of /mcp), per IP. Stricter than the general
-    # limit: an IP is all there is to go on. The lower of the two applies.
-    rate_limit_anonymous_rpm: int = int(os.getenv("MCP_RATE_LIMIT_ANONYMOUS_RPM", "30"))
+    # Callers without a login (anonymous use of /mcp), per IP; 0 falls back to
+    # MCP_RATE_LIMIT_RPM. Below the login limit, but not low: government users sit behind
+    # shared office IPs, so one IP can be a whole municipality. MCP_RATE_LIMIT_RPM=0 still
+    # turns every limit off.
+    rate_limit_anonymous_rpm: int = int(os.getenv("MCP_RATE_LIMIT_ANONYMOUS_RPM", "120"))
     rate_limit_authenticated_rpm: int = int(
         os.getenv("MCP_RATE_LIMIT_AUTHENTICATED_RPM", "500")
     )

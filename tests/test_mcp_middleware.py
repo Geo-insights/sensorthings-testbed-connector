@@ -44,7 +44,7 @@ def test_is_crawler_empty():
 
 def test_rate_limiter_allows_under_limit():
     """protects=normal requests pass; fails_when=blocked under limit; no_claim=none"""
-    limiter = TokenBucketRateLimiter(rpm=10)
+    limiter = TokenBucketRateLimiter(rpm=10, anonymous_rpm=0)
     for _ in range(10):
         allowed, _ = limiter.check("1.2.3.4")
         assert allowed is True
@@ -52,7 +52,7 @@ def test_rate_limiter_allows_under_limit():
 
 def test_rate_limiter_blocks_over_limit():
     """protects=rate limit enforcement; fails_when=request 11 passes at rpm=10; no_claim=timing"""
-    limiter = TokenBucketRateLimiter(rpm=10)
+    limiter = TokenBucketRateLimiter(rpm=10, anonymous_rpm=0)
     for _ in range(10):
         limiter.check("1.2.3.4")
     allowed, retry_after = limiter.check("1.2.3.4")
@@ -62,7 +62,7 @@ def test_rate_limiter_blocks_over_limit():
 
 def test_rate_limiter_per_ip():
     """protects=per-IP isolation; fails_when=one IP blocks another; no_claim=none"""
-    limiter = TokenBucketRateLimiter(rpm=1)
+    limiter = TokenBucketRateLimiter(rpm=1, anonymous_rpm=0)
     limiter.check("1.1.1.1")  # Consumes IP1's token
     allowed, _ = limiter.check("2.2.2.2")  # IP2 should still have tokens
     assert allowed is True
@@ -70,7 +70,7 @@ def test_rate_limiter_per_ip():
 
 def test_rate_limiter_disabled_at_zero():
     """protects=RPM=0 disables; fails_when=blocked when disabled; no_claim=none"""
-    limiter = TokenBucketRateLimiter(rpm=0)
+    limiter = TokenBucketRateLimiter(rpm=0, anonymous_rpm=0)
     for _ in range(1000):
         allowed, _ = limiter.check("1.2.3.4")
         assert allowed is True
@@ -78,7 +78,7 @@ def test_rate_limiter_disabled_at_zero():
 
 def test_rate_limiter_returns_retry_seconds():
     """protects=retry-after value; fails_when=negative or zero; no_claim=exact timing"""
-    limiter = TokenBucketRateLimiter(rpm=60)  # 1 per second
+    limiter = TokenBucketRateLimiter(rpm=60, anonymous_rpm=0)  # 1 per second
     for _ in range(60):
         limiter.check("1.2.3.4")
     _, retry_after = limiter.check("1.2.3.4")
@@ -220,11 +220,18 @@ async def test_anonymous_limit_is_stricter_than_the_login_limit() -> None:
     assert status == 429
 
 
-def test_rpm_for_takes_the_lower_limit_without_a_login() -> None:
-    assert TokenBucketRateLimiter(rpm=100, authenticated_rpm=500, anonymous_rpm=30).rpm_for(authenticated=False) == 30
-    assert TokenBucketRateLimiter(rpm=20, authenticated_rpm=500, anonymous_rpm=30).rpm_for(authenticated=False) == 20
+def test_rpm_for_uses_the_anonymous_limit_without_a_login() -> None:
+    assert TokenBucketRateLimiter(rpm=100, authenticated_rpm=500, anonymous_rpm=120).rpm_for(authenticated=False) == 120
     assert TokenBucketRateLimiter(rpm=100, authenticated_rpm=500, anonymous_rpm=0).rpm_for(authenticated=False) == 100
-    assert TokenBucketRateLimiter(rpm=100, authenticated_rpm=500, anonymous_rpm=30).rpm_for(authenticated=True) == 500
+    assert TokenBucketRateLimiter(rpm=100, authenticated_rpm=500, anonymous_rpm=120).rpm_for(authenticated=True) == 500
+    assert not TokenBucketRateLimiter(rpm=0, authenticated_rpm=500, anonymous_rpm=120).enabled
+
+
+def test_anonymous_default_leaves_room_for_a_shared_office_ip() -> None:
+    """Government users sit behind shared office IPs: 30/min would throttle a municipality."""
+    from mcp_server.config import settings
+
+    assert settings.rate_limit_anonymous_rpm >= 120
 
 
 @pytest.mark.asyncio

@@ -34,12 +34,18 @@ replaces Phase 1's "`/mcp` requires a login" and the "Token audience" section be
   | OAuth token (hook-shaped) | yes | yes |
   | Session token (`aud: authenticated`) | yes | **no** (401 `invalid_token`: not issued for this server) |
   | Organization API key | yes | yes |
-  | Rate limit without a login | per IP, `MCP_RATE_LIMIT_ANONYMOUS_RPM` (30; the lower of it and `MCP_RATE_LIMIT_RPM`) | same |
+  | Rate limit without a login | per IP, `MCP_RATE_LIMIT_ANONYMOUS_RPM` (120) | same |
 
   Protected resource metadata exists only for the premium endpoint
   (`resource` = `https://mcp.geo-insights.nl/mcp/premium`, `authorization_servers` =
   `[<SUPABASE_URL>/auth/v1]`). The bare `/.well-known/oauth-protected-resource` and the
   `/mcp` form are 404, so nothing sends a `/mcp` client into a login. `MCP_REQUIRE_AUTH` is gone.
+- **Anonymous rate limit: 120 per minute per IP** (`MCP_RATE_LIMIT_ANONYMOUS_RPM`; staging 60).
+  First set to 30, then raised: government users sit behind shared office IPs, so one IP
+  can be a whole municipality, and 30/min would throttle all of them together. It now
+  applies on its own; `MCP_RATE_LIMIT_RPM` is the fallback when it is 0 and still turns
+  all limits off at 0. Logins are limited per user or organization (500), not per IP. If a
+  municipality still hits 120, the answer is an organization API key, not a higher IP limit.
 - **Token kinds** (`mcp_server/auth.py`, `JwtVerifier._kind`). `aud` and `role` must belong together:
   - `aud` = `MCP_OAUTH_AUDIENCE` (`https://mcp.geo-insights.nl`), `role: anon` and a
     `client_id` claim: an OAuth token, as the access token hook shapes it.
@@ -337,6 +343,41 @@ so the numbers in older comments still match.
 27. Once OAuth via claude.ai works: consider `MCP_SESSION_AUDIENCE=` (empty), so `/mcp` also
     accepts only tokens issued for it. The /auth page and `/checkout` keep using session tokens.
 
+28. **The MCP server should not hold the service_role key.** What it uses Supabase for
+    today (from the code, 8 Dec 2026):
+
+    | Use | Credential today | Kind | Where |
+    |---|---|---|---|
+    | Catalog tables (schema `bgi_catalog`): `bgi_measures`, `bgi_measure_scores`, `measure_performance`, `parameter_units`, `measure_costs`, `measure_co_benefits`, `measure_constraints`, `measure_site_requirements`, `measure_evidence`, `measure_policy_context`, `policy_profiles`, `policy_weights` | anon key | read (GET) | `catalog_tools.py` via `SupabaseReadClient` |
+    | RPCs `bgi_catalog.mcp_find_municipalities`, `bgi_catalog.mcp_context_at` | anon key | read (functions) | `catalog_tools.py` |
+    | RPC `bgi_catalog.resolve_mcp_access(p_key_hash)`: API key → organization → `api` plan | **service_role** | read (executable by service_role only) | `auth.ApiKeyResolver` |
+    | Auth Admin API `GET`/`PUT /auth/v1/admin/users/{id}`: add or remove `mcp:tools:premium` in `app_metadata.mcp_scopes` | **service_role** | **write**, the only one | `payments.py`, called from the Stripe webhook |
+    | Sensor data | none (FROST, GET only) | read | `frost_client.py` |
+
+    No usage or request logging goes to the database: `RequestLogger` writes JSON lines to
+    stdout. No other table is written.
+
+    So the catalog side already needs nothing more than anon + RLS (`mcp_05` / 068 is live).
+    Proposal for the two service_role uses:
+    - **API key lookup → a dedicated role with one grant.** A `LOGIN` Postgres role
+      (say `mcp_key_resolver`, connecting through the pooler) with `EXECUTE` on
+      `bgi_catalog.resolve_mcp_access` and nothing else: no table grants, no schema usage
+      beyond that function. That works if the function is `SECURITY DEFINER` (it wraps
+      `public.resolve_api_key` and the plan tables); it is defined in platform migration 049,
+      which is not in this repo, so check that first. Cost here: a small Postgres client (asyncpg) for that
+      one call instead of PostgREST. Not `GRANT ... TO anon`: anyone could then probe the
+      function, and the per-IP limit is the only brake.
+    - **Premium grants → off the MCP host.** Move the Stripe webhook (and the
+      `app_metadata` write) to the platform, which already owns billing and organization
+      plans, or to a Supabase Edge Function that holds the key. A smaller step that keeps
+      the webhook here: write subscriptions to a table through a `SECURITY DEFINER`
+      function granted to the same dedicated role, and let the access token hook
+      (item 23) put `mcp_scopes` into the token from that table. Then no code anywhere
+      needs to write `app_metadata`.
+    - Afterwards: unset `SUPABASE_SERVICE_ROLE_KEY` on the MCP host; with item 26 (JWKS),
+      the host then holds no secret that can act for the whole project. `/checkout` needs
+      only the Stripe key.
+
 ## Test results
 
 | | pytest (tests/) | ruff | mypy |
@@ -350,6 +391,7 @@ so the numbers in older comments still match.
 | After dev login | 2146 passed, 1 skipped | clean | clean |
 | After review fixes | 2159 passed, 1 skipped | clean | clean |
 | After the #52 review (rebase + login model) | 2246 passed, 4 skipped (3 live hook tests, opt-in) | clean | clean |
+| Anonymous limit 120, service_role audit | 2247 passed, 4 skipped | clean | clean |
 
 The Phase 1 xfail was `get_measure_detail`'s missing output schema. Phase 2 closed it.
 The Phase 3 skip is the unknown-session test, which does not apply to a stateless server.

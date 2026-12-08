@@ -102,12 +102,10 @@ class TokenBucketRateLimiter:
     def rpm_for(self, *, authenticated: bool) -> int:
         """Requests per minute for a signed-in caller or one known only by IP.
 
-        Without a login the lower of the general and the anonymous limit applies."""
+        Without a login: the anonymous limit, or the general one when that is 0."""
         if authenticated:
             return self._authenticated_rpm
-        if self._anonymous_rpm > 0:
-            return min(self._rpm, self._anonymous_rpm)
-        return self._rpm
+        return self._anonymous_rpm if self._anonymous_rpm > 0 else self._rpm
 
     def check_key(self, key: str, rpm: int) -> tuple[bool, int]:
         """Take one token from ``key``'s bucket. Returns (allowed, retry_after_seconds)."""
