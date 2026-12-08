@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -47,6 +48,9 @@ class McpSettings:
     # use localhost: postgresql://sensorthings:pass@localhost:5432/sensorthings
 
     rate_limit_rpm: int = int(os.getenv("MCP_RATE_LIMIT_RPM", "100"))
+    # Callers without a login (anonymous use of /mcp), per IP. Stricter than the general
+    # limit: an IP is all there is to go on. The lower of the two applies.
+    rate_limit_anonymous_rpm: int = int(os.getenv("MCP_RATE_LIMIT_ANONYMOUS_RPM", "30"))
     rate_limit_authenticated_rpm: int = int(
         os.getenv("MCP_RATE_LIMIT_AUTHENTICATED_RPM", "500")
     )
@@ -62,12 +66,16 @@ class McpSettings:
     )
 
     # -- Login ---------------------------------------------------------------
-    # /mcp requires a login (OAuth access token from Supabase, or an organization API
-    # key). Without one: 401 + WWW-Authenticate pointing at the protected-resource
-    # metadata, so OAuth clients (claude.ai) start the login. Off only for local runs.
-    require_auth: bool = _flag("MCP_REQUIRE_AUTH", "true")
-    # The resource identifier clients connect to (RFC 9728 "resource"): the /mcp URL.
+    # Two endpoints, one MCP server behind them (decided on #52, 2026-12-07):
+    # - /mcp: anonymous use allowed (free tools). A token or API key is optional and
+    #   unlocks what its account has. Only a token that is present and invalid or
+    #   expired gets 401, so a client can refresh it. No protected resource metadata.
+    # - MCP_PREMIUM_PATH (/mcp/premium): a login is required. Without a valid one: 401 +
+    #   WWW-Authenticate pointing at its protected resource metadata, which is how
+    #   claude.ai starts OAuth. Free accounts can log in there too.
+    # The resource identifier of /mcp; the premium URL is the same origin + MCP_PREMIUM_PATH.
     resource_url: str = os.getenv("MCP_RESOURCE_URL", "https://mcp.geo-insights.nl/mcp")
+    premium_path: str = os.getenv("MCP_PREMIUM_PATH", "/mcp/premium")
     supabase_project_url: str = os.getenv(
         "SUPABASE_URL", "https://upjxsqjnrnamsexrlkqx.supabase.co"
     )
@@ -75,10 +83,18 @@ class McpSettings:
     # SUPABASE_URL, i.e. <SUPABASE_URL>/auth/v1.
     oauth_issuer_env: str = os.getenv("MCP_OAUTH_ISSUER", "")
     jwks_url_env: str = os.getenv("MCP_JWKS_URL", "")
-    # Accepted "aud" values, comma-separated. Supabase access tokens carry
-    # "authenticated"; check what its OAuth server puts there before going live.
-    jwt_audiences_env: str = os.getenv("MCP_JWT_AUDIENCE", "authenticated")
+    # "aud" of OAuth access tokens. Supabase's custom access token hook gives every token
+    # with a client_id this audience and role "anon", so the platform API and monitoring
+    # (which check aud = "authenticated") refuse them. Accepted on both endpoints.
+    oauth_audience: str = os.getenv("MCP_OAUTH_AUDIENCE", "https://mcp.geo-insights.nl")
+    # "aud" values of ordinary Supabase session tokens (from /auth), comma-separated.
+    # Accepted on /mcp only, never on the premium endpoint: they were not issued for this
+    # server. Empty turns them off, which is the plan once OAuth via claude.ai works.
+    session_audiences_env: str = os.getenv("MCP_SESSION_AUDIENCE", "authenticated")
     # Legacy symmetric signing secret. Empty: only asymmetric keys from the JWKS.
+    # Whoever holds it can sign ANY token of the project, service_role included, so while
+    # it is set this host and its environment are as critical as the Supabase project
+    # itself. Plan: Supabase asymmetric signing keys, then unset it (docs/MCP_RELEASE_NOTES.md).
     supabase_jwt_secret: str = os.getenv("SUPABASE_JWT_SECRET", "")
     supabase_anon_key: str = os.getenv("SUPABASE_ANON_KEY", "")
     supabase_service_role_key: str = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
@@ -117,17 +133,28 @@ class McpSettings:
         return self.jwks_url_env or f"{self.oauth_issuer}/.well-known/jwks.json"
 
     @property
-    def jwt_audiences(self) -> list[str]:
-        return [a.strip() for a in self.jwt_audiences_env.split(",") if a.strip()]
+    def session_audiences(self) -> list[str]:
+        return [a.strip() for a in self.session_audiences_env.split(",") if a.strip()]
 
     @property
-    def resource_metadata_url(self) -> str:
-        """RFC 9728 section 3.1: /.well-known/oauth-protected-resource + the resource path."""
-        from urllib.parse import urlparse
+    def public_mcp_path(self) -> str:
+        return urlparse(self.resource_url).path or "/mcp"
 
+    @property
+    def premium_url(self) -> str:
+        """The endpoint that always requires a login (its RFC 9728 "resource")."""
         u = urlparse(self.resource_url)
-        path = u.path if u.path != "/" else ""
-        return f"{u.scheme}://{u.netloc}/.well-known/oauth-protected-resource{path}"
+        return f"{u.scheme}://{u.netloc}{self.premium_path}"
+
+    @property
+    def premium_metadata_path(self) -> str:
+        """RFC 9728 section 3.1: /.well-known/oauth-protected-resource + the resource path."""
+        return f"/.well-known/oauth-protected-resource{self.premium_path}"
+
+    @property
+    def premium_metadata_url(self) -> str:
+        u = urlparse(self.resource_url)
+        return f"{u.scheme}://{u.netloc}{self.premium_metadata_path}"
 
 
 settings = McpSettings()

@@ -258,7 +258,7 @@ def test_checkout_uses_the_token_user_not_the_body():
     from mcp_server.auth import SCOPE_FREE, AuthContext
 
     caller = AuthContext(authenticated=True, user_id="token-user", email="t@example.test",
-                         scopes=frozenset({SCOPE_FREE}), auth_method="jwt", failure=None)
+                         scopes=frozenset({SCOPE_FREE}), auth_method="session", failure=None)
     client = _checkout_app(caller)
     session = MagicMock(id="cs_1", url="https://checkout.stripe.test/cs_1")
     with patch("mcp_server.stripe_webhook.settings") as mock_settings, \

@@ -25,6 +25,7 @@ from mcp_server.auth import (
     FAIL_INVALID,
     FAIL_MISSING,
     FAIL_UNAVAILABLE,
+    INVALID,
     SCOPE_FREE,
     SCOPE_PREMIUM,
     AuthContext,
@@ -117,7 +118,7 @@ async def test_rs256_and_es256_tokens_from_the_jwks_are_accepted(jwks: Jwks) -> 
     es = await v.verify(jwt.encode(_claims(sub="user-2"), _EC, algorithm="ES256", headers={"kid": "ec-1"}))
     assert rs.authenticated and rs.user_id == "user-1" and rs.email == "u@example.test"
     assert es.authenticated and es.user_id == "user-2"
-    assert rs.failure is None and rs.auth_method == "jwt"
+    assert rs.failure is None and rs.auth_method == "session"
     assert jwks.calls == 1, "the JWKS is fetched once and cached"
 
 
@@ -246,3 +247,91 @@ def test_require_scope_when_the_login_could_not_be_checked() -> None:
         require_scope(AuthContext(failure=FAIL_UNAVAILABLE), SCOPE_PREMIUM)
     body = json.loads(str(exc.value))
     assert body["error"] == "auth_unavailable" and body["retryable"] is True
+
+
+# -- Token kinds: OAuth (shaped by the access token hook) and session -------------------
+#
+# Supabase's custom access token hook gives every token with a client_id aud = this
+# server and role anon (#52 review, 2026-12-07). Ordinary session tokens keep
+# aud/role "authenticated". aud and role must belong together.
+
+MCP_AUD = "https://mcp.geo-insights.nl"
+
+
+def _oauth_claims(**overrides: Any) -> dict[str, Any]:
+    return _claims(**{"aud": MCP_AUD, "role": "anon", "client_id": "claude-ai", **overrides})
+
+
+def _kind_verifier(jwks: Jwks, *, sessions: list[str] | None = None) -> JwtVerifier:
+    return JwtVerifier(issuer=ISSUER, jwks_url=JWKS_URL,
+                       audiences=["authenticated"] if sessions is None else sessions,
+                       oauth_audience=MCP_AUD, hs256_secret="", transport=jwks.transport(), clock=Clock())
+
+
+@pytest.mark.asyncio
+async def test_a_hook_shaped_token_is_an_oauth_login(jwks: Jwks) -> None:
+    ctx = await _kind_verifier(jwks).verify(_rs(_oauth_claims(
+        app_metadata={"mcp_scopes": [SCOPE_FREE, SCOPE_PREMIUM]})))
+    assert ctx.authenticated and ctx.auth_method == "oauth"
+    assert ctx.user_id == "user-1" and ctx.client_id == "claude-ai" and ctx.role == "anon"
+    assert ctx.has_scope(SCOPE_PREMIUM)
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_supabase_token_is_a_session_login(jwks: Jwks) -> None:
+    ctx = await _kind_verifier(jwks).verify(_rs(_claims()))
+    assert ctx.authenticated and ctx.auth_method == "session"
+
+
+@pytest.mark.parametrize("claims", [
+    pytest.param(_oauth_claims(role="authenticated"), id="our-aud-role-authenticated"),
+    pytest.param(_oauth_claims(role="service_role"), id="our-aud-service-role"),
+    pytest.param(_oauth_claims(client_id=None), id="our-aud-no-client-id"),
+    pytest.param(_oauth_claims(client_id=""), id="our-aud-empty-client-id"),
+    pytest.param(_claims(role="anon"), id="session-aud-role-anon"),
+    pytest.param(_claims(role="service_role"), id="session-aud-service-role"),
+    pytest.param(_claims(role=None), id="session-aud-no-role"),
+])
+@pytest.mark.asyncio
+async def test_aud_and_role_must_belong_together(jwks: Jwks, claims: dict[str, Any]) -> None:
+    assert await _kind_verifier(jwks).verify(_rs(claims)) == INVALID
+
+
+@pytest.mark.asyncio
+async def test_session_tokens_can_be_switched_off(jwks: Jwks) -> None:
+    """MCP_SESSION_AUDIENCE="" (the plan once OAuth via claude.ai works) leaves OAuth only."""
+    v = _kind_verifier(jwks, sessions=[])
+    assert await v.verify(_rs(_claims())) == INVALID
+    assert (await v.verify(_rs(_oauth_claims()))).auth_method == "oauth"
+
+
+@pytest.mark.parametrize("extra", [
+    pytest.param({"scope": "openid mcp:tools:premium"}, id="scope-claim"),
+    pytest.param({"scp": [SCOPE_PREMIUM]}, id="scp-claim"),
+    pytest.param({"scopes": [SCOPE_PREMIUM]}, id="scopes-claim"),
+    pytest.param({"user_metadata": {"mcp_scopes": [SCOPE_PREMIUM]}}, id="user-metadata"),
+    pytest.param({"app_metadata": {"mcp_scopes": "mcp:tools:premium"}}, id="app-metadata-not-a-list"),
+])
+@pytest.mark.asyncio
+async def test_premium_comes_only_from_app_metadata(jwks: Jwks, extra: dict[str, Any]) -> None:
+    """A scope the OAuth client asked for, or user_metadata (the user can write it), is no premium."""
+    ctx = await _kind_verifier(jwks).verify(_rs(_oauth_claims(**extra)))
+    assert ctx.authenticated
+    assert ctx.scopes == frozenset({SCOPE_FREE})
+
+
+def test_premium_required_points_at_the_premium_endpoint() -> None:
+    from mcp_server.config import settings
+
+    bodies = []
+    for ctx in (ANONYMOUS, AuthContext(authenticated=True, user_id="u", scopes=frozenset({SCOPE_FREE}),
+                                       auth_method="oauth", failure=None)):
+        with pytest.raises(ToolError) as exc:
+            require_scope(ctx, SCOPE_PREMIUM)
+        bodies.append(json.loads(str(exc.value)))
+    for body in bodies:
+        assert body["error"] == "premium_required" and body["retryable"] is False
+        assert body["login_url"] == settings.premium_url == "https://mcp.geo-insights.nl/mcp/premium"
+    anonymous, free = bodies
+    assert settings.premium_url in anonymous["fix"]  # no login yet: log in there
+    assert "pricing" in free["fix"]  # logged in, no plan: get one

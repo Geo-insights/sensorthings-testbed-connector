@@ -1,20 +1,28 @@
 """Who is calling: Supabase access tokens (OAuth or session) and organization API keys.
 
-Decisions (MCP release checklist, 2026-12-07):
+Decisions (#52 review, 2026-12-07):
 
-- **/mcp requires a login.** Any account works for the free tier; there is no anonymous
-  use. The middleware (``mcp_server.middleware``) answers a request without valid
-  credentials with 401 and a ``WWW-Authenticate`` header that points at the protected
-  resource metadata, which is how claude.ai and other OAuth clients find the login.
-- **Two ways to log in.** ``Authorization: Bearer <access token>`` issued by Supabase Auth
-  (its OAuth 2.1 server for claude.ai, or a session token from the /auth page), or
-  ``X-API-Key: gi_...``, an organization's platform API key.
+- **/mcp allows anonymous use** (the free tools). A login is optional there and unlocks
+  what its account has; only credentials that are present and wrong get a 401. The
+  premium endpoint (``settings.premium_path``) always requires a login and is where OAuth
+  clients such as claude.ai log in (the middleware, ``mcp_server.middleware``).
+- **Three kinds of login.** ``X-API-Key: gi_...`` (an organization's platform API key), and
+  ``Authorization: Bearer <token>`` from Supabase Auth, which is one of two kinds:
+  - *OAuth* tokens from Supabase's OAuth 2.1 server. Its custom access token hook gives
+    every token with a ``client_id`` the audience ``settings.oauth_audience`` and role
+    ``anon``, so the platform API and monitoring refuse them and the token carries no
+    user rights in Supabase. Accepted on both endpoints.
+  - *Session* tokens (``aud: authenticated``, role ``authenticated``, from the /auth page).
+    Accepted on /mcp only: they were not issued for this server.
 - **Token validation** is local: signature (asymmetric keys from Supabase's JWKS, or the
-  legacy HS256 secret when configured), ``exp``, ``iss`` (this project's Supabase Auth) and
-  ``aud``. The token is never sent anywhere: upstream calls use the server's own keys.
-- **Tiers.** Every account has ``mcp:tools:free``. ``mcp:tools:premium`` comes from the
-  user's ``app_metadata.mcp_scopes`` (set by the Stripe webhook or an admin) or from an
-  API key whose organization has the API Pro (or Enterprise) plan.
+  legacy HS256 secret when configured), ``exp``, ``iss`` (this project's Supabase Auth),
+  ``aud`` and ``role``. The token is never sent anywhere: upstream calls use the server's
+  own keys.
+- **Tiers.** Every login has ``mcp:tools:free``. ``mcp:tools:premium`` comes only from the
+  user's ``app_metadata.mcp_scopes`` (set by the Stripe webhook or an admin; users cannot
+  write app_metadata) or from an API key whose organization has the API Pro (or
+  Enterprise) plan. The token's own ``scope`` claim, which an OAuth client asks for, and
+  ``user_metadata``, which the user can write, are never read.
 """
 
 from __future__ import annotations
@@ -59,7 +67,9 @@ class AuthContext:
     scopes: frozenset[str] = field(default_factory=frozenset)
     # Set when the caller used an organization API key.
     org_id: str | None = None
-    auth_method: str = "anon"  # "anon", "jwt", "api_key" or "dev" (local test token)
+    # "anon", "oauth" (token from the OAuth server), "session" (Supabase session token),
+    # "api_key" or "dev" (local test token).
+    auth_method: str = "anon"
     # OAuth client that obtained the token (claude.ai, ...), when the token names one.
     client_id: str | None = None
     failure: str | None = FAIL_MISSING
@@ -146,6 +156,8 @@ def is_local_request(client_host: str | None, headers: Mapping[str, str]) -> boo
 
 
 def _context_from_claims(payload: dict[str, Any], auth_method: str) -> AuthContext:
+    # Scopes from app_metadata only: never the "scope" claim (the OAuth client asks for
+    # that) and never user_metadata (the user can write that).
     app_metadata = payload.get("app_metadata") or {}
     raw_scopes = app_metadata.get("mcp_scopes") if isinstance(app_metadata, dict) else None
     scopes = {SCOPE_FREE}
@@ -175,15 +187,27 @@ def require_scope(ctx: AuthContext, scope: str) -> None:
             "retryable": True,
             "retry_after_seconds": 30,
         }))
-    raise ToolError(json.dumps({
-        "error": "premium_required",
-        "message": f"This tool needs the '{scope}' scope, which your account does not have.",
-        "fix": (
+    if ctx.authenticated:
+        message = f"This tool needs the '{scope}' scope, which your account does not have."
+        fix = (
             "Premium MCP tools come with the API Pro plan of your organization (https://geo-insights.nl, "
             "organization settings, billing), used through an organization API key in the X-API-Key "
             "header, or with a premium subscription on the account you log in with "
             "(https://mcp.geo-insights.nl/pricing)."
-        ),
+        )
+    else:
+        message = f"This tool needs the '{scope}' scope, and this connection has no login."
+        fix = (
+            f"Connect to {settings.premium_url} instead: it asks you to log in (OAuth), and an "
+            "account with a premium subscription (https://mcp.geo-insights.nl/pricing) gets the "
+            "premium tools there. Or send your organization's API key (API Pro plan) in the "
+            "X-API-Key header."
+        )
+    raise ToolError(json.dumps({
+        "error": "premium_required",
+        "message": message,
+        "fix": fix,
+        "login_url": settings.premium_url,
         "retryable": False,
         "authenticated": ctx.authenticated,
         "scopes": sorted(ctx.scopes),
@@ -216,7 +240,12 @@ def _unverified_issuer(token: str) -> str | None:
 
 
 class JwtVerifier:
-    """Checks Supabase-issued access tokens: signature, exp, iss, aud.
+    """Checks Supabase-issued access tokens: signature, exp, iss, aud, role.
+
+    ``aud`` decides the kind: ``oauth_audience`` is an OAuth token (role must be ``anon``,
+    a ``client_id`` claim must be there: what the access token hook makes), one of
+    ``audiences`` is a session token (role must be ``authenticated``). Anything else,
+    service_role included, is invalid.
 
     Asymmetric keys come from the issuer's JWKS, fetched with httpx (never blocking the
     event loop) and cached for ``jwks_ttl`` seconds. A token with an unknown ``kid``
@@ -231,6 +260,7 @@ class JwtVerifier:
         issuer: str | None = None,
         jwks_url: str | None = None,
         audiences: list[str] | None = None,
+        oauth_audience: str | None = None,
         hs256_secret: str | None = None,
         dev_secret: str | None = None,
         dev_audience: str | None = None,
@@ -241,7 +271,9 @@ class JwtVerifier:
     ) -> None:
         self.issuer = issuer if issuer is not None else settings.oauth_issuer
         self.jwks_url = jwks_url if jwks_url is not None else settings.jwks_url
-        self.audiences = audiences if audiences is not None else settings.jwt_audiences
+        # Session token audiences ("authenticated"); empty: session tokens are refused.
+        self.audiences = audiences if audiences is not None else settings.session_audiences
+        self.oauth_audience = oauth_audience if oauth_audience is not None else settings.oauth_audience
         self._hs256 = hs256_secret if hs256_secret is not None else settings.supabase_jwt_secret
         self._dev_secret = dev_secret if dev_secret is not None else settings.dev_auth_secret
         self._dev_audience = dev_audience if dev_audience is not None else settings.resource_url
@@ -305,12 +337,15 @@ class JwtVerifier:
         else:
             return INVALID  # "none" and anything unexpected
 
+        accepted = [a for a in (self.oauth_audience, *self.audiences) if a]
+        if not accepted:
+            return INVALID
         try:
             payload: dict[str, Any] = jwt.decode(
                 token,
                 key,
                 algorithms=[alg],
-                audience=self.audiences,
+                audience=accepted,
                 issuer=self.issuer,
                 leeway=_LEEWAY_SECONDS,
                 options={"require": ["exp", "iss", "aud", "sub"]},
@@ -319,7 +354,25 @@ class JwtVerifier:
             logger.debug("Token rejected: %s", exc)
             return INVALID
 
-        return _context_from_claims(payload, "jwt")
+        kind = self._kind(payload)
+        if kind is None:
+            return INVALID
+        return _context_from_claims(payload, kind)
+
+    def _kind(self, payload: dict[str, Any]) -> str | None:
+        """"oauth", "session", or None when aud and role do not belong together."""
+        aud = payload.get("aud")
+        auds = {aud} if isinstance(aud, str) else set(aud) if isinstance(aud, list) else set()
+        role = payload.get("role")
+        if self.oauth_audience and self.oauth_audience in auds:
+            client_id = payload.get("client_id")
+            if role == "anon" and isinstance(client_id, str) and client_id:
+                return "oauth"
+            logger.debug("Token for this server without role anon and a client_id")
+            return None
+        if auds & set(self.audiences) and role == "authenticated":
+            return "session"
+        return None
 
     def _verify_dev(self, token: str) -> AuthContext:
         """A local test token (see "Local development login"). Where it counts is the caller's job."""

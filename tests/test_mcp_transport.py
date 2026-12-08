@@ -1,9 +1,8 @@
 """What a client sees before it calls a tool: the login challenge, the metadata, the Origins.
 
-Decision 1 of the release checklist (2026-12-07): /mcp requires a login. Until then it
-served anonymous callers and published no OAuth metadata (4a4c2a5), because Supabase's
-OAuth server was off. Now a request without a login gets 401 with a WWW-Authenticate
-header pointing at the protected resource metadata, which is how claude.ai starts OAuth.
+#52 review (2026-12-07): /mcp keeps serving anonymous callers and publishes no OAuth
+metadata; /mcp/premium always needs a login, and its 401 carries a WWW-Authenticate
+header pointing at its protected resource metadata, which is how claude.ai starts OAuth.
 Browser clients from claude.ai or a local MCP Inspector must still pass the Origin check.
 """
 
@@ -28,10 +27,11 @@ INIT = {
 }
 HEADERS = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
 GOOD = {"Authorization": "Bearer good"}
+OAUTH = {"Authorization": "Bearer oauth"}
 
 
 class _StubAuthenticator:
-    """'Bearer good' is a free account; anything else presented is invalid."""
+    """'Bearer good' is a session token, 'Bearer oauth' an OAuth token; anything else is invalid."""
 
     async def authenticate(self, headers):  # type: ignore[no-untyped-def]
         value = headers.get("authorization", "")
@@ -39,7 +39,10 @@ class _StubAuthenticator:
             return AuthContext()
         if value == "Bearer good":
             return AuthContext(authenticated=True, user_id="u1", scopes=frozenset({SCOPE_FREE}),
-                               auth_method="jwt", failure=None)
+                               auth_method="session", failure=None)
+        if value == "Bearer oauth":
+            return AuthContext(authenticated=True, user_id="u2", role="anon", client_id="c1",
+                               scopes=frozenset({SCOPE_FREE}), auth_method="oauth", failure=None)
         return AuthContext(failure=FAIL_INVALID)
 
 
@@ -57,31 +60,43 @@ def client() -> Iterator[TestClient]:
         mp.undo()
 
 
-@pytest.mark.parametrize(
-    "path",
-    ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"],
-)
-def test_oauth_metadata_is_advertised(client: TestClient, path: str) -> None:
-    resp = client.get(path)
+def test_oauth_metadata_is_advertised_for_the_premium_endpoint_only(client: TestClient) -> None:
+    resp = client.get("/.well-known/oauth-protected-resource/mcp/premium")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["resource"] == "https://mcp.geo-insights.nl/mcp"
+    assert body["resource"] == "https://mcp.geo-insights.nl/mcp/premium"
     assert body["authorization_servers"] == ["https://upjxsqjnrnamsexrlkqx.supabase.co/auth/v1"]
+    assert client.get("/.well-known/oauth-protected-resource").status_code == 404
+    assert client.get("/.well-known/oauth-protected-resource/mcp").status_code == 404
 
 
-def test_initialize_without_a_login_is_401_with_the_metadata_url(client: TestClient) -> None:
+def test_initialize_without_a_login_is_served_on_mcp(client: TestClient) -> None:
     resp = client.post("/mcp", json=INIT, headers=HEADERS)
+    assert resp.status_code == 200
+    assert "www-authenticate" not in resp.headers
+
+
+def test_initialize_without_a_login_on_premium_is_401_with_the_metadata_url(client: TestClient) -> None:
+    resp = client.post("/mcp/premium", json=INIT, headers=HEADERS)
     assert resp.status_code == 401
     assert resp.headers["www-authenticate"] == (
-        'Bearer resource_metadata="https://mcp.geo-insights.nl/.well-known/oauth-protected-resource/mcp", '
+        'Bearer resource_metadata="https://mcp.geo-insights.nl/.well-known/oauth-protected-resource/mcp/premium", '
         'scope="mcp:tools:free"'
     )
 
 
-def test_initialize_with_a_bad_token_says_invalid_token(client: TestClient) -> None:
-    resp = client.post("/mcp", json=INIT, headers={**HEADERS, "Authorization": "Bearer bad"})
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/premium"])
+def test_initialize_with_a_bad_token_says_invalid_token(client: TestClient, path: str) -> None:
+    resp = client.post(path, json=INIT, headers={**HEADERS, "Authorization": "Bearer bad"})
     assert resp.status_code == 401
     assert 'error="invalid_token"' in resp.headers["www-authenticate"]
+    assert ("resource_metadata" in resp.headers["www-authenticate"]) is (path == "/mcp/premium")
+
+
+def test_premium_endpoint_serves_the_same_mcp_server(client: TestClient) -> None:
+    resp = client.post("/mcp/premium", json=INIT, headers={**HEADERS, **OAUTH})
+    assert resp.status_code == 200
+    assert "Geo-Insights" in resp.text
 
 
 def test_initialize_with_a_login_and_no_origin_is_served(client: TestClient) -> None:
@@ -107,4 +122,4 @@ def test_other_origins_are_still_refused(client: TestClient, origin: str) -> Non
 
 def test_health_and_metadata_need_no_login(client: TestClient) -> None:
     assert client.get("/health").status_code == 200
-    assert client.get("/.well-known/oauth-protected-resource/mcp").status_code == 200
+    assert client.get("/.well-known/oauth-protected-resource/mcp/premium").status_code == 200

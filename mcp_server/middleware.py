@@ -1,13 +1,24 @@
 """Login, rate limiting and request logging around the MCP transport.
 
-``McpAccessMiddleware`` sits in front of /mcp. For every HTTP request there it:
+``McpAccessMiddleware`` sits in front of the two MCP endpoints, which serve the same MCP
+server:
+
+- ``/mcp``: anonymous use allowed. A login (token or API key) is optional.
+- ``settings.premium_path`` (``/mcp/premium``): a login is required; this is where OAuth
+  clients such as claude.ai log in, since they start OAuth only after a 401.
+
+For every HTTP request there it:
 
 1. works out the caller (``Authenticator``: API key or access token),
-2. rate-limits per organization, else per user, else per client IP (429 + Retry-After),
-3. refuses a caller without a valid login: 401 with ``WWW-Authenticate`` pointing at the
-   protected resource metadata (RFC 9728), or 503 when the login could not be checked,
+2. rate-limits per organization, else per user, else per client IP (429 + Retry-After);
+   a caller without a login gets the stricter anonymous limit,
+3. answers 503 when a login could not be checked, and 401 when credentials are present
+   but invalid or expired (both endpoints), when there is no login on the premium
+   endpoint, or for a session token there (not issued for this server). Only the premium
+   endpoint's 401 points at protected resource metadata (RFC 9728),
 4. leaves the caller and client IP in the ASGI scope's state, where tool handlers read
-   them (``caller_from_request``) for tier checks and the request log.
+   them (``caller_from_request``) for tier checks and the request log, and hands premium
+   requests to the transport as /mcp.
 
 Other paths (/health, /freshness, the metadata itself, the HTML pages) pass through.
 """
@@ -40,6 +51,7 @@ logger = logging.getLogger(__name__)
 STATE_CALLER = "mcp_caller"
 STATE_CLIENT_IP = "mcp_client_ip"
 STATE_USER_AGENT = "mcp_user_agent"
+STATE_ENDPOINT = "mcp_endpoint"
 
 # Known crawler/bot user-agent substrings
 _BOT_SIGNATURES = frozenset({
@@ -67,12 +79,14 @@ class TokenBucketRateLimiter:
         self,
         rpm: int = settings.rate_limit_rpm,
         authenticated_rpm: int = settings.rate_limit_authenticated_rpm,
+        anonymous_rpm: int = settings.rate_limit_anonymous_rpm,
         *,
         max_buckets: int = 50_000,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._rpm = rpm
         self._authenticated_rpm = authenticated_rpm
+        self._anonymous_rpm = anonymous_rpm
         self._max = max_buckets
         self._clock = clock
         self._buckets: OrderedDict[str, list[float]] = OrderedDict()  # key -> [tokens, last_refill, rpm]
@@ -86,8 +100,14 @@ class TokenBucketRateLimiter:
         return self._rpm
 
     def rpm_for(self, *, authenticated: bool) -> int:
-        """Requests per minute for a signed-in caller or one known only by IP."""
-        return self._authenticated_rpm if authenticated else self._rpm
+        """Requests per minute for a signed-in caller or one known only by IP.
+
+        Without a login the lower of the general and the anonymous limit applies."""
+        if authenticated:
+            return self._authenticated_rpm
+        if self._anonymous_rpm > 0:
+            return min(self._rpm, self._anonymous_rpm)
+        return self._rpm
 
     def check_key(self, key: str, rpm: int) -> tuple[bool, int]:
         """Take one token from ``key``'s bucket. Returns (allowed, retry_after_seconds)."""
@@ -176,11 +196,14 @@ def client_ip(scope: Scope, headers: Mapping[str, str]) -> str:
     return str(client[0]) if client else ""
 
 
-def www_authenticate(failure: str | None) -> str:
-    value = f'Bearer resource_metadata="{settings.resource_metadata_url}", scope="{SCOPE_FREE}"'
+def www_authenticate(failure: str | None, *, premium: bool) -> str:
+    """The challenge. Only the premium endpoint names its metadata (and so starts OAuth)."""
+    parts = []
+    if premium:
+        parts.append(f'resource_metadata="{settings.premium_metadata_url}", scope="{SCOPE_FREE}"')
     if failure == FAIL_INVALID:
-        value += ', error="invalid_token", error_description="The access token or API key is not valid"'
-    return value
+        parts.append('error="invalid_token", error_description="The access token or API key is not valid"')
+    return "Bearer " + ", ".join(parts)
 
 
 async def _send_json(send: Send, status: int, body: dict[str, Any], headers: dict[str, str]) -> None:
@@ -200,15 +223,21 @@ class McpAccessMiddleware:
         *,
         authenticator: Callable[[], Authenticator],
         limiter: TokenBucketRateLimiter | None = None,
-        paths: tuple[str, ...] = ("/mcp", "/mcp/"),
+        public_path: str | None = None,
+        premium_path: str | None = None,
     ) -> None:
         self.app = app
         self._authenticator = authenticator
         self._limiter = limiter or rate_limiter
-        self._paths = paths
+        self._public = (public_path or settings.public_mcp_path).rstrip("/")
+        premium = (premium_path or settings.premium_path).rstrip("/")
+        self._public_paths = {self._public, self._public + "/"}
+        self._premium_paths = {premium, premium + "/"}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("path") not in self._paths:
+        path = scope.get("path") if scope["type"] == "http" else None
+        premium = path in self._premium_paths
+        if not premium and path not in self._public_paths:
             await self.app(scope, receive, send)
             return
 
@@ -219,6 +248,10 @@ class McpAccessMiddleware:
             client = scope.get("client")
             if not is_local_request(str(client[0]) if client else None, headers):
                 caller = INVALID
+        if premium and caller.auth_method == "session":
+            # A Supabase session token was issued for the platform, not for this server
+            # (MCP spec: tokens must be issued for the resource they are used at).
+            caller = INVALID
 
         bucket = caller.rate_limit_key or f"ip:{ip}"
         rpm = self._limiter.rpm_for(authenticated=caller.authenticated) if self._limiter.enabled else 0
@@ -227,27 +260,33 @@ class McpAccessMiddleware:
             await _send_json(send, 429, {
                 "error": "rate_limit_exceeded",
                 "message": f"Rate limit of {rpm} requests per minute exceeded",
-                "fix": f"Wait {retry_after} seconds before retrying",
+                "fix": f"Wait {retry_after} seconds before retrying"
+                       + ("" if caller.authenticated else f", or log in at {settings.premium_url} for a higher limit"),
                 "retry_after_seconds": retry_after,
             }, {"Retry-After": str(retry_after)})
             return
 
-        if settings.require_auth and not caller.authenticated:
-            if caller.auth_unavailable:
-                await _send_json(send, 503, {
-                    "error": "auth_unavailable",
-                    "message": "Your login could not be checked right now.",
-                    "fix": "Retry in 30 seconds.",
-                    "retry_after_seconds": 30,
-                }, {"Retry-After": "30"})
-                return
+        if caller.auth_unavailable:
+            await _send_json(send, 503, {
+                "error": "auth_unavailable",
+                "message": "Your login could not be checked right now.",
+                "fix": "Retry in 30 seconds.",
+                "retry_after_seconds": 30,
+            }, {"Retry-After": "30"})
+            return
+        if caller.failure == FAIL_INVALID or (premium and not caller.authenticated):
+            invalid = caller.failure == FAIL_INVALID
             await _send_json(send, 401, {
-                "error": "invalid_token" if caller.failure == FAIL_INVALID else "unauthorized",
-                "message": "This MCP server needs a login: an OAuth access token "
-                           "(Authorization: Bearer) or an organization API key (X-API-Key).",
-                "fix": f"Log in through the OAuth flow described at {settings.resource_metadata_url}, "
-                       "or send your organization's API key.",
-            }, {"WWW-Authenticate": www_authenticate(caller.failure)})
+                "error": "invalid_token" if invalid else "unauthorized",
+                "message": "The access token or API key is not valid (expired, revoked, or not "
+                           "issued for this endpoint)." if invalid else
+                           "This endpoint needs a login: an OAuth access token (Authorization: Bearer) "
+                           "or an organization API key (X-API-Key).",
+                "fix": (f"Log in through the OAuth flow described at {settings.premium_metadata_url}, "
+                        "or send your organization's API key.") if premium else
+                       (f"Refresh the token, send none for anonymous use, or connect to "
+                        f"{settings.premium_url} to log in."),
+            }, {"WWW-Authenticate": www_authenticate(caller.failure, premium=premium)})
             return
 
         if scope.get("method") == "GET":
@@ -260,10 +299,14 @@ class McpAccessMiddleware:
             }, {"Allow": "POST"})
             return
 
+        if premium:
+            # One MCP server: the transport is mounted at the public path.
+            scope = dict(scope, path=self._public, raw_path=self._public.encode())
         state = scope.setdefault("state", {})
         state[STATE_CALLER] = caller
         state[STATE_CLIENT_IP] = ip
         state[STATE_USER_AGENT] = headers.get("user-agent", "")
+        state[STATE_ENDPOINT] = "premium" if premium else "public"
         await self.app(scope, receive, send)
 
 

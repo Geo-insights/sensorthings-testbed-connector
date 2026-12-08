@@ -49,16 +49,30 @@ _KEY_ROWS = {
 }
 
 
+OAUTH_AUDIENCE = "https://mcp.geo-insights.nl"  # what the access token hook sets
+
+
 def issue_token(sub: str = "user-free", *, premium: bool = False, exp_delta: int = 3600,
-                audience: str = "authenticated", issuer: str = ISSUER, kid: str = KID) -> str:
-    """An access token as Supabase Auth would sign it."""
+                audience: str = "authenticated", issuer: str = ISSUER, kid: str = KID,
+                oauth: bool = False, role: str | None = None, client_id: str | None = None,
+                **extra: Any) -> str:
+    """An access token as Supabase Auth would sign it.
+
+    ``oauth=True``: the shape the custom access token hook gives a token from the OAuth
+    server (aud = this server, role anon, a client_id). ``extra`` adds or overrides claims.
+    """
     now = int(time.time())
     claims: dict[str, Any] = {
-        "sub": sub, "aud": audience, "iss": issuer, "iat": now, "exp": now + exp_delta,
-        "role": "authenticated", "email": f"{sub}@example.test",
+        "sub": sub, "aud": OAUTH_AUDIENCE if oauth else audience, "iss": issuer, "iat": now,
+        "exp": now + exp_delta, "role": role or ("anon" if oauth else "authenticated"),
+        "email": f"{sub}@example.test",
         "app_metadata": {"mcp_scopes": ["mcp:tools:free", "mcp:tools:premium"] if premium else ["mcp:tools:free"]},
     }
-    return jwt.encode(claims, _PRIVATE_KEY, algorithm="RS256", headers={"kid": kid})
+    if oauth or client_id:
+        claims["client_id"] = client_id or "test-client"
+    claims.update(extra)
+    return jwt.encode({k: v for k, v in claims.items() if v is not None}, _PRIVATE_KEY,
+                      algorithm="RS256", headers={"kid": kid})
 
 
 def _now_iso(minutes_ago: int = 5) -> str:
