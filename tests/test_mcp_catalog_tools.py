@@ -17,7 +17,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_server import catalog_tools
 
 
-def _measure(i: int, *, heat: int | None = None, completeness: float = 0.5) -> dict:
+def _measure(i: int, *, heat: int | None = None, completeness: float = 50.0) -> dict:
     scores = [{"goal": "flood", "score": 50, "confidence": "medium"}]
     if heat is not None:
         scores.append({"goal": "heat", "score": heat, "confidence": "medium"})
@@ -74,9 +74,9 @@ async def test_blank_keyword_adds_no_filter():
 @pytest.mark.asyncio
 async def test_goal_sorts_all_matches_before_the_limit():
     """fails_when=the limit is applied before the goal sort (the 39-vs-65 heat bug)."""
-    rows = [_measure(i, heat=30 + i, completeness=1 - i / 100) for i in range(10)]
-    rows.append(_measure(98, heat=65, completeness=0.01))   # least complete, best for heat
-    rows.append(_measure(99, heat=None, completeness=0.99))  # no heat score: last
+    rows = [_measure(i, heat=30 + i, completeness=100 - i) for i in range(10)]
+    rows.append(_measure(98, heat=65, completeness=1.0))   # least complete, best for heat
+    rows.append(_measure(99, heat=None, completeness=99.0))  # no heat score: last
     client = AsyncMock()
     client.get.return_value = rows
     result = await catalog_tools.search_bgi_measures(client, goal="heat", limit=3)
@@ -194,6 +194,60 @@ async def test_policy_unknown_name_is_not_found():
         await catalog_tools.get_policy_requirements(client, "Atlantis")
 
 
+def _policy_row(text: str, measure: str | None, *, valid_until: str | None = None, **extra: object) -> dict:
+    row = {"requirement_type": "subsidy", "requirement_text": text, "gemeente_name": "Rotterdam",
+           "document_title": "Subsidieregeling Duurzaam Dak", "document_date": "2021-03-01",
+           "source_url": "https://example.test/gmb-2021-1",
+           "bgi_measures": {"name": measure, "slug": None} if measure else None, **extra}
+    if valid_until is not None:
+        row["valid_until"] = valid_until
+    return row
+
+
+@pytest.mark.asyncio
+async def test_policy_rule_linked_to_several_measures_is_shown_once():
+    """#51: the same subsidy was listed three times, once per linked measure."""
+    client = AsyncMock()
+    client.get.return_value = [
+        _policy_row("Subsidie groen dak", "Extensive green roof"),
+        _policy_row("Subsidie groen dak", "Intensive green roof"),
+        _policy_row("Subsidie groen dak", "Blue-green roof"),
+        _policy_row("Subsidie geveltuin", "Facade garden"),
+    ]
+    result = await catalog_tools.get_policy_requirements(client, "GM0599")
+    assert result.count == 2
+    roof = result.requirements[0]
+    assert roof.measure_names == ["Extensive green roof", "Intensive green roof", "Blue-green roof"]
+    assert roof.measure_name == "Extensive green roof"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("valid_until", "validity"), [
+    (None, "unknown"),          # before mcp_04, or no end date in the document
+    ("2022-12-31", "expired"),
+    ("2999-01-01", "valid"),
+    ("not a date", "unknown"),
+])
+async def test_policy_without_end_date_is_never_open(valid_until: str | None, validity: str):
+    """#51: 2021/2022 subsidies without an end date looked open."""
+    client = AsyncMock()
+    client.get.return_value = [_policy_row("Subsidie groen dak", "Extensive green roof", valid_until=valid_until)]
+    result = await catalog_tools.get_policy_requirements(client, "GM0599")
+    assert result.requirements[0].validity == validity
+    assert result.requirements[0].valid_until == valid_until
+
+
+@pytest.mark.asyncio
+async def test_policy_query_asks_for_every_column():
+    """"*" so valid_until shows up once the migration adds it, without breaking before."""
+    client = AsyncMock()
+    client.get.return_value = []
+    await catalog_tools.get_policy_requirements(client, "GM0599")
+    assert client.get.call_args.kwargs["params"]["select"] == "*,bgi_measures(name,slug)"
+    await catalog_tools.get_policy_requirements(client, "GM0599", "extensive-green-roof")
+    assert client.get.call_args.kwargs["params"]["select"] == "*,bgi_measures!inner(name,slug)"
+
+
 # -- geo_context through bgi_catalog functions ---------------------------------
 # Iust's report: lookup_municipality, get_context_summary and rank_measures queried
 # geo_context over REST and got PGRST106 (HTTP 406) on every call. They now call
@@ -230,7 +284,13 @@ async def test_lookup_municipality_with_no_match_is_an_empty_list():
 async def test_rank_measures_resolves_the_code_through_the_catalog_function():
     client = AsyncMock()
     client.rpc.return_value = [{"cbs_code": "GM0599", "name": "Rotterdam"}]
-    client.get.return_value = []
+
+    async def get(table: str, **kwargs):  # type: ignore[no-untyped-def]
+        if table == "policy_profiles":
+            return [{"id": 1, "name": "Balanced", "policy_weights": [{"goal": "flood", "weight": 1}]}]
+        return []
+
+    client.get.side_effect = get
     result = await catalog_tools.rank_measures(client, " gm0599 ")
     assert client.rpc.call_args.args == ("mcp_find_municipalities",)
     assert client.rpc.call_args.kwargs["params"]["p_code"] == "GM0599"
@@ -251,7 +311,7 @@ async def test_rank_measures_unknown_code_is_not_found():
 async def test_rank_measures_blank_code_is_an_error_not_the_first_municipality():
     """fails_when=a blank code reaches the function, which then matches every municipality."""
     client = AsyncMock()
-    with pytest.raises(ToolError, match="invalid_input"):
+    with pytest.raises(ToolError, match="invalid_gemeente_code"):
         await catalog_tools.rank_measures(client, "   ")
     client.rpc.assert_not_called()
 
@@ -279,9 +339,23 @@ async def test_context_summary_maps_the_buurt_row():
 async def test_context_summary_outside_any_buurt_is_empty():
     client = AsyncMock()
     client.rpc.return_value = []
-    result = await catalog_tools.get_context_summary(client, 54.5, 3.0)  # North Sea
+    result = await catalog_tools.get_context_summary(client, 52.75, 5.4)  # IJsselmeer
     assert result.buurt_code is None
     assert result.gemeente_code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("lat", "lon", "hint"), [
+    (54.5, 3.0, "Use a point in the Netherlands"),  # North Sea
+    (48.85, 2.35, "Use a point in the Netherlands"),  # Paris
+    (4.47, 51.92, "try lat=51.92, lon=4.47"),  # Rotterdam, swapped
+])
+async def test_context_summary_outside_the_netherlands(lat: float, lon: float, hint: str):
+    client = AsyncMock()
+    with pytest.raises(ToolError, match="outside_coverage") as exc:
+        await catalog_tools.get_context_summary(client, lat, lon)
+    assert hint in str(exc.value)
+    client.rpc.assert_not_called()
 
 
 @pytest.mark.asyncio

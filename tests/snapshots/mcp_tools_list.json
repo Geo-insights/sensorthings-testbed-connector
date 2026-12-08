@@ -1,0 +1,2680 @@
+[
+  {
+    "name": "compare_measures",
+    "title": "Compare BGI Measures",
+    "description": "Compare 2 to 5 BGI measures side by side.\n\n    Returns the measures aligned on goal scores, key performance parameters (retention,\n    cooling, infiltration), costs, maintenance level and scale. Slugs that match no\n    measure are listed in not_found.\n    ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "measure_slugs": {
+          "description": "2 to 5 different measure slugs (or UUIDs) from search_bgi_measures",
+          "examples": [
+            [
+              "extensive-green-roof",
+              "bioswale-street"
+            ]
+          ],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 5,
+          "minItems": 2,
+          "title": "Measure Slugs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "measure_slugs"
+      ],
+      "title": "compare_measuresArguments"
+    },
+    "outputSchema": {
+      "$defs": {
+        "ComparisonEntry": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "slug": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Slug"
+            },
+            "category": {
+              "title": "Category",
+              "type": "string"
+            },
+            "scale": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scale"
+            },
+            "maintenance_level": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Maintenance Level"
+            },
+            "goal_scores": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "title": "Goal Scores",
+              "type": "object"
+            },
+            "capex_typical": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Capex Typical"
+            },
+            "opex_typical": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Opex Typical"
+            },
+            "retention_mm": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Retention Mm"
+            },
+            "cooling_effect_deg_c": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cooling Effect Deg C"
+            },
+            "infiltration_rate_mm_hr": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Infiltration Rate Mm Hr"
+            },
+            "data_completeness": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "How complete the catalog data for this measure is, in percent (0-100)",
+              "title": "Data Completeness"
+            }
+          },
+          "required": [
+            "name",
+            "category"
+          ],
+          "title": "ComparisonEntry",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "measures": {
+          "items": {
+            "$ref": "#/$defs/ComparisonEntry"
+          },
+          "title": "Measures",
+          "type": "array"
+        },
+        "count": {
+          "title": "Count",
+          "type": "integer"
+        },
+        "not_found": {
+          "description": "Requested slugs that match no active measure",
+          "items": {
+            "type": "string"
+          },
+          "title": "Not Found",
+          "type": "array"
+        },
+        "last_updated": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Updated"
+        }
+      },
+      "required": [
+        "measures",
+        "count"
+      ],
+      "title": "CompareResult",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "get_context_summary",
+    "title": "Get Environmental Context for Location",
+    "description": "Get the neighbourhood context of a point in the Netherlands.\n\n    Returns the neighbourhood (buurt) and municipality, population density, access to\n    green space, health indicators and livability scores. Useful before recommending\n    BGI measures for a place. Points at sea or abroad return outside_coverage.\n    ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "lat": {
+          "description": "Latitude, WGS84 decimal degrees. Data covers the Netherlands (about 50.65 to 55.8); a point outside it returns outside_coverage",
+          "examples": [
+            51.92,
+            52.37
+          ],
+          "maximum": 90,
+          "minimum": -90,
+          "title": "Lat",
+          "type": "number"
+        },
+        "lon": {
+          "description": "Longitude, WGS84 decimal degrees. Data covers the Netherlands (about 2.5 to 7.3)",
+          "examples": [
+            4.47,
+            4.9
+          ],
+          "maximum": 180,
+          "minimum": -180,
+          "title": "Lon",
+          "type": "number"
+        }
+      },
+      "required": [
+        "lat",
+        "lon"
+      ],
+      "title": "get_context_summaryArguments"
+    },
+    "outputSchema": {
+      "properties": {
+        "buurt_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Buurt Code"
+        },
+        "buurt_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Buurt Name"
+        },
+        "wijk_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Wijk Code"
+        },
+        "gemeente_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gemeente Code"
+        },
+        "gemeente_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gemeente Name"
+        },
+        "population_density": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Population Density"
+        },
+        "dist_green_km": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dist Green Km"
+        },
+        "dist_park_km": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dist Park Km"
+        },
+        "dist_water_km": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dist Water Km"
+        },
+        "good_health_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Good Health Pct"
+        },
+        "overweight_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Overweight Pct"
+        },
+        "leefbaarometer_fysiek": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Leefbaarometer Fysiek"
+        },
+        "woz_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Woz Value"
+        },
+        "avg_income": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Avg Income"
+        },
+        "last_updated": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Updated"
+        }
+      },
+      "title": "ContextSummary",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "get_data_freshness",
+    "title": "Check Data Freshness",
+    "description": "Check how recent each source's newest observation is.\n\n    Per source: latest_observation, age_seconds and a status: \"fresh\" (under 1 hour old),\n    \"stale\" (under 24 hours), \"offline\" (nothing in the last 24 hours), \"no_data\" (no\n    stations) or \"unreachable\" (the query for that source failed or timed out). One\n    failing source is reported as unreachable; it does not fail the call.\n\n    Use it when readings come back empty or old, or to check source health.\n    ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "title": "get_data_freshnessArguments"
+    },
+    "outputSchema": {
+      "$defs": {
+        "FreshnessEntry": {
+          "properties": {
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "source_attribution": {
+              "title": "Source Attribution",
+              "type": "string"
+            },
+            "latest_observation": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Latest Observation"
+            },
+            "age_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Age Seconds"
+            },
+            "status": {
+              "description": "One of: fresh (latest reading <1h old), stale (<24h), offline (nothing in the last 24h), no_data (no stations), unreachable (query failed or timed out)",
+              "title": "Status",
+              "type": "string"
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Error"
+            }
+          },
+          "required": [
+            "source",
+            "source_attribution",
+            "status"
+          ],
+          "title": "FreshnessEntry",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/FreshnessEntry"
+          },
+          "title": "Sources",
+          "type": "array"
+        }
+      },
+      "required": [
+        "sources"
+      ],
+      "title": "FreshnessResult",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "get_latest_readings",
+    "title": "Get Latest Environmental Readings",
+    "description": "Get the most recent environmental reading of each sensor near a point.\n\n    Returns one reading per datastream within radius_km, nearest first, each with\n    parameter, value, unit, timestamp, station_name, lat, lon, distance_km, source and\n    source_attribution. truncated=true means more datastreams lie in the radius than one\n    query can scan: narrow the radius or name a parameter. For a time series use\n    get_readings_history.\n\n    No readings usually means no sensor in the radius measures that parameter: widen the\n    radius, or check get_data_freshness for a source that is offline.\n    ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "lat": {
+          "description": "Latitude, WGS84 decimal degrees. Data covers the Netherlands (about 50.65 to 55.8); a point outside it returns outside_coverage",
+          "examples": [
+            51.92,
+            52.37
+          ],
+          "maximum": 90,
+          "minimum": -90,
+          "title": "Lat",
+          "type": "number"
+        },
+        "lon": {
+          "description": "Longitude, WGS84 decimal degrees. Data covers the Netherlands (about 2.5 to 7.3)",
+          "examples": [
+            4.47,
+            4.9
+          ],
+          "maximum": 180,
+          "minimum": -180,
+          "title": "Lon",
+          "type": "number"
+        },
+        "radius_km": {
+          "default": 10.0,
+          "description": "Search radius in kilometres, more than 0 and at most 50",
+          "examples": [
+            5,
+            25
+          ],
+          "exclusiveMinimum": 0,
+          "maximum": 50.0,
+          "title": "Radius Km",
+          "type": "number"
+        },
+        "parameter": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only readings of this parameter: a name or alias from get_parameters. Leave out for all parameters",
+          "examples": [
+            "pm25",
+            "temperature",
+            "no2"
+          ],
+          "title": "Parameter"
+        },
+        "limit": {
+          "default": 100,
+          "description": "Maximum number of readings, 1 to 500; a larger value is capped at 500",
+          "maximum": 500,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "lat",
+        "lon"
+      ],
+      "title": "get_latest_readingsArguments"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Reading": {
+          "properties": {
+            "parameter": {
+              "title": "Parameter",
+              "type": "string"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value"
+            },
+            "unit": {
+              "title": "Unit",
+              "type": "string"
+            },
+            "unit_display": {
+              "default": "",
+              "description": "The unit as people write it (°C, µg/m³): use this when showing a value; unit is the formal UCUM code (Cel, ug/m3)",
+              "title": "Unit Display",
+              "type": "string"
+            },
+            "timestamp": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Timestamp"
+            },
+            "station_name": {
+              "title": "Station Name",
+              "type": "string"
+            },
+            "lat": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Lat"
+            },
+            "lon": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Lon"
+            },
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "source_attribution": {
+              "title": "Source Attribution",
+              "type": "string"
+            },
+            "distance_km": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Distance from the requested point",
+              "title": "Distance Km"
+            }
+          },
+          "required": [
+            "parameter",
+            "unit",
+            "station_name",
+            "source",
+            "source_attribution"
+          ],
+          "title": "Reading",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "readings": {
+          "items": {
+            "$ref": "#/$defs/Reading"
+          },
+          "title": "Readings",
+          "type": "array"
+        },
+        "count": {
+          "title": "Count",
+          "type": "integer"
+        },
+        "center_lat": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The requested point",
+          "title": "Center Lat"
+        },
+        "center_lon": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The requested point",
+          "title": "Center Lon"
+        },
+        "radius_km": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The requested radius",
+          "title": "Radius Km"
+        },
+        "truncated": {
+          "default": false,
+          "description": "More datastreams lie in the radius than one query can scan; results may miss some nearby stations. Narrow the radius or add a parameter.",
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "readings",
+        "count"
+      ],
+      "title": "ReadingsResult",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "get_measure_detail",
+    "title": "Get BGI Measure Detail",
+    "description": "Get the full specification of one BGI measure.\n\n    Returns the description, every goal score with its confidence, performance\n    parameters (retention, cooling, infiltration and others) with ranges and units,\n    CAPEX and OPEX, site requirements, co-benefits, constraint compatibility and the\n    number of evidence sources. A reference that matches no measure returns\n    measure_not_found.\n    ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "measure_id_or_slug": {
+          "description": "The measure's slug or UUID, from search_bgi_measures (a few measures have no slug and are reached by UUID)",
+          "examples": [
+            "extensive-green-roof",
+            "bioswale-street"
+          ],
+          "maxLength": 80,
+          "minLength": 1,
+          "title": "Measure Id Or Slug",
+          "type": "string"
+        }
+      },
+      "required": [
+        "measure_id_or_slug"
+      ],
+      "title": "get_measure_detailArguments"
+    },
+    "outputSchema": {
+      "$defs": {
+        "CoBenefit": {
+          "properties": {
+            "benefit_category": {
+              "title": "Benefit Category",
+              "type": "string"
+            },
+            "impact_level": {
+              "title": "Impact Level",
+              "type": "string"
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Description"
+            }
+          },
+          "required": [
+            "benefit_category",
+            "impact_level"
+          ],
+          "title": "CoBenefit",
+          "type": "object"
+        },
+        "Constraint": {
+          "properties": {
+            "constraint_type_code": {
+              "title": "Constraint Type Code",
+              "type": "string"
+            },
+            "compatibility": {
+              "title": "Compatibility",
+              "type": "string"
+            },
+            "penalty_factor": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Penalty Factor"
+            },
+            "explanation": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Explanation"
+            }
+          },
+          "required": [
+            "constraint_type_code",
+            "compatibility"
+          ],
+          "title": "Constraint",
+          "type": "object"
+        },
+        "CostEntry": {
+          "properties": {
+            "cost_type": {
+              "title": "Cost Type",
+              "type": "string"
+            },
+            "value_typical": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value Typical"
+            },
+            "value_low": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value Low"
+            },
+            "value_high": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value High"
+            },
+            "unit_basis": {
+              "default": "per_m2",
+              "title": "Unit Basis",
+              "type": "string"
+            },
+            "currency": {
+              "default": "EUR",
+              "title": "Currency",
+              "type": "string"
+            },
+            "confidence": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Confidence"
+            }
+          },
+          "required": [
+            "cost_type"
+          ],
+          "title": "CostEntry",
+          "type": "object"
+        },
+        "GoalScore": {
+          "properties": {
+            "goal": {
+              "title": "Goal",
+              "type": "string"
+            },
+            "score": {
+              "title": "Score",
+              "type": "integer"
+            },
+            "confidence": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Confidence"
+            }
+          },
+          "required": [
+            "goal",
+            "score"
+          ],
+          "title": "GoalScore",
+          "type": "object"
+        },
+        "PerformanceParam": {
+          "properties": {
+            "parameter_key": {
+              "title": "Parameter Key",
+              "type": "string"
+            },
+            "display_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Display Name"
+            },
+            "value_typical": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value Typical"
+            },
+            "value_min": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value Min"
+            },
+            "value_max": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value Max"
+            },
+            "unit": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Unit"
+            },
+            "confidence": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Confidence"
+            }
+          },
+          "required": [
+            "parameter_key"
+          ],
+          "title": "PerformanceParam",
+          "type": "object"
+        },
+        "SiteRequirements": {
+          "properties": {
+            "min_area_m2": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Min Area M2"
+            },
+            "max_slope_pct": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Max Slope Pct"
+            },
+            "suitable_soil_types": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Suitable Soil Types"
+            },
+            "max_groundwater_depth_m": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Max Groundwater Depth M"
+            },
+            "requires_structural_check": {
+              "default": false,
+              "title": "Requires Structural Check",
+              "type": "boolean"
+            },
+            "min_sun_hours_day": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Min Sun Hours Day"
+            },
+            "shade_tolerance": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Shade Tolerance"
+            }
+          },
+          "title": "SiteRequirements",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "name_nl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name Nl"
+        },
+        "slug": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Slug"
+        },
+        "category": {
+          "title": "Category",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "scale": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scale"
+        },
+        "geometry_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Geometry Type"
+        },
+        "maintenance_level": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Maintenance Level"
+        },
+        "typical_lifespan_years": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Typical Lifespan Years"
+        },
+        "implementation_complexity": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Implementation Complexity"
+        },
+        "data_completeness": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "How complete the catalog data for this measure is, in percent (0-100)",
+          "title": "Data Completeness"
+        },
+        "wb_nbs_family": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Wb Nbs Family"
+        },
+        "goal_scores": {
+          "items": {
+            "$ref": "#/$defs/GoalScore"
+          },
+          "title": "Goal Scores",
+          "type": "array"
+        },
+        "performance": {
+          "items": {
+            "$ref": "#/$defs/PerformanceParam"
+          },
+          "title": "Performance",
+          "type": "array"
+        },
+        "costs": {
+          "items": {
+            "$ref": "#/$defs/CostEntry"
+          },
+          "title": "Costs",
+          "type": "array"
+        },
+        "co_benefits": {
+          "items": {
+            "$ref": "#/$defs/CoBenefit"
+          },
+          "title": "Co Benefits",
+          "type": "array"
+        },
+        "constraints": {
+          "items": {
+            "$ref": "#/$defs/Constraint"
+          },
+          "title": "Constraints",
+          "type": "array"
+        },
+        "site_requirements": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SiteRequirements"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "evidence_count": {
+          "default": 0,
+          "title": "Evidence Count",
+          "type": "integer"
+        },
+        "last_updated": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Updated"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "category"
+      ],
+      "title": "MeasureDetail",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "get_parameters",
+    "title": "List Environmental Parameters",
+    "description": "List the 36 environmental parameters, with units and aliases.\n\nEach has a name, display_name, unit_display, unit_ucum (UCUM code), definition_url (CF Conventions) and aliases. Any name or alias works as the parameter argument of get_latest_readings and get_readings_history (e.g. \"pm25\", \"temperature\", \"no2\"). Answers from memory, without querying the sensor database.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "title": "get_parametersArguments"
+    },
+    "outputSchema": {
+      "$defs": {
+        "ParameterInfo": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "display_name": {
+              "title": "Display Name",
+              "type": "string"
+            },
+            "unit_display": {
+              "title": "Unit Display",
+              "type": "string"
+            },
+            "unit_ucum": {
+              "title": "Unit Ucum",
+              "type": "string"
+            },
+            "definition_url": {
+              "title": "Definition Url",
+              "type": "string"
+            },
+            "aliases": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Aliases",
+              "type": "array"
+            }
+          },
+          "required": [
+            "name",
+            "display_name",
+            "unit_display",
+            "unit_ucum",
+            "definition_url",
+            "aliases"
+          ],
+          "title": "ParameterInfo",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "parameters": {
+          "items": {
+            "$ref": "#/$defs/ParameterInfo"
+          },
+          "title": "Parameters",
+          "type": "array"
+        }
+      },
+      "required": [
+        "parameters"
+      ],
+      "title": "ParametersResult",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "get_policy_requirements",
+    "title": "Get Municipality Policy Requirements",
+    "description": "Get the BGI policy requirements published for a Dutch municipality.\n\n    Extracted from Officiele Bekendmakingen (official government publications): what is\n    required, recommended or subsidized, ordered by type and newest document first, with\n    document titles, dates, amounts and source URLs. truncated=true means more are on\n    record: raise limit or filter by measure_slug.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "gemeente_code_or_name": {
+          "description": "CBS municipality code or municipality name. A name is matched against the municipalities that have requirements on record",
+          "examples": [
+            "GM0599",
+            "Rotterdam"
+          ],
+          "maxLength": 80,
+          "minLength": 1,
+          "title": "Gemeente Code Or Name",
+          "type": "string"
+        },
+        "measure_slug": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only requirements for this measure (its slug). Leave out for all measures",
+          "examples": [
+            "extensive-green-roof"
+          ],
+          "maxLength": 80,
+          "title": "Measure Slug"
+        },
+        "limit": {
+          "default": 20,
+          "description": "Maximum number of requirements, 1 to 100; a larger value is capped at 100",
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "gemeente_code_or_name"
+      ],
+      "title": "get_policy_requirementsArguments"
+    },
+    "outputSchema": {
+      "$defs": {
+        "PolicyRequirement": {
+          "properties": {
+            "requirement_type": {
+              "title": "Requirement Type",
+              "type": "string"
+            },
+            "requirement_text": {
+              "title": "Requirement Text",
+              "type": "string"
+            },
+            "measure_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The first of measure_names",
+              "title": "Measure Name"
+            },
+            "measure_names": {
+              "description": "Every measure this rule is linked to (one rule can cover several measures)",
+              "items": {
+                "type": "string"
+              },
+              "title": "Measure Names",
+              "type": "array"
+            },
+            "gemeente_name": {
+              "title": "Gemeente Name",
+              "type": "string"
+            },
+            "document_title": {
+              "title": "Document Title",
+              "type": "string"
+            },
+            "document_date": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Document Date"
+            },
+            "source_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Url"
+            },
+            "subsidy_amount": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Subsidy Amount"
+            },
+            "subsidy_unit": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Subsidy Unit"
+            },
+            "quantitative_value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Quantitative Value"
+            },
+            "quantitative_unit": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Quantitative Unit"
+            },
+            "valid_until": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Last day the rule or subsidy applies, when known",
+              "title": "Valid Until"
+            },
+            "validity": {
+              "default": "unknown",
+              "description": "valid: valid_until is today or later; expired: it has passed; unknown: the source gives no end date. Do not present an unknown subsidy as open: check the source",
+              "enum": [
+                "valid",
+                "expired",
+                "unknown"
+              ],
+              "title": "Validity",
+              "type": "string"
+            }
+          },
+          "required": [
+            "requirement_type",
+            "requirement_text",
+            "gemeente_name",
+            "document_title"
+          ],
+          "title": "PolicyRequirement",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "gemeente_code": {
+          "title": "Gemeente Code",
+          "type": "string"
+        },
+        "gemeente_name": {
+          "title": "Gemeente Name",
+          "type": "string"
+        },
+        "requirements": {
+          "items": {
+            "$ref": "#/$defs/PolicyRequirement"
+          },
+          "title": "Requirements",
+          "type": "array"
+        },
+        "count": {
+          "title": "Count",
+          "type": "integer"
+        },
+        "truncated": {
+          "default": false,
+          "description": "More requirements are on record than were returned: raise limit or filter by measure_slug",
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "last_updated": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Updated"
+        }
+      },
+      "required": [
+        "gemeente_code",
+        "gemeente_name",
+        "requirements",
+        "count"
+      ],
+      "title": "PolicyResult",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "get_readings_history",
+    "title": "Get Historical Readings",
+    "description": "Get the readings of one parameter near a point over a time range (at most 30 days).\n\n    For trends and comparisons: unlike get_latest_readings, it returns every observation\n    in the window. Returns up to 100 stations, nearest first, each with distance_km and\n    its readings in time order, plus the parameter's unit and the time range covered.\n\n    Hosts that support MCP Apps show the result as an interactive chart; other clients\n    get the same structured result.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "lat": {
+          "description": "Latitude, WGS84 decimal degrees. Data covers the Netherlands (about 50.65 to 55.8); a point outside it returns outside_coverage",
+          "examples": [
+            51.92,
+            52.37
+          ],
+          "maximum": 90,
+          "minimum": -90,
+          "title": "Lat",
+          "type": "number"
+        },
+        "lon": {
+          "description": "Longitude, WGS84 decimal degrees. Data covers the Netherlands (about 2.5 to 7.3)",
+          "examples": [
+            4.47,
+            4.9
+          ],
+          "maximum": 180,
+          "minimum": -180,
+          "title": "Lon",
+          "type": "number"
+        },
+        "parameter": {
+          "description": "Parameter name or alias from get_parameters",
+          "examples": [
+            "temperature",
+            "pm25",
+            "no2"
+          ],
+          "title": "Parameter",
+          "type": "string"
+        },
+        "start": {
+          "description": "Start of the time range, ISO 8601; without a timezone it is UTC. The range is at most 30 days",
+          "examples": [
+            "2026-12-01T00:00:00Z"
+          ],
+          "format": "date-time",
+          "title": "Start",
+          "type": "string"
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "End of the time range, ISO 8601, after start. Leave out for now",
+          "examples": [
+            "2026-12-02T00:00:00Z"
+          ],
+          "format": "date-time",
+          "title": "End"
+        },
+        "radius_km": {
+          "default": 10.0,
+          "description": "Search radius in kilometres, more than 0 and at most 50",
+          "examples": [
+            5,
+            25
+          ],
+          "exclusiveMinimum": 0,
+          "maximum": 50.0,
+          "title": "Radius Km",
+          "type": "number"
+        },
+        "limit": {
+          "default": 100,
+          "description": "Maximum number of readings per station, 1 to 1000; a larger value is capped at 1000",
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "lat",
+        "lon",
+        "parameter",
+        "start"
+      ],
+      "title": "get_readings_historyArguments"
+    },
+    "outputSchema": {
+      "$defs": {
+        "HistoryReading": {
+          "properties": {
+            "timestamp": {
+              "title": "Timestamp",
+              "type": "string"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value"
+            },
+            "unit": {
+              "title": "Unit",
+              "type": "string"
+            },
+            "unit_display": {
+              "default": "",
+              "description": "The unit as people write it (°C, µg/m³): use this when showing a value; unit is the formal UCUM code (Cel, ug/m3)",
+              "title": "Unit Display",
+              "type": "string"
+            }
+          },
+          "required": [
+            "timestamp",
+            "unit"
+          ],
+          "title": "HistoryReading",
+          "type": "object"
+        },
+        "StationHistory": {
+          "properties": {
+            "station_name": {
+              "title": "Station Name",
+              "type": "string"
+            },
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "source_attribution": {
+              "title": "Source Attribution",
+              "type": "string"
+            },
+            "lat": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Lat"
+            },
+            "lon": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Lon"
+            },
+            "distance_km": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Distance from the requested point",
+              "title": "Distance Km"
+            },
+            "readings": {
+              "items": {
+                "$ref": "#/$defs/HistoryReading"
+              },
+              "title": "Readings",
+              "type": "array"
+            }
+          },
+          "required": [
+            "station_name",
+            "source",
+            "source_attribution",
+            "readings"
+          ],
+          "title": "StationHistory",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "stations": {
+          "items": {
+            "$ref": "#/$defs/StationHistory"
+          },
+          "title": "Stations",
+          "type": "array"
+        },
+        "parameter": {
+          "title": "Parameter",
+          "type": "string"
+        },
+        "period_start": {
+          "title": "Period Start",
+          "type": "string"
+        },
+        "period_end": {
+          "title": "Period End",
+          "type": "string"
+        },
+        "total_readings": {
+          "title": "Total Readings",
+          "type": "integer"
+        },
+        "truncated": {
+          "default": false,
+          "description": "More datastreams lie in the radius than one query can scan; results may miss some nearby stations. Narrow the radius or add a parameter.",
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "stations",
+        "parameter",
+        "period_start",
+        "period_end",
+        "total_readings"
+      ],
+      "title": "HistoryResult",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    },
+    "_meta": {
+      "ui": {
+        "resourceUri": "ui://geo-insights/history-chart.html"
+      }
+    }
+  },
+  {
+    "name": "list_sources",
+    "title": "List Environmental Data Sources",
+    "description": "List the environmental data sources, with station and datastream counts.\n\n    Sources include KNMI (weather), Luchtmeetnet (air quality), BRO (groundwater),\n    RIVM Samen Meten and Sensor.Community (citizen science). Each comes with its\n    source_attribution (licence text to cite with the data). A source that cannot be\n    counted right now is listed with available=false instead of failing the call.\n\n    Typical workflow: list_sources, then get_parameters, then get_latest_readings.\n    ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "title": "list_sourcesArguments"
+    },
+    "outputSchema": {
+      "$defs": {
+        "SourceInfo": {
+          "properties": {
+            "name": {
+              "description": "Source key, as in the 'source' field of readings",
+              "title": "Name",
+              "type": "string"
+            },
+            "display_name": {
+              "title": "Display Name",
+              "type": "string"
+            },
+            "station_count": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Stations (FROST Things); null when the source could not be counted",
+              "title": "Station Count"
+            },
+            "datastream_count": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Datastream Count"
+            },
+            "source_attribution": {
+              "title": "Source Attribution",
+              "type": "string"
+            },
+            "available": {
+              "default": true,
+              "description": "False when this source could not be queried just now",
+              "title": "Available",
+              "type": "boolean"
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Error"
+            }
+          },
+          "required": [
+            "name",
+            "display_name",
+            "station_count",
+            "datastream_count",
+            "source_attribution"
+          ],
+          "title": "SourceInfo",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/SourceInfo"
+          },
+          "title": "Sources",
+          "type": "array"
+        }
+      },
+      "required": [
+        "sources"
+      ],
+      "title": "SourcesResult",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "lookup_municipality",
+    "title": "Lookup Municipality",
+    "description": "Find Dutch municipalities by name or province.\n\n    Returns each match's CBS code (needed by rank_measures and get_policy_requirements),\n    name, province, population and area.\n    ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "All or part of the municipality's name",
+          "examples": [
+            "Rotter",
+            "'s-Gravenhage"
+          ],
+          "maxLength": 80,
+          "title": "Name"
+        },
+        "province": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only municipalities in this province",
+          "examples": [
+            "Zuid-Holland"
+          ],
+          "maxLength": 80,
+          "title": "Province"
+        }
+      },
+      "title": "lookup_municipalityArguments"
+    },
+    "outputSchema": {
+      "$defs": {
+        "MunicipalityInfo": {
+          "properties": {
+            "cbs_code": {
+              "title": "Cbs Code",
+              "type": "string"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "province": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Province"
+            },
+            "population": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Population"
+            },
+            "area_km2": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Area Km2"
+            }
+          },
+          "required": [
+            "cbs_code",
+            "name"
+          ],
+          "title": "MunicipalityInfo",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "municipalities": {
+          "items": {
+            "$ref": "#/$defs/MunicipalityInfo"
+          },
+          "title": "Municipalities",
+          "type": "array"
+        },
+        "count": {
+          "title": "Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "municipalities",
+        "count"
+      ],
+      "title": "MunicipalityResult",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "rank_measures",
+    "title": "Rank BGI Measures for Municipality",
+    "description": "Rank BGI measures for a municipality with policy-weighted scoring.\n\n    Combines goal alignment, cost-effectiveness and maintenance into one score per\n    measure, best first. Run it with different policy profiles to see how priorities\n    change the ranking.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "gemeente_code": {
+          "description": "CBS municipality code; lookup_municipality finds it from a name",
+          "examples": [
+            "GM0599"
+          ],
+          "pattern": "^GM\\d{4}$",
+          "title": "Gemeente Code",
+          "type": "string"
+        },
+        "goal": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Give extra weight to this goal",
+          "enum": [
+            "flood",
+            "heat",
+            "drought",
+            "biodiversity",
+            "social",
+            "economic",
+            null
+          ],
+          "title": "Goal"
+        },
+        "policy_profile": {
+          "default": "Balanced",
+          "description": "Weights the goals, costs and maintenance get in the ranking",
+          "enum": [
+            "Balanced",
+            "Flood-focused",
+            "Heat-focused",
+            "Drought-focused",
+            "Biodiversity-first",
+            "Cost-efficient"
+          ],
+          "title": "Policy Profile",
+          "type": "string"
+        },
+        "limit": {
+          "default": 10,
+          "description": "Maximum number of measures, 1 to 50; a larger value is capped at 50",
+          "maximum": 50,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "gemeente_code"
+      ],
+      "title": "rank_measuresArguments"
+    },
+    "outputSchema": {
+      "$defs": {
+        "RankedMeasure": {
+          "properties": {
+            "rank": {
+              "title": "Rank",
+              "type": "integer"
+            },
+            "measure_id": {
+              "title": "Measure Id",
+              "type": "string"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "name_nl": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Name Nl"
+            },
+            "slug": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Slug"
+            },
+            "category": {
+              "title": "Category",
+              "type": "string"
+            },
+            "final_score": {
+              "title": "Final Score",
+              "type": "number"
+            },
+            "goal_score": {
+              "title": "Goal Score",
+              "type": "number"
+            },
+            "cost_score": {
+              "title": "Cost Score",
+              "type": "number"
+            },
+            "maintenance_level": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Maintenance Level"
+            },
+            "feasibility": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Feasibility"
+            }
+          },
+          "required": [
+            "rank",
+            "measure_id",
+            "name",
+            "category",
+            "final_score",
+            "goal_score",
+            "cost_score"
+          ],
+          "title": "RankedMeasure",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "gemeente_code": {
+          "title": "Gemeente Code",
+          "type": "string"
+        },
+        "gemeente_name": {
+          "title": "Gemeente Name",
+          "type": "string"
+        },
+        "policy_profile": {
+          "title": "Policy Profile",
+          "type": "string"
+        },
+        "goal": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The goal the ranking favoured, as given (None: no goal)",
+          "title": "Goal"
+        },
+        "goal_boosted": {
+          "default": false,
+          "description": "True when the goal's weight was raised 1.5x; False when no goal was given or the policy profile has no weight for it (then the ranking is the profile's own)",
+          "title": "Goal Boosted",
+          "type": "boolean"
+        },
+        "measures": {
+          "items": {
+            "$ref": "#/$defs/RankedMeasure"
+          },
+          "title": "Measures",
+          "type": "array"
+        },
+        "count": {
+          "title": "Count",
+          "type": "integer"
+        },
+        "last_updated": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Updated"
+        }
+      },
+      "required": [
+        "gemeente_code",
+        "gemeente_name",
+        "policy_profile",
+        "measures",
+        "count"
+      ],
+      "title": "RankResult",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "search_bgi_measures",
+    "title": "Search BGI Measures",
+    "description": "Search the catalog of Blue-Green Infrastructure (BGI) climate-adaptation measures.\n\n    Every argument is optional: with none, it lists the measures. Returns each measure's\n    slug, goal scores, category, scale and maintenance level. get_measure_detail gives\n    the full specification of one measure.\n    ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "goal": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Order by the score for this goal, best first",
+          "enum": [
+            "flood",
+            "heat",
+            "drought",
+            "biodiversity",
+            "social",
+            "economic",
+            null
+          ],
+          "title": "Goal"
+        },
+        "category": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only measures in this category",
+          "enum": [
+            "water_retention",
+            "heat_mitigation",
+            "surface_water",
+            "biodiversity",
+            null
+          ],
+          "title": "Category"
+        },
+        "keyword": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Words to find in the English name, Dutch name or description, matched literally",
+          "examples": [
+            "dak",
+            "roof"
+          ],
+          "maxLength": 100,
+          "title": "Keyword"
+        },
+        "limit": {
+          "default": 20,
+          "description": "Maximum number of measures, 1 to 50; a larger value is capped at 50",
+          "maximum": 50,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "title": "search_bgi_measuresArguments"
+    },
+    "outputSchema": {
+      "$defs": {
+        "GoalScore": {
+          "properties": {
+            "goal": {
+              "title": "Goal",
+              "type": "string"
+            },
+            "score": {
+              "title": "Score",
+              "type": "integer"
+            },
+            "confidence": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Confidence"
+            }
+          },
+          "required": [
+            "goal",
+            "score"
+          ],
+          "title": "GoalScore",
+          "type": "object"
+        },
+        "MeasureSummary": {
+          "properties": {
+            "id": {
+              "title": "Id",
+              "type": "string"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "name_nl": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Name Nl"
+            },
+            "slug": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Slug"
+            },
+            "category": {
+              "title": "Category",
+              "type": "string"
+            },
+            "scale": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scale"
+            },
+            "maintenance_level": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Maintenance Level"
+            },
+            "data_completeness": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "How complete the catalog data for this measure is, in percent (0-100)",
+              "title": "Data Completeness"
+            },
+            "goal_scores": {
+              "items": {
+                "$ref": "#/$defs/GoalScore"
+              },
+              "title": "Goal Scores",
+              "type": "array"
+            },
+            "updated_at": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Updated At"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "category"
+          ],
+          "title": "MeasureSummary",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "measures": {
+          "items": {
+            "$ref": "#/$defs/MeasureSummary"
+          },
+          "title": "Measures",
+          "type": "array"
+        },
+        "count": {
+          "title": "Count",
+          "type": "integer"
+        },
+        "last_updated": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Updated"
+        }
+      },
+      "required": [
+        "measures",
+        "count"
+      ],
+      "title": "SearchMeasuresResult",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  }
+]

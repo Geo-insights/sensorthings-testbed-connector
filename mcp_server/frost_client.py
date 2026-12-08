@@ -1,19 +1,27 @@
 """Read-only async FROST OData client for the MCP server.
 
 Queries Things, Datastreams, and Observations via the SensorThings v1.1 API.
-Includes a circuit breaker that trips after consecutive failures to avoid
-hammering an unreachable FROST instance.
+
+Two levels of circuit breaker (``mcp_server.breaker``):
+
+- one for FROST as a whole, opened by consecutive failures of ordinary queries, or of
+  any query when FROST cannot be reached at all (connection refused, DNS);
+- one per source, for the per-source queries of list_sources and get_data_freshness
+  (``source=``). A query that is slow or fails for one source opens only that source's
+  breaker: the source is reported unreachable at once, and the other sources and the
+  other tools keep working. Before, five timeouts on one silent source opened the
+  breaker for every FROST tool.
 """
 
 from __future__ import annotations
 
 import base64
 import logging
-import time
 from typing import Any
 
 import httpx
 
+from mcp_server.breaker import CircuitBreaker
 from mcp_server.config import settings
 
 logger = logging.getLogger(__name__)
@@ -34,6 +42,7 @@ class FrostReadClient:
         timeout: float = settings.frost_timeout_seconds,
         cb_threshold: int = settings.circuit_breaker_threshold,
         cb_cooldown: float = settings.circuit_breaker_cooldown_seconds,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
@@ -46,70 +55,65 @@ class FrostReadClient:
         self._client = httpx.AsyncClient(
             headers=headers,
             timeout=httpx.Timeout(timeout),
+            transport=transport,
         )
 
-        # Circuit breaker state
-        self._cb_threshold = cb_threshold
-        self._cb_cooldown = cb_cooldown
-        self._cb_failures = 0
-        self._cb_open_since: float | None = None
+        self.breaker = CircuitBreaker("FROST", threshold=cb_threshold, cooldown=cb_cooldown, error=CircuitOpen)
+        self._source_breakers: dict[str, CircuitBreaker] = {}
 
-    # -- Circuit breaker ---------------------------------------------------
-
-    def _check_circuit(self) -> None:
-        if self._cb_open_since is None:
-            return
-        elapsed = time.monotonic() - self._cb_open_since
-        if elapsed < self._cb_cooldown:
-            raise CircuitOpen(
-                f"FROST circuit open ({self._cb_failures} failures, "
-                f"{self._cb_cooldown - elapsed:.0f}s until retry)"
+    def source_breaker(self, source: str) -> CircuitBreaker:
+        breaker = self._source_breakers.get(source)
+        if breaker is None:
+            breaker = CircuitBreaker(
+                f"FROST source {source}",
+                threshold=settings.source_breaker_threshold,
+                cooldown=settings.source_breaker_cooldown_seconds,
+                error=CircuitOpen,
             )
-        # Half-open: allow one attempt
-        logger.info("Circuit breaker half-open, allowing probe request")
+            self._source_breakers[source] = breaker
+        return breaker
 
-    def _record_success(self) -> None:
-        if self._cb_failures > 0:
-            logger.info("FROST probe succeeded, closing circuit breaker")
-        self._cb_failures = 0
-        self._cb_open_since = None
-
-    def _record_failure(self) -> None:
-        self._cb_failures += 1
-        if self._cb_failures >= self._cb_threshold:
-            self._cb_open_since = time.monotonic()
-            logger.warning(
-                "Circuit breaker OPEN after %d consecutive failures", self._cb_failures
-            )
+    def reset_breaker(self) -> None:
+        """Close every breaker (tests; an operator could expose it later)."""
+        self.breaker.reset()
+        for breaker in self._source_breakers.values():
+            breaker.reset()
 
     # -- OData queries -----------------------------------------------------
 
     async def get(
-        self, path: str, params: dict[str, str] | None = None
+        self, path: str, params: dict[str, str] | None = None, *, source: str | None = None
     ) -> dict[str, Any]:
         """GET a FROST OData endpoint. Returns parsed JSON dict.
 
-        Raises CircuitOpen if the breaker is tripped, or httpx errors on failure.
+        ``source``: the query is about one source; its failures count against that
+        source's breaker (see the module docstring). Raises CircuitOpen while a breaker
+        that applies is open, or the httpx error.
         """
-        self._check_circuit()
+        self.breaker.check()
+        own = self.source_breaker(source) if source else self.breaker
+        own.check()
         url = f"{self._base_url}/{path.lstrip('/')}"
         try:
             resp = await self._client.get(url, params=params)
             resp.raise_for_status()
-            self._record_success()
-            return resp.json()  # type: ignore[no-any-return]
         except Exception as exc:
             from mcp_server.errors import is_rejected_request
 
             if is_rejected_request(exc):
                 # FROST answered, it refused this query: our bug, not an outage.
-                # Logged with FROST's message; never trips the breaker.
+                # Logged with FROST's message; never trips a breaker.
                 assert isinstance(exc, httpx.HTTPStatusError)
                 logger.error("FROST rejected %s (HTTP %d): %s", path,
                              exc.response.status_code, exc.response.text[:500])
+            elif isinstance(exc, httpx.ConnectError):
+                self.breaker.record_failure()  # FROST itself is unreachable
             else:
-                self._record_failure()
+                own.record_failure()
             raise
+        own.record_success()
+        self.breaker.record_success()  # FROST answered
+        return resp.json()  # type: ignore[no-any-return]
 
     async def get_things(
         self,
@@ -118,6 +122,7 @@ class FrostReadClient:
         expand: str | None = None,
         filter_: str | None = None,
         count: bool = False,
+        source: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, str] = {"$top": str(top), "$skip": str(skip)}
         if expand:
@@ -126,7 +131,7 @@ class FrostReadClient:
             params["$filter"] = filter_
         if count:
             params["$count"] = "true"
-        return await self.get("Things", params)
+        return await self.get("Things", params, source=source)
 
     async def get_datastreams(
         self,
@@ -135,6 +140,7 @@ class FrostReadClient:
         expand: str | None = None,
         filter_: str | None = None,
         count: bool = False,
+        source: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, str] = {"$top": str(top), "$skip": str(skip)}
         if expand:
@@ -143,7 +149,7 @@ class FrostReadClient:
             params["$filter"] = filter_
         if count:
             params["$count"] = "true"
-        return await self.get("Datastreams", params)
+        return await self.get("Datastreams", params, source=source)
 
     async def get_observations(
         self,
@@ -153,8 +159,12 @@ class FrostReadClient:
         filter_: str | None = None,
         orderby: str | None = None,
         count: bool = False,
+        select: str | None = None,
+        source: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, str] = {"$top": str(top), "$skip": str(skip)}
+        if select:
+            params["$select"] = select
         if expand:
             params["$expand"] = expand
         if filter_:
@@ -163,82 +173,7 @@ class FrostReadClient:
             params["$orderby"] = orderby
         if count:
             params["$count"] = "true"
-        return await self.get("Observations", params)
-
-    async def get_observations_sql(
-        self,
-        datastream_id: int,
-        *,
-        since: str | None = None,
-        until: str | None = None,
-        limit: int = 100,
-        orderby_desc: bool = True,
-    ) -> dict[str, Any]:
-        """Fetch observations via direct FROST Postgres (bypasses HTTP + CB).
-
-        Returns the same shape as ``get_observations`` for compatibility.
-        Falls back to HTTP when ``FROST_DB_URL`` is not configured.
-        """
-        if not settings.frost_db_url:
-            # Fall back to HTTP
-            filter_parts = [f"Datastream/id eq {datastream_id}"]
-            if since:
-                filter_parts.append(f"phenomenonTime gt {since}")
-            if until:
-                filter_parts.append(f"phenomenonTime lt {until}")
-            return await self.get_observations(
-                top=limit,
-                filter_=" and ".join(filter_parts),
-                orderby=f"phenomenonTime {'desc' if orderby_desc else 'asc'}",
-            )
-
-        import sqlalchemy
-
-        clauses = ['"DATASTREAM_ID" = :ds_id', '"RESULT_NUMBER" IS NOT NULL']
-        params: dict = {"ds_id": datastream_id, "limit": limit}
-        if since:
-            clauses.append('"PHENOMENON_TIME_START" > :since')
-            params["since"] = since
-        if until:
-            clauses.append('"PHENOMENON_TIME_START" < :until')
-            params["until"] = until
-
-        where = " AND ".join(clauses)
-        order = "DESC" if orderby_desc else "ASC"
-
-        engine = sqlalchemy.create_engine(
-            settings.frost_db_url,
-            pool_pre_ping=True,
-            connect_args={"connect_timeout": 15},
-        )
-        try:
-            with engine.connect() as conn:
-                rows = conn.execute(
-                    sqlalchemy.text(f"""
-                        SELECT "ID", "PHENOMENON_TIME_START", "RESULT_NUMBER",
-                               "RESULT_QUALITY", "DATASTREAM_ID"
-                        FROM "OBSERVATIONS"
-                        WHERE {where}
-                        ORDER BY "PHENOMENON_TIME_START" {order}
-                        LIMIT :limit
-                    """),
-                    params,
-                ).fetchall()
-        finally:
-            engine.dispose()
-
-        return {
-            "value": [
-                {
-                    "@iot.id": r.ID,
-                    "phenomenonTime": r.PHENOMENON_TIME_START.isoformat() if r.PHENOMENON_TIME_START else None,
-                    "result": r.RESULT_NUMBER,
-                    "resultQuality": r.RESULT_QUALITY,
-                    "Datastream@iot.navigationLink": f"Datastreams({r.DATASTREAM_ID})",
-                }
-                for r in rows
-            ],
-        }
+        return await self.get("Observations", params, source=source)
 
     async def close(self) -> None:
         await self._client.aclose()

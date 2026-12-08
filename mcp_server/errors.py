@@ -76,7 +76,8 @@ def classify_frost_error(exc: Exception) -> dict[str, Any]:
             retry_after_seconds=60,
             cause="circuit_breaker_open (data source had repeated failures, backing off)",
         )
-    if isinstance(exc, httpx.ReadTimeout):
+    if isinstance(exc, (httpx.ReadTimeout, TimeoutError)):
+        # TimeoutError: the tool's own time budget ran out (MCP_TOOL_TIMEOUT_SECONDS).
         return sensor_data_unavailable(
             retry_after_seconds=30,
             cause="timeout (data source query took too long)",
@@ -109,6 +110,7 @@ def classify_frost_error(exc: Exception) -> dict[str, Any]:
 def invalid_parameter(value: str, valid_values: list[str]) -> dict[str, Any]:
     return {
         "error": "invalid_parameter",
+        "retryable": False,
         "message": f"Parameter '{value}' is not recognized",
         "fix": "Use one of the valid parameter names listed in valid_values",
         "valid_values": valid_values,
@@ -132,7 +134,7 @@ def classify_supabase_error(exc: Exception) -> dict[str, Any]:
     }
     if isinstance(exc, SupabaseCircuitOpen):
         return {**base, "cause": "circuit_breaker_open", "fix": "Retry after 60 seconds", "retry_after_seconds": 60}
-    if isinstance(exc, httpx.ReadTimeout):
+    if isinstance(exc, (httpx.ReadTimeout, TimeoutError)):
         return {**base, "cause": "timeout", "fix": "Retry after 30 seconds", "retry_after_seconds": 30}
     if isinstance(exc, httpx.ConnectTimeout):
         return {**base, "cause": "connection_timeout", "fix": "Retry after 60 seconds", "retry_after_seconds": 60}
@@ -147,6 +149,7 @@ def classify_supabase_error(exc: Exception) -> dict[str, Any]:
 def invalid_coordinates(lat: float, lon: float) -> dict[str, Any]:
     return {
         "error": "invalid_coordinates",
+        "retryable": False,
         "message": f"Coordinates lat={lat}, lon={lon} are outside valid range",
         "fix": "Latitude must be between -90 and 90, longitude between -180 and 180",
     }

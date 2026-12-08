@@ -11,28 +11,29 @@ UI-bound tool handlers live here rather than in ``server.py`` because
 registered after the server is constructed is silently dropped. Keeping each
 handler next to the UI it renders also keeps the pairing obvious.
 
-The UI bundles are dependency-free: hand-rolled inline SVG rather than a CDN
-charting library. That keeps the default deny-all CSP intact (no
-``csp.resource_domains`` needed), removes a third-party load that could fail
-inside the iframe, and avoids pinning an external version.
+The UI bundles are dependency-free: hand-rolled inline SVG and DOM rather than a
+CDN library. That keeps the CSP as tight as possible, removes a third-party script
+that could fail inside the iframe, and avoids pinning an external version.
+
+The one CSP exception: the readings map loads base-map tiles (images only) from
+PDOK, the Dutch government's map service (``MAP_TILE_ORIGIN``). Nothing else is
+fetched; the readings come from the tool result. The map is behind
+``MCP_MAP_APP_ENABLED`` until it is decided to ship it.
 """
 
 from __future__ import annotations
 
-import json
 import logging
-import time
 from pathlib import Path
 
-import httpx
-from mcp.server.apps import Apps
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.apps import Apps, ResourceCsp
+from mcp.server.mcpserver.context import Context
 from mcp_types import ToolAnnotations
 
 from mcp_server import tools as tool_impls
+from mcp_server.config import settings
 from mcp_server.errors import classify_frost_error
-from mcp_server.frost_client import CircuitOpen
-from mcp_server.middleware import request_logger
+from mcp_server.params import End, HistoryLimit, Lat, Lon, ParameterName, RadiusKm, Start
 from mcp_server.schemas import HistoryResult
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,10 @@ _UI_DIR = Path(__file__).parent / "ui"
 # ``ui://`` resource URIs. The scheme is mandated by the ext-apps spec; the host
 # serves them as ``text/html;profile=mcp-app``.
 HISTORY_CHART_URI = "ui://geo-insights/history-chart.html"
+READINGS_MAP_URI = "ui://geo-insights/readings-map.html"
+
+# PDOK BRT-Achtergrondkaart (Kadaster, CC BY 4.0): free, no key, covers the Netherlands.
+MAP_TILE_ORIGIN = "https://service.pdok.nl"
 
 # Shared annotations for every Geo-Insights tool: all are read-only queries
 # against external data sources. Defined here (rather than in ``server.py``)
@@ -74,6 +79,18 @@ apps.add_html_resource(
     prefers_border=False,
 )
 
+if settings.map_app_enabled:
+    apps.add_html_resource(
+        READINGS_MAP_URI,
+        _load("readings_map.html"),
+        name="readings-map",
+        title="Readings Map",
+        description="Latest readings near a point on a map of the Netherlands, coloured by value.",
+        # Base-map tiles are <img> loads: img-src only. No script, style or connect origin.
+        csp=ResourceCsp(resource_domains=[MAP_TILE_ORIGIN]),
+        prefers_border=False,
+    )
+
 
 @apps.tool(
     resource_uri=HISTORY_CHART_URI,
@@ -81,55 +98,32 @@ apps.add_html_resource(
     annotations=READ_ONLY_ANNOTATIONS,
 )
 async def get_readings_history(
-    lat: float,
-    lon: float,
-    parameter: str,
-    start: str,
-    end: str | None = None,
-    radius_km: float = 10.0,
-    limit: int = 100,
+    lat: Lat,
+    lon: Lon,
+    parameter: ParameterName,
+    start: Start,
+    end: End = None,
+    radius_km: RadiusKm = 10.0,
+    limit: HistoryLimit = 100,
+    ctx: Context | None = None,
 ) -> HistoryResult:
-    """Get historical environmental readings near a location over a time range.
+    """Get the readings of one parameter near a point over a time range (at most 30 days).
 
-    Use this for trend analysis, comparisons, and time-series queries.
-    Unlike get_latest_readings (which returns only the most recent value),
-    this returns multiple observations per station within the time window.
+    For trends and comparisons: unlike get_latest_readings, it returns every observation
+    in the window. Returns up to 100 stations, nearest first, each with distance_km and
+    its readings in time order, plus the parameter's unit and the time range covered.
 
-    Args:
-        lat: Latitude in WGS84 (e.g. 51.92 for Rotterdam)
-        lon: Longitude in WGS84 (e.g. 4.47 for Rotterdam)
-        parameter: Parameter name or alias (required — e.g. "temperature",
-                   "pm25", "no2"). Use get_parameters() for valid names.
-        start: Start of time range in ISO 8601 (e.g. "2026-11-01T00:00:00Z")
-        end: End of time range in ISO 8601 (default: now)
-        radius_km: Search radius in kilometers (greater than 0, at most 50; default 10)
-        limit: Maximum readings per station (at least 1; default 100, capped at 1000)
+    Hosts that support MCP Apps show the result as an interactive chart; other clients
+    get the same structured result.
 
-    Returns up to 100 stations, nearest first, each with distance_km and a
-    time-ordered array of readings, plus parameter info and the actual time
-    range covered. end must be after start; the window is at most 30 days.
-
-    Hosts that support MCP Apps render this as an interactive chart; other
-    clients receive the same structured result as plain data.
-
-    Invalid coordinates, radius, limit, unrecognized parameters, or unparseable
-    dates return a structured error. Data source errors carry "retryable": if
-    false (query_rejected), retrying will not help.
+    Premium tool: needs a premium account or an organization API key on API Pro.
     """
     # Imported at call time: ``server.py`` imports this module, so a top-level
     # import would be circular. Mirrors ``freshness.py``.
-    from mcp_server.server import _get_client
+    from mcp_server.server import _get_client, _run
 
-    start_t = time.monotonic()
-    try:
-        result = await tool_impls.get_readings_history(
-            _get_client(), lat, lon, parameter, start, end, radius_km, limit
-        )
-        request_logger.log("get_readings_history", int((time.monotonic() - start_t) * 1000), "", "", "ok")
-        return result
-    except ToolError:
-        request_logger.log("get_readings_history", int((time.monotonic() - start_t) * 1000), "", "", "validation_error")
-        raise
-    except (CircuitOpen, httpx.HTTPError, Exception) as exc:
-        request_logger.log("get_readings_history", int((time.monotonic() - start_t) * 1000), "", "", "error")
-        raise ToolError(json.dumps(classify_frost_error(exc))) from exc
+    return await _run(
+        "get_readings_history", ctx,
+        lambda: tool_impls.get_readings_history(_get_client(), lat, lon, parameter, start, end, radius_km, limit),
+        classify_frost_error,
+    )

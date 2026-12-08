@@ -1,0 +1,29 @@
+# MCP staging site block. NOT APPLIED: add to the Caddyfile on the FROST VPS, next to
+# the production mcp.geo-insights.nl block, then `docker compose exec caddy caddy reload
+# --config /etc/caddy/Caddyfile`. Needs a DNS A record mcp-staging.geo-insights.nl ->
+# 49.12.222.122 first, so Caddy can get a certificate.
+
+mcp-staging.geo-insights.nl {
+	# Caddy sets X-Forwarded-For to the client it saw; the container trusts the last
+	# hop because MCP_TRUST_FORWARDED_FOR=true in mcp-staging.env. Do not expose port
+	# 8030 on the host, or anyone could set the header themselves.
+	reverse_proxy mcp-staging:8030 {
+		# Responses stream (SSE) for tools/call; do not buffer them.
+		flush_interval -1
+	}
+
+	# MCP requests are small JSON-RPC bodies.
+	request_body {
+		max_size 1MB
+	}
+
+	# Keep crawlers and registries away from staging.
+	header X-Robots-Tag "noindex, nofollow"
+
+	log {
+		output file /data/logs/mcp-staging.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+	}
+}

@@ -1,7 +1,7 @@
 """MCP premium through organization API keys (platform Epic 2 step 12, option B).
 
 protects: an org's API key unlocks premium MCP tools exactly when the org has API Pro
-          (or Enterprise); free tools stay anonymous; keys are only ever sent hashed;
+          (or Enterprise); any known org key is a login (free tier); keys are only ever sent hashed;
           lookups are cached and bounded; a Supabase outage says "retry", not "upgrade".
 fails_when: a free org gets premium, a paying org does not, the raw key is sent,
             revocation never takes effect, or rank_measures ignores the key.
@@ -21,11 +21,12 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from mcp_server.auth import (
-    ANONYMOUS,
+    FAIL_INVALID,
+    FAIL_UNAVAILABLE,
     SCOPE_PREMIUM,
     ApiKeyResolver,
     AuthContext,
-    auth_from_request,
+    Authenticator,
     require_scope,
 )
 
@@ -118,10 +119,11 @@ async def test_asks_the_exposed_schema_in_one_call():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key", [UNKNOWN_KEY, WRITE_ONLY_KEY, "not-a-key", "gi_short_x"])
-async def test_unusable_keys_fall_back_to_anonymous(key):
-    """Permissive like the JWT path: a bad key never blocks free tools, it just isn't premium."""
+async def test_unusable_keys_are_invalid(key):
+    """A key that is unknown, write-only or malformed is no login (the middleware answers 401)."""
     transport, _ = supabase()
-    assert await resolver(transport).resolve(key) is ANONYMOUS
+    ctx = await resolver(transport).resolve(key)
+    assert not ctx.authenticated and ctx.failure == FAIL_INVALID
 
 
 @pytest.mark.asyncio
@@ -177,22 +179,23 @@ async def test_supabase_outage_says_retry_and_is_not_cached():
 
 
 @pytest.mark.asyncio
-async def test_without_a_service_key_keys_are_ignored():
+async def test_without_a_service_key_keys_cannot_be_checked():
     transport, calls = supabase()
     r = ApiKeyResolver("https://sb.example.test", "", transport=transport)
-    assert await r.resolve(PRO_KEY) is ANONYMOUS and calls == []
+    assert (await r.resolve(PRO_KEY)).failure == FAIL_UNAVAILABLE and calls == []
 
 
 @pytest.mark.asyncio
-async def test_api_key_header_wins_and_jwt_path_still_works():
+async def test_api_key_header_wins_over_a_bearer_token():
     transport, _ = supabase()
-    r = resolver(transport)
-    ctx = await auth_from_request({"x-api-key": PRO_KEY, "authorization": "Bearer junk"}, r)
-    assert ctx.auth_method == "api_key"
-    with patch("mcp_server.auth.auth_from_headers", return_value=AuthContext(authenticated=True)) as jwt_path:
-        await auth_from_request({"authorization": "Bearer t"}, r)
-    jwt_path.assert_called_once()
-    assert await auth_from_request(None, r) is ANONYMOUS
+
+    class NoJwt:
+        async def verify(self, token: str) -> AuthContext:
+            raise AssertionError("the API key must be used, not the bearer token")
+
+    auth = Authenticator(NoJwt(), resolver(transport))  # type: ignore[arg-type]
+    ctx = await auth.authenticate({"x-api-key": PRO_KEY, "authorization": "Bearer junk"})
+    assert ctx.auth_method == "api_key" and ctx.org_id == "org-pro"
 
 
 @pytest.mark.asyncio

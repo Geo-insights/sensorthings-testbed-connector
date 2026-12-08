@@ -10,17 +10,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from mcp_server.frost_client import CircuitOpen
-from mcp_server.tools import get_data_freshness
 
 
 async def freshness_endpoint(request: Request) -> JSONResponse:
     """Return per-source data freshness as plain JSON."""
-    from mcp_server.server import _get_client
+    from mcp_server.server import cached_freshness
 
-    client = _get_client()
     try:
-        data = await get_data_freshness(client)
-        return JSONResponse({"sources": data, "status": "ok"})
+        data = await cached_freshness()
+        return JSONResponse({"sources": data.model_dump()["sources"], "status": "ok"})
     except CircuitOpen:
         return JSONResponse(
             {"status": "error", "message": "FROST circuit breaker is open"},

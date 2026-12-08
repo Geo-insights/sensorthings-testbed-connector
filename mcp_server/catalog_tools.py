@@ -5,9 +5,9 @@ Each tool queries Supabase via PostgREST and returns structured results.
 
 from __future__ import annotations
 
+import datetime
 import logging
-import re
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -32,32 +32,38 @@ from mcp_server.catalog_schemas import (
     SiteRequirements,
 )
 from mcp_server.supabase_client import SupabaseReadClient
+from mcp_server.validation import (
+    CATEGORIES,
+    GOALS,
+    MAX_KEYWORD_LENGTH,
+    POLICY_PROFILES,
+    check_cbs_code,
+    check_choice,
+    check_coverage,
+    check_keyword,
+    check_name,
+    check_slug,
+    echo,
+    is_cbs_code,
+    measure_ref,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def _error_json(error: str, message: str, fix: str) -> str:
     import json
-    return json.dumps({"error": error, "message": message, "fix": fix})
+    return json.dumps({"error": error, "message": message, "fix": fix, "retryable": False})
 
 
-# Goals that carry a score in bgi_measure_scores (production, 2026-12-04).
-VALID_GOALS = ("flood", "heat", "drought", "biodiversity", "social", "economic")
-MAX_KEYWORD_LENGTH = 100
+VALID_GOALS = GOALS
+__all__ = ["MAX_KEYWORD_LENGTH", "VALID_GOALS"]
 _ALL_ACTIVE = "100"  # the catalog holds 44 active measures
 
 
 def _check_goal(goal: str | None) -> str | None:
     """The goal, or None for no goal (an empty string counts as none)."""
-    if not goal:
-        return None
-    if goal not in VALID_GOALS:
-        raise ToolError(_error_json(
-            "invalid_goal",
-            f"Goal '{goal}' is not recognized",
-            f"Use one of: {', '.join(VALID_GOALS)}",
-        ))
-    return goal
+    return check_choice("goal", goal, GOALS)
 
 
 def _check_limit(limit: int, maximum: int) -> int:
@@ -109,17 +115,11 @@ async def search_bgi_measures(
         "order": "data_completeness.desc.nullslast",
     }
 
+    category = check_choice("category", category, CATEGORIES)
     if category:
         params["category"] = f"eq.{category}"
 
-    if keyword is not None:
-        keyword = keyword.strip()
-        if len(keyword) > MAX_KEYWORD_LENGTH:
-            raise ToolError(_error_json(
-                "invalid_keyword",
-                f"keyword is {len(keyword)} characters long",
-                f"Use at most {MAX_KEYWORD_LENGTH} characters",
-            ))
+    keyword = check_keyword(keyword)
     if keyword:
         pattern = _pgrst_quoted(f"*{keyword}*")
         params["or"] = (
@@ -172,10 +172,11 @@ async def get_measure_detail(
     measure_id_or_slug: str,
 ) -> MeasureDetail:
     """Full detail for one BGI measure."""
-    # Try slug first, then UUID
-    is_uuid = len(measure_id_or_slug) == 36 and "-" in measure_id_or_slug
-    filter_key = "id" if is_uuid else "slug"
-    filter_val = f"eq.{measure_id_or_slug}"
+    # A UUID or a slug, checked: anything else is not_found before any query (a
+    # 36-character non-UUID used to reach PostgREST as id=eq.<text> and come back as a
+    # server fault).
+    filter_key, ref = measure_ref(measure_id_or_slug)
+    filter_val = f"eq.{ref}"
 
     params = {
         "select": "*,bgi_measure_scores(goal,score,confidence)",
@@ -187,7 +188,7 @@ async def get_measure_detail(
     if not rows:
         raise ToolError(_error_json(
             "measure_not_found",
-            f"No active measure found with {filter_key}='{measure_id_or_slug}'",
+            f"No active measure found with {filter_key}='{ref}'",
             "Use search_bgi_measures to find valid measure names and slugs",
         ))
 
@@ -313,27 +314,37 @@ async def get_measure_detail(
     )
 
 
+def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
+    if not valid_until:
+        return "unknown"
+    try:
+        end = datetime.date.fromisoformat(str(valid_until)[:10])
+    except ValueError:
+        return "unknown"
+    return "valid" if end >= today else "expired"
+
+
 async def get_policy_requirements(
     client: SupabaseReadClient,
     gemeente_code_or_name: str,
     measure_slug: str | None = None,
+    limit: int = 20,
 ) -> PolicyResult:
     """Per-municipality regulatory requirements from Officiele Bekendmakingen."""
+    limit = _check_limit(limit, 100)
     # Resolve name to code if needed
-    query = gemeente_code_or_name.strip()
-    if not query:
+    raw = gemeente_code_or_name.strip()
+    if not raw:
         raise ToolError(_error_json(
             "invalid_municipality",
             "gemeente_code_or_name is empty",
             "Give a CBS code such as GM0599 or a municipality name such as Rotterdam",
         ))
-    gemeente_code = query
-    gemeente_name = query
-
-    if re.fullmatch(r"(?i)gm\d{4}", query):
-        gemeente_code = query.upper()
+    if is_cbs_code(raw):
+        gemeente_code = check_cbs_code(raw)
         gemeente_name = gemeente_code
     else:
+        query = check_name("municipality", raw) or raw
         # Name lookup in the policy rows themselves. geo_context.municipalities is
         # not exposed over the REST API (only bgi_catalog is: PGRST106), and a
         # municipality without policy rows has nothing to return anyway. An exact
@@ -356,27 +367,51 @@ async def get_policy_requirements(
         gemeente_code = best["gemeente_code"]
         gemeente_name = best.get("gemeente_name") or query
 
+    # "*": columns added later (valid_until, from deploy/supabase/migrations/mcp_04) show up
+    # without a code change, and the query keeps working before that migration runs.
+    # Rows marked excluded never reach us: RLS hides them from anon (mcp_05).
     params: dict[str, str] = {
-        "select": "requirement_type,requirement_text,gemeente_name,"
-                  "document_title,document_date,source_url,"
-                  "subsidy_amount,subsidy_unit,quantitative_value,quantitative_unit,"
-                  "bgi_measures(name,slug)",
+        "select": "*,bgi_measures(name,slug)",
         "gemeente_code": f"eq.{gemeente_code}",
         "order": "requirement_type,document_date.desc",
-        "limit": "100",
+        "limit": str(limit + 1),  # one more than asked: tells whether there are more
     }
 
-    if measure_slug:
-        # Filter by measure via the join
-        params["bgi_measures.slug"] = f"eq.{measure_slug}"
+    if measure_slug and measure_slug.strip():
+        slug = check_slug(measure_slug)
+        if slug is None:
+            raise ToolError(_error_json(
+                "measure_not_found",
+                f"'{echo(measure_slug)}' is not a measure slug",
+                "Use search_bgi_measures to find valid slugs",
+            ))
+        # Only requirements linked to this measure: the embed must exist (!inner), else
+        # PostgREST returns every row with bgi_measures set to null.
+        params["select"] = params["select"].replace("bgi_measures(name,slug)", "bgi_measures!inner(name,slug)")
+        params["bgi_measures.slug"] = f"eq.{slug}"
 
     rows = await client.get("measure_policy_context", params=params)
+    truncated = len(rows) > limit
+    rows = rows[:limit]
 
-    requirements = [
-        PolicyRequirement(
+    # One rule linked to several measures comes back once per measure: show it once,
+    # with every measure it covers (issue #51).
+    today = datetime.date.today()
+    grouped: dict[tuple[Any, ...], PolicyRequirement] = {}
+    for r in rows:
+        measure = (r.get("bgi_measures") or {}).get("name")
+        key = (r.get("requirement_type"), r.get("requirement_text"), r.get("document_title"),
+               r.get("document_date"), r.get("source_url"))
+        if key in grouped:
+            if measure and measure not in grouped[key].measure_names:
+                grouped[key].measure_names.append(measure)
+            continue
+        valid_until = r.get("valid_until")
+        grouped[key] = PolicyRequirement(
             requirement_type=r["requirement_type"],
             requirement_text=r["requirement_text"],
-            measure_name=(r.get("bgi_measures") or {}).get("name"),
+            measure_name=measure,
+            measure_names=[measure] if measure else [],
             gemeente_name=r.get("gemeente_name", gemeente_name),
             document_title=r["document_title"],
             document_date=r.get("document_date"),
@@ -385,15 +420,17 @@ async def get_policy_requirements(
             subsidy_unit=r.get("subsidy_unit"),
             quantitative_value=r.get("quantitative_value"),
             quantitative_unit=r.get("quantitative_unit"),
+            valid_until=valid_until,
+            validity=_validity(valid_until, today),
         )
-        for r in rows
-    ]
+    requirements = list(grouped.values())
 
     return PolicyResult(
         gemeente_code=gemeente_code,
         gemeente_name=gemeente_name,
         requirements=requirements,
         count=len(requirements),
+        truncated=truncated,
         last_updated=None,
     )
 
@@ -426,6 +463,8 @@ async def lookup_municipality(
     province: str | None = None,
 ) -> MunicipalityResult:
     """Find municipalities by name or province."""
+    name = check_name("name", name)
+    province = check_name("province", province)
     rows = await _find_municipalities(client, name=name, province=province, limit=20)
 
     municipalities = [
@@ -459,14 +498,8 @@ async def rank_measures(
     limit = _check_limit(limit, 50)
     goal = _check_goal(goal)
 
-    # Resolve municipality name. A blank code would match every municipality.
-    gemeente_code = gemeente_code.strip().upper()
-    if not gemeente_code:
-        raise ToolError(_error_json(
-            "invalid_input",
-            "gemeente_code is empty",
-            "Pass a CBS code such as GM0599; lookup_municipality finds it by name",
-        ))
+    gemeente_code = check_cbs_code(gemeente_code)
+    profile = check_choice("policy_profile", policy_profile, POLICY_PROFILES) or "Balanced"
     muni_rows = await _find_municipalities(client, code=gemeente_code, limit=1)
     if not muni_rows:
         raise ToolError(_error_json(
@@ -476,18 +509,20 @@ async def rank_measures(
         ))
     gemeente_name = muni_rows[0]["name"]
 
-    # Get policy weights
+    # Get policy weights. An unknown profile used to fall back to Balanced silently while
+    # the result still named the requested profile; now it is refused above, and a known
+    # profile missing from the database is an error rather than a different ranking.
     profile_rows = await client.get("policy_profiles", params={
         "select": "id,name,policy_weights(goal,weight)",
-        "name": f"eq.{policy_profile}",
+        "name": f"eq.{profile}",
         "limit": "1",
     })
     if not profile_rows:
-        profile_rows = await client.get("policy_profiles", params={
-            "select": "id,name,policy_weights(goal,weight)",
-            "name": "eq.Balanced",
-            "limit": "1",
-        })
+        raise ToolError(_error_json(
+            "policy_profile_not_found",
+            f"Policy profile '{profile}' has no weights in the catalog",
+            f"Use one of: {', '.join(POLICY_PROFILES)}; report this to the server operator",
+        ))
 
     weights: dict[str, float] = {}
     if profile_rows:
@@ -495,7 +530,8 @@ async def rank_measures(
             weights[w["goal"]] = float(w["weight"])
 
     # Boost the requested goal
-    if goal and goal in weights:
+    goal_boosted = bool(goal and goal in weights)
+    if goal and goal_boosted:
         weights[goal] = weights[goal] * 1.5
 
     # Normalize weights
@@ -563,7 +599,9 @@ async def rank_measures(
     return RankResult(
         gemeente_code=gemeente_code,
         gemeente_name=gemeente_name,
-        policy_profile=policy_profile,
+        policy_profile=profile,
+        goal=goal,
+        goal_boosted=goal_boosted,
         measures=ranked,
         count=len(ranked),
         last_updated=None,
@@ -582,6 +620,7 @@ async def get_context_summary(
             f"Coordinates lat={lat}, lon={lon} are outside valid range",
             "Latitude must be -90..90, longitude -180..180",
         ))
+    check_coverage(lat, lon, "context")
 
     # The buurt containing the point (else the nearest within 2 km), with its
     # municipality and CBS indicators, in one call to bgi_catalog.mcp_context_at.
@@ -625,10 +664,12 @@ async def compare_measures(
     entries: list[ComparisonEntry] = []
     not_found: list[str] = []
     for slug in unique:
+        # A slug or a UUID (14 measures have no slug yet); get_measure_detail checks it
+        # before any query, so a malformed reference is simply not found.
         try:
             detail = await get_measure_detail(client, slug)
         except ToolError:
-            not_found.append(slug)
+            not_found.append(echo(slug))
             continue
 
         # Extract key performance params

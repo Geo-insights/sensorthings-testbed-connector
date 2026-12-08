@@ -113,3 +113,18 @@ def test_without_an_anon_key_the_page_says_sign_in_is_not_configured(monkeypatch
     resp = TestClient(Starlette(routes=[Route("/oauth/consent", cp.consent_page)])).get("/oauth/consent")
     assert resp.status_code == 503
     assert "not configured" in resp.text
+
+
+def test_consent_view_shows_client_name_and_redirect_host_before_allow() -> None:
+    """Required before dynamic client registration goes on: with self-registered clients,
+    the name and where the code goes are all a user has to judge the request by."""
+    html, _ = cp.render(URL, ANON)
+    view = html[html.index('id="view-consent"'):]
+    view = view[:view.index('id="approve-btn"')]
+    assert 'class="value client-name"' in view
+    assert 'id="redirect-host"' in view and 'id="redirect-uri"' in view
+    script = re.findall(r"<script>(.*?)</script>", html, re.S)[0]
+    filled = script[script.index("const clientName"):script.index("show('consent')")]
+    assert ".client-name" in filled and "textContent = clientName" in filled
+    assert "getElementById('redirect-host').textContent = hostOf(data.redirect_uri" in filled
+    assert "getElementById('redirect-uri').textContent" in filled

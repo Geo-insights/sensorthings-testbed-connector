@@ -8,7 +8,7 @@ no_claim: real HTTP behavior (httpx mocked)
 from __future__ import annotations
 
 import time
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -50,50 +50,50 @@ def test_no_auth_when_no_credentials():
 
 def test_circuit_starts_closed(client: FrostReadClient):
     """protects=initial state; fails_when=circuit open on start; no_claim=none"""
-    assert client._cb_failures == 0
-    assert client._cb_open_since is None
+    assert client.breaker.failures == 0
+    assert not client.breaker.is_open
 
 
 def test_circuit_opens_after_threshold(client: FrostReadClient):
     """protects=threshold triggers open; fails_when=still closed after 3 failures; no_claim=none"""
     for _ in range(3):
-        client._record_failure()
-    assert client._cb_open_since is not None
+        client.breaker.record_failure()
+    assert client.breaker.is_open
 
 
 def test_circuit_open_raises(client: FrostReadClient):
     """protects=open circuit blocks requests; fails_when=no exception; no_claim=none"""
     for _ in range(3):
-        client._record_failure()
+        client.breaker.record_failure()
     with pytest.raises(CircuitOpen):
-        client._check_circuit()
+        client.breaker.check()
 
 
 def test_circuit_half_open_after_cooldown(client: FrostReadClient):
     """protects=half-open after cooldown; fails_when=still raises after cooldown; no_claim=timing"""
     for _ in range(3):
-        client._record_failure()
+        client.breaker.record_failure()
     # Simulate cooldown elapsed
-    client._cb_open_since = time.monotonic() - 11.0  # > 10s cooldown
+    client.breaker._open_since = time.monotonic() - 11.0  # > 10s cooldown
     # Should NOT raise — half-open allows a probe
-    client._check_circuit()  # No exception = pass
+    client.breaker.check()  # No exception = pass
 
 
 def test_circuit_closes_on_success(client: FrostReadClient):
     """protects=success resets circuit; fails_when=still open after success; no_claim=none"""
     for _ in range(3):
-        client._record_failure()
-    assert client._cb_open_since is not None
-    client._record_success()
-    assert client._cb_failures == 0
-    assert client._cb_open_since is None
+        client.breaker.record_failure()
+    assert client.breaker.is_open
+    client.breaker.record_success()
+    assert client.breaker.failures == 0
+    assert not client.breaker.is_open
 
 
 def test_circuit_does_not_open_below_threshold(client: FrostReadClient):
     """protects=below-threshold tolerance; fails_when=opens at 2 failures (threshold=3); no_claim=none"""
-    client._record_failure()
-    client._record_failure()
-    assert client._cb_open_since is None
+    client.breaker.record_failure()
+    client.breaker.record_failure()
+    assert not client.breaker.is_open
 
 
 # -- Query building --------------------------------------------------------
@@ -101,14 +101,18 @@ def test_circuit_does_not_open_below_threshold(client: FrostReadClient):
 @pytest.mark.asyncio
 async def test_get_things_builds_params(client: FrostReadClient):
     """protects=OData param construction; fails_when=wrong params; no_claim=HTTP (mocked)"""
-    mock_response = AsyncMock()
-    mock_response.json.return_value = {"value": []}
-    mock_response.raise_for_status = lambda: None
+    # httpx.Response.json() and raise_for_status() are plain methods: a MagicMock, not an
+    # AsyncMock, or json() returns an un-awaited coroutine and the result goes unchecked.
+    mock_response = MagicMock()
+    mock_response.json.return_value = {"value": [], "@iot.count": 0}
 
-    with patch.object(client._client, "get", return_value=mock_response) as mock_get:
-        await client.get_things(top=10, count=True, filter_="name eq 'test'")
-        call_kwargs = mock_get.call_args
-        params = call_kwargs.kwargs.get("params", {})
+    with patch.object(client._client, "get", AsyncMock(return_value=mock_response)) as mock_get:
+        result = await client.get_things(top=10, count=True, filter_="name eq 'test'")
+        assert result == {"value": [], "@iot.count": 0}
+        mock_get.assert_awaited_once()
+        assert mock_get.call_args.args[0].endswith("/Things")
+        params = mock_get.call_args.kwargs.get("params", {})
         assert params["$top"] == "10"
+        assert params["$skip"] == "0"
         assert params["$count"] == "true"
         assert params["$filter"] == "name eq 'test'"

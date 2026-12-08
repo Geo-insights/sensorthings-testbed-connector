@@ -1,0 +1,99 @@
+# CI for the connector and the MCP server.
+#
+# Jobs:
+#   test      the done-gate from CLAUDE.md (ruff, mypy over app/ and mcp_server/, pytest).
+#             The MCP contract tests in tests/mcp_contract/ run here too, in-process: a real
+#             uvicorn server with fake FROST and Supabase behind it.
+#   security  gitleaks over the full history, pip-audit over both requirement files.
+#   contract-staging
+#             the same contract tests against a deployed server (staging), on demand only.
+#             Needs the repository secrets MCP_CONTRACT_URL (e.g.
+#             https://mcp-staging.geo-insights.nl/mcp), MCP_CONTRACT_TOKEN (a Supabase access
+#             token for a free test account) and MCP_CONTRACT_PREMIUM_TOKEN (premium account).
+#
+# A release gate in the MCP release checklist only turns green once its test runs here.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_staging_contract:
+        description: "Also run the contract tests against staging (MCP_CONTRACT_URL)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            mcp_server/requirements.txt
+      - name: Install
+        run: python -m pip install -r requirements-dev.txt
+      - name: Lint
+        run: python -m ruff check app/ tests/ scripts/ mcp_server/
+      - name: Type-check
+        run: python -m mypy app/ mcp_server/
+      - name: Tests (unit + in-process MCP contract tests)
+        run: python -m pytest tests/ -q
+
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gitleaks scans the whole history, not only the last commit
+      - name: gitleaks
+        env:
+          GITLEAKS_VERSION: "8.28.0"
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz gitleaks
+          ./gitleaks git --redact --verbose --exit-code 1 .
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: pip-audit
+        run: |
+          python -m pip install "pip-audit>=2.9,<3"
+          python -m pip_audit -r requirements.txt
+          python -m pip_audit -r mcp_server/requirements.txt
+
+  contract-staging:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_staging_contract
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -r requirements-dev.txt
+      - name: Contract tests against staging
+        env:
+          MCP_CONTRACT_URL: ${{ secrets.MCP_CONTRACT_URL }}
+          MCP_CONTRACT_TOKEN: ${{ secrets.MCP_CONTRACT_TOKEN }}
+          MCP_CONTRACT_PREMIUM_TOKEN: ${{ secrets.MCP_CONTRACT_PREMIUM_TOKEN }}
+        run: python -m pytest tests/mcp_contract -q

@@ -9,10 +9,23 @@ no_claim: host-side iframe rendering, postMessage bridge behaviour (browser-only
 
 from __future__ import annotations
 
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID
 
-from mcp_server.apps import HISTORY_CHART_URI, READ_ONLY_ANNOTATIONS, apps
+from mcp_server.apps import (
+    HISTORY_CHART_URI,
+    MAP_TILE_ORIGIN,
+    READ_ONLY_ANNOTATIONS,
+    READINGS_MAP_URI,
+    apps,
+)
 from mcp_server.server import mcp
 
 # -- ui:// resource --------------------------------------------------------
@@ -149,3 +162,65 @@ def test_static_catalogs_cached_longer_than_readings():
     hints = mcp._lowlevel_server.cache_hints
     # Tool/resource lists change only on deploy; resource bodies track upstream data.
     assert hints["tools/list"].ttl_ms >= hints["resources/read"].ttl_ms
+
+
+# -- readings map (behind MCP_MAP_APP_ENABLED) -------------------------------
+
+_MAP_HTML = Path(__file__).resolve().parent.parent / "mcp_server" / "ui" / "readings_map.html"
+
+_PROBE = """
+import asyncio, json
+from mcp_server.server import mcp
+async def main():
+    rs = await mcp.list_resources()
+    ts = await mcp.list_tools()
+    r = next((x for x in rs if str(x.uri) == "ui://geo-insights/readings-map.html"), None)
+    t = next(x for x in ts if x.name == "get_latest_readings")
+    print(json.dumps({
+        "resource": None if r is None else {"mime": r.mime_type, "meta": r.meta},
+        "tool_meta": t.meta,
+        "tools": len(ts),
+    }))
+asyncio.run(main())
+"""
+
+
+def _probe(flag: str) -> dict:
+    env = {**os.environ, "CONNECTOR_SKIP_DOTENV": "1", "MCP_MAP_APP_ENABLED": flag}
+    out = subprocess.run(
+        [sys.executable, "-c", _PROBE], env=env, capture_output=True, text=True, timeout=120,
+        cwd=str(_MAP_HTML.parents[2]),
+    )
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_map_bundle_loads_only_from_the_tile_origin():
+    """protects=map CSP posture; fails_when=a second origin creeps in; no_claim=host CSP enforcement"""
+    body = _MAP_HTML.read_text(encoding="utf-8")
+    assert body.lstrip().lower().startswith("<!doctype html>")
+    assert "ui/initialize" in body and "ui/notifications/tool-result" in body
+    assert "<script src=" not in body.lower()
+    origins = set(re.findall(r"https?://[a-z0-9.-]+", body.lower()))
+    # The SVG namespace is an identifier, not a load.
+    origins.discard("http://www.w3.org")
+    assert origins == {MAP_TILE_ORIGIN}, origins
+    assert "Kadaster / PDOK" in body, "base map attribution missing"
+    assert "innerHTML" not in body, "external text must go through textContent"
+
+
+def test_map_app_flag_off_keeps_tools_list_unchanged():
+    """protects=default off; fails_when=map leaks into tools/list; no_claim=none"""
+    got = _probe("false")
+    assert got["resource"] is None
+    assert not (got["tool_meta"] or {}).get("ui")
+    assert got["tools"] == 12
+
+
+def test_map_app_flag_on_registers_resource_csp_and_binding():
+    """protects=map wiring; fails_when=CSP or tool binding missing; no_claim=host rendering"""
+    got = _probe("true")
+    assert got["resource"]["mime"] == APP_MIME_TYPE
+    assert got["resource"]["meta"]["ui"]["csp"] == {"resourceDomains": [MAP_TILE_ORIGIN]}
+    assert got["tool_meta"]["ui"]["resourceUri"] == READINGS_MAP_URI
+    assert got["tools"] == 12

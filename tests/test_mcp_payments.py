@@ -214,27 +214,62 @@ async def test_checkout_returns_503_without_price():
     assert resp.json()["error"] == "not_configured"
 
 
-@pytest.mark.asyncio
-async def test_checkout_requires_user_id():
-    """Checkout endpoint returns 400 without user_id."""
+def _checkout_app(verify_result):  # type: ignore[no-untyped-def]
+    from types import SimpleNamespace
+
     from starlette.applications import Starlette
     from starlette.routing import Route
     from starlette.testclient import TestClient
 
     from mcp_server.stripe_webhook import create_checkout_endpoint
 
-    test_app = Starlette(routes=[
-        Route("/checkout", create_checkout_endpoint, methods=["POST"]),
-    ])
-    client = TestClient(test_app)
+    async def verify(token: str):  # type: ignore[no-untyped-def]
+        return verify_result
 
+    app = Starlette(routes=[Route("/checkout", create_checkout_endpoint, methods=["POST"])])
+    app.state.authenticator_factory = lambda: SimpleNamespace(jwt=SimpleNamespace(verify=verify))
+    return TestClient(app)
+
+
+def test_checkout_needs_a_login():
+    """protects=/checkout takes the user from the token; fails_when=a body user_id is trusted"""
+    client = _checkout_app(None)
     with patch("mcp_server.stripe_webhook.settings") as mock_settings:
         mock_settings.stripe_secret_key = "sk_test_xxx"
         mock_settings.stripe_price_id = "price_test_123"
-        resp = client.post("/checkout", json={"email": "a@b.com"})
+        resp = client.post("/checkout", json={"user_id": "someone-else", "email": "a@b.com"})
+    assert resp.status_code == 401
+    assert resp.json()["error"] == "unauthorized"
 
-    assert resp.status_code == 400
-    assert resp.json()["error"] == "missing_user_id"
+
+def test_checkout_refuses_an_invalid_token():
+    from mcp_server.auth import INVALID
+
+    client = _checkout_app(INVALID)
+    with patch("mcp_server.stripe_webhook.settings") as mock_settings:
+        mock_settings.stripe_secret_key = "sk_test_xxx"
+        mock_settings.stripe_price_id = "price_test_123"
+        resp = client.post("/checkout", json={}, headers={"Authorization": "Bearer bad"})
+    assert resp.status_code == 401
+    assert resp.json()["error"] == "invalid_token"
+
+
+def test_checkout_uses_the_token_user_not_the_body():
+    from mcp_server.auth import SCOPE_FREE, AuthContext
+
+    caller = AuthContext(authenticated=True, user_id="token-user", email="t@example.test",
+                         scopes=frozenset({SCOPE_FREE}), auth_method="session", failure=None)
+    client = _checkout_app(caller)
+    session = MagicMock(id="cs_1", url="https://checkout.stripe.test/cs_1")
+    with patch("mcp_server.stripe_webhook.settings") as mock_settings, \
+            patch("mcp_server.stripe_webhook.stripe.checkout.Session.create", return_value=session) as create:
+        mock_settings.stripe_secret_key = "sk_test_xxx"
+        mock_settings.stripe_price_id = "price_test_123"
+        resp = client.post("/checkout", json={"user_id": "someone-else"}, headers={"Authorization": "Bearer ok"})
+    assert resp.status_code == 200
+    assert create.call_args.kwargs["client_reference_id"] == "token-user"
+    assert create.call_args.kwargs["customer_email"] == "t@example.test"
+    assert create.call_args.kwargs["subscription_data"]["metadata"]["supabase_user_id"] == "token-user"
 
 
 # -- stripe_enabled --------------------------------------------------------

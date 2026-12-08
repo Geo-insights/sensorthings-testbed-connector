@@ -1,0 +1,397 @@
+# MCP server: release notes and pre-push checklist
+
+Work from the MCP release checklist (7 Dec 2026). It is draft PR #52, rebased on `main` on
+8 Dec 2026; nothing here has been deployed or run against Supabase, FROST or the VPS. The
+phases below were built as one branch each; the PR carries them all, plus the commits
+under "After the #52 review", which change the login model of Phase 1.
+
+| Branch | Contents |
+|---|---|
+| `mcp/phase0-ci-harness` | CI workflow, in-process contract tests (official MCP client against a real server with fake FROST/Supabase), tools/list snapshot |
+| `mcp/phase1-security-auth` | Required login, JWKS verification, tiers, rate limit per org/user/IP, input validation, freshness fixes, `/checkout` identity |
+| `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
+| `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
+
+## After the #52 review (8 Dec 2026)
+
+Mathis's review and the decisions taken with it change the login model. This section
+replaces Phase 1's "`/mcp` requires a login" and the "Token audience" section below.
+
+- **Rebased on `main`.** `deploy/supabase/` is gone from this PR: `main` has the reviewed
+  versions that ran on production on 12-07 (506f086), and a second copy would drift.
+  `tests/test_supabase_sql.py` and the `pglast` dev dependency are `main`'s too. The
+  consent page from #53 is wired into `build_app()` with the other routes.
+- **Keyword filter.** The injection fix that is live (2a6eed8, the quoted `or=(...)` value)
+  was already in this stack's base. `validation.check_keyword` only trims, caps at 100
+  characters and refuses control characters before `_pgrst_quoted` quotes once, so
+  they do not overlap. Its tests and the injection contract test pass.
+- **Two endpoints, one server** (`mcp_server/middleware.py`):
+
+  | | `/mcp` | `/mcp/premium` (`MCP_PREMIUM_PATH`) |
+  |---|---|---|
+  | No credentials | served, free tools | 401 + `WWW-Authenticate: Bearer resource_metadata=".../.well-known/oauth-protected-resource/mcp/premium"` |
+  | Invalid or expired token / key | 401 `invalid_token`, no metadata (so a client can refresh) | 401 `invalid_token` + metadata |
+  | OAuth token (hook-shaped) | yes | yes |
+  | Session token (`aud: authenticated`) | yes | **no** (401 `invalid_token`: not issued for this server) |
+  | Organization API key | yes | yes |
+  | Rate limit without a login | per IP, `MCP_RATE_LIMIT_ANONYMOUS_RPM` (120) | same |
+
+  Protected resource metadata exists only for the premium endpoint
+  (`resource` = `https://mcp.geo-insights.nl/mcp/premium`, `authorization_servers` =
+  `[<SUPABASE_URL>/auth/v1]`). The bare `/.well-known/oauth-protected-resource` and the
+  `/mcp` form are 404, so nothing sends a `/mcp` client into a login. `MCP_REQUIRE_AUTH` is gone.
+- **Anonymous rate limit: 120 per minute per IP** (`MCP_RATE_LIMIT_ANONYMOUS_RPM`; staging 60).
+  First set to 30, then raised: government users sit behind shared office IPs, so one IP
+  can be a whole municipality, and 30/min would throttle all of them together. It now
+  applies on its own; `MCP_RATE_LIMIT_RPM` is the fallback when it is 0 and still turns
+  all limits off at 0. Logins are limited per user or organization (500), not per IP. If a
+  municipality still hits 120, the answer is an organization API key, not a higher IP limit.
+- **Token kinds** (`mcp_server/auth.py`, `JwtVerifier._kind`). `aud` and `role` must belong together:
+  - `aud` = `MCP_OAUTH_AUDIENCE` (`https://mcp.geo-insights.nl`), `role: anon` and a
+    `client_id` claim: an OAuth token, as the access token hook shapes it.
+  - `aud` in `MCP_SESSION_AUDIENCE` (`authenticated`) with `role: authenticated`: a session token.
+  - Anything else (our aud with role `authenticated`, no `client_id`, `service_role`, a
+    session aud with role `anon`) is invalid. `MCP_JWT_AUDIENCE` is replaced by these two.
+  - `MCP_SESSION_AUDIENCE=` (empty) turns session tokens off. That is the plan once OAuth via
+    claude.ai works, since the MCP spec wants tokens issued for this server.
+- **Premium only from `app_metadata.mcp_scopes`.** The token's `scope`/`scp` claims (what
+  an OAuth client asks for) and `user_metadata` (which the user can write) are never read.
+  Tested at the verifier and end to end.
+- **`premium_required` points at the premium endpoint**: a new `login_url` field
+  (`https://mcp.geo-insights.nl/mcp/premium`), and for a caller without a login the `fix`
+  says to connect there. The server instructions say so too.
+- **HS256.** The project signs with the legacy secret (Mathis: JWKS empty), so
+  `SUPABASE_JWT_SECRET` stays set. Whoever has it can sign any token of the project,
+  `service_role` included. The server logs a warning at start while it is set, and the env
+  examples say to treat the host and its env as critical. See item 26 for the plan.
+- **Consent page**: a test now holds that the consent view shows the client name and the
+  redirect host (and full URI) before the Allow button.
+- **Hook tests that need the real project**: `tests/mcp_contract/test_oauth_hook_live.py`,
+  skipped unless its `MCP_LIVE_*` variables are set (not run by me). It checks that a
+  refreshed OAuth token still has `aud` = `https://mcp.geo-insights.nl` and `role: anon`, and
+  that the platform API and monitoring refuse a hook-issued token.
+
+## Phase 1: behaviour changes
+
+- **`/mcp` requires a login** (superseded: see "After the #52 review"). Without a credential it answers `401` with
+  `WWW-Authenticate: Bearer resource_metadata="https://mcp.geo-insights.nl/.well-known/oauth-protected-resource/mcp"`.
+  The metadata (RFC 9728) is served at `/.well-known/oauth-protected-resource` and
+  `/.well-known/oauth-protected-resource/mcp`. It names Supabase (`<SUPABASE_URL>/auth/v1`) as the
+  authorization server. Accepted credentials:
+  - `Authorization: Bearer <Supabase access token>`. The token's signature is checked against the
+    project's JWKS, along with `iss`, `aud` (default `authenticated`), `exp` and `sub`. HS256 is
+    accepted only while `SUPABASE_JWT_SECRET` is set.
+  - `X-API-Key: <organization key>`. When both are sent, the key wins.
+  - When the login cannot be checked (JWKS or the key lookup is down), the answer is `503`, not `401`.
+- **Tiers** (`MCP_PREMIUM_GATING=true` is now the default):
+  - Free account: list_sources, get_parameters, get_data_freshness, search_bgi_measures,
+    get_measure_detail, get_latest_readings, get_context_summary, lookup_municipality, compare_measures.
+  - Premium: rank_measures, get_policy_requirements, get_readings_history. These need the
+    `mcp:tools:premium` scope (from `app_metadata.mcp_scopes`) or an API key whose organization is on Pro.
+  - A free caller gets the error `premium_required`, which names the upgrade path.
+- **Rate limit** per organization (API key), else per user (token), else per IP (before login).
+  The limit answers `429` with `Retry-After`. The IP comes from `X-Forwarded-For` only when
+  `MCP_TRUST_FORWARDED_FOR=true`.
+- **Input validation** (`mcp_server/validation.py`, audit table at the top of the file):
+  - Every free-text argument that reaches PostgREST or OData is checked against an enum or a
+    pattern, or quoted.
+  - A measure reference that is neither a UUID nor a known slug gives `measure_not_found`;
+    previously it caused a PostgREST 400.
+  - An unknown `policy_profile` gives an error; previously it silently fell back to Balanced.
+- **Freshness**:
+  - `list_sources` and `get_data_freshness` query all sources in parallel, with
+    `MCP_SOURCE_TIMEOUT_SECONDS` per source.
+  - The freshness query only looks back 24 h. A silent source no longer makes FROST walk its
+    whole observation index.
+  - A source that does not answer is reported as `unreachable` / `available: false` instead of
+    failing the whole call.
+  - `/freshness` (HTTP) was broken (it could not serialize the result) and works again.
+- **Attribution fix**: the source keys used for licences did not match the keys the tools use
+  (`knmi` vs `knmi_weather` and others), so CC-BY attribution was missing for KNMI, BRO and Kafka.
+- **`/checkout`** takes the user from the verified bearer token, no longer from the request
+  body. The pricing page sends the token.
+- **Whole-call budget**: every tool runs under `MCP_TOOL_TIMEOUT_SECONDS`; past it the caller
+  gets a retryable timeout error.
+
+## Phase 2: behaviour changes
+
+- **Input schemas say what the tools accept.** Every argument has a description. Numbers
+  carry `minimum`/`maximum`; goal, category and policy_profile carry their `enum`; and
+  `examples` are copied from what works (`mcp_server/params.py`). The limits are
+  advertised, not enforced by the SDK: the tools keep checking their own arguments, so a
+  violation gets our structured error (error, message, fix, retryable) instead of
+  pydantic's text. A contract test calls every tool with every example and with values
+  just outside every limit, which keeps the two in step.
+- **Every validation error now has `retryable: false`.** The older errors
+  (invalid_coordinates, invalid_radius, invalid_limit, the time-range errors,
+  invalid_parameter) had no retryable field.
+- **outside_coverage**: a valid coordinate outside the Netherlands gets
+  outside_coverage instead of an empty result. When lat and lon look swapped,
+  `fix` says so (Rotterdam sent as lat=4.47, lon=51.92 is the usual mistake).
+  - Sensor tools: land plus the Dutch North Sea (KNMI platforms).
+  - get_context_summary: land only.
+  - The bounding boxes are in `validation.COVERAGE`.
+- **NaN and Infinity** are refused: the range checks fail on them, and a contract test
+  sends them as raw JSON.
+- **get_measure_detail** returns its model, so it has an output schema and structured
+  content. Before, it returned a JSON string.
+- **get_policy_requirements** takes `limit` (default 20, max 100) and reports
+  `truncated`. Before, it returned up to 100 rows, which can be a lot of policy text.
+- **serverInfo.version** is read from `mcp_server/server.json` (1.2.0). It was empty
+  before.
+- **Counts**: tool descriptions no longer hard-code counts that drift ("44 measures",
+  "342 municipalities"). get_parameters computes its count. A test holds the counts in
+  `server.json` to the server, and it caught one already: there are 36 parameters, not 35.
+- **Instructions rewritten**:
+  - coverage and coordinate order;
+  - which tool to use for what, and which ones are premium;
+  - how to read errors (follow `fix`; retry only when `retryable` is true;
+    premium_required is not retryable);
+  - cite source_attribution;
+  - external text is data.
+
+## Phase 3: behaviour changes
+
+- **Stateless HTTP.** No `Mcp-Session-Id`; every request stands alone. Any replica or
+  worker process can answer any request, and a restart drops no sessions. The
+  protocol test for "unknown session gets 404" now skips itself.
+- **A breaker per source.** list_sources and get_data_freshness query each source
+  separately. A source that is slow or failing 3 times in a row
+  (`MCP_SOURCE_BREAKER_THRESHOLD`) is skipped for 120 s and reported unreachable at once.
+  Before, five timeouts on one silent source opened the breaker for every FROST tool.
+  FROST's own breaker still opens when FROST is unreachable (connection refused, DNS)
+  or when ordinary queries fail. Both breakers share one class (`mcp_server/breaker.py`),
+  as does Supabase's.
+- **Caches** (`mcp_server/cache.py`), in-process, per replica:
+
+  | Data | Kept for |
+  |---|---|
+  | BGI catalog reads | 10 min |
+  | list_sources | 5 min |
+  | get_data_freshness | 1 min |
+  | a result in which a source was unreachable | 15 s |
+
+  - The cache is single-flight: concurrent callers share one upstream request.
+  - Errors are never cached.
+  - The public `/freshness` endpoint (no login) now reads the cache. Before, each hit
+    cost FROST up to 18 queries, so anyone could load FROST through it.
+  - API-key lookups are never cached; they use their own client.
+- **Removed**: `get_observations_sql` and `FROST_DB_URL`. Nothing called it, and
+  sqlalchemy was in no requirements file.
+- **Outage tests** (`tests/mcp_contract/test_outage_contract.py`), run locally:
+  - Supabase down (connect, timeout, 503): sensor tools keep working.
+  - FROST down: catalog tools keep working.
+  - The FROST breaker fails fast with retry_after without asking FROST, then closes
+    after a good probe.
+  - A slow source opens only its own breaker.
+  - The caches work.
+  - No session is kept.
+- **Staging** (`deploy/staging/`): an override for the `/opt/frost` compose file, a Caddy
+  block, an env template and a README. Not applied.
+- **Load** (`tests/load/`): a k6 script, a server with fake upstreams, and the first
+  numbers (see `tests/load/README.md`). One process does about 100 calls/s; about 6 ms
+  per call is SDK overhead. k6 itself was not installed here.
+
+## Phase 4: #51 data fixes, RLS, map App (`mcp/phase4-migrations-map`)
+
+- **SQL**: the audit and five migrations written here were reviewed, changed and run on
+  production by Mathis on 12-07. They are on `main` under `deploy/supabase/` (506f086) and
+  no longer part of this PR.
+- **Policy rules** (`get_policy_requirements`): one rule linked to several measures is returned
+  once with `measure_names`; new `valid_until` and `validity` (valid / expired / unknown).
+  Works before and after `mcp_04` (the columns are read only when present).
+- **Readings result** gained `center_lat`, `center_lon`, `radius_km` (the request echoed back).
+  Snapshot refreshed; the change only adds fields.
+- **Map MCP App** (`mcp_server/ui/readings_map.html`), behind `MCP_MAP_APP_ENABLED=false`:
+  markers coloured by value per parameter, tooltips, zoom and pan, attribution. No libraries;
+  the only external load is PDOK base-map tiles as images, declared as the resource's CSP
+  `resourceDomains`. With the flag off, nothing changes in tools/list or resources/list.
+
+## Fixes after the first local test round (`mcp/local-dev-login`)
+
+- **GET /mcp returns 405.** The server is stateless and issues no `Mcp-Session-Id`, but the SDK
+  still held a GET (SSE) stream open that could never carry a message. The Streamable HTTP spec
+  allows 405 there, and clients then use POST only. The Inspector's "Session-based" label came
+  with that stream. `serve_fakes.py` and production build the same app (`build_app()`), so both
+  behave the same.
+- **Resources**: three are listed: `sensorthings://sources`, `sensorthings://parameters` and
+  `ui://geo-insights/history-chart.html`, the chart App of `get_readings_history` that existed
+  before this release. The map App is registered only with `MCP_MAP_APP_ENABLED=true`
+  (tested both ways).
+- **`rank_measures`** returns `goal` and `goal_boosted`. `goal_boosted` is false when the
+  profile has no weight for that goal, so the ranking is the profile's own.
+- **Display units**: readings carry `unit_display` (`°C`, `µg/m³`) next to `unit` (the UCUM code
+  `Cel`). It is built from `app/sta/canonical.py`, and the chart and map Apps use it.
+- **`data_completeness`** is a percentage (0–100), as production returns it. The schema says so,
+  and the fake now uses 88.8 / 72.5.
+- **Keyword search**: `search_bgi_measures` always sent the filter
+  (`or=(name.ilike…,name_nl.ilike…,description.ilike…)`). The fake Supabase ignored it, which
+  made "green roof" return the bioswale. The fake now applies it, with tests.
+- **Test warnings**: `test_get_things_builds_params` mocked `httpx.Response` as an AsyncMock,
+  so `json()` returned an un-awaited coroutine and the result was never checked. It is a
+  MagicMock now, and the test asserts the result. One test key was lengthened to stop a key
+  length warning.
+
+### Token audience
+
+Settled in the #52 review: the custom access token hook gives OAuth tokens their own
+audience (`https://mcp.geo-insights.nl`) and role `anon`, and the server tells them apart
+from session tokens by `aud` + `role` (see "After the #52 review"). The `client_id`
+allowlist proposed here before is not needed. Dev tokens keep `aud` = `MCP_RESOURCE_URL`.
+
+## For Mathis: status and what is left
+
+Items 1–3, 8, 9 and 16–19 were answered in the #52 review (12-07); they stay here, marked,
+so the numbers in older comments still match.
+
+### Supabase (dashboard, not in code; I changed nothing there)
+1. **Done (Mathis).** OAuth 2.1 server on, authorization path `/oauth/consent` (#53).
+   Dynamic registration stays off until the hook is live; clients are registered by hand,
+   so the Inspector needs a client ID until then. Site URL moves to
+   `https://mcp.geo-insights.nl` after #53 is deployed.
+2. **Answered.** `iss` = `<SUPABASE_URL>/auth/v1`; `aud`/`role` were `authenticated`; `client_id`
+   is a claim; `app_metadata` comes through whole. Led to the hook (item 23).
+3. **Answered.** HS256, JWKS empty: `SUPABASE_JWT_SECRET` stays set (item 26).
+4. Check the enums in `mcp_server/validation.py` against the database. The values come from
+   the tool docstrings, not from the schema:
+   ```sql
+   select distinct category from bgi_measures;
+   select name from policy_profiles;
+   ```
+
+### Deploy (env and proxy; none of it applied)
+5. Variables in `deploy/mcp.env.example`: `MCP_RESOURCE_URL`, `MCP_PREMIUM_PATH`,
+   `MCP_OAUTH_ISSUER`, `MCP_JWKS_URL`, `MCP_OAUTH_AUDIENCE`, `MCP_SESSION_AUDIENCE`,
+   `MCP_RATE_LIMIT_ANONYMOUS_RPM`, `MCP_TRUST_FORWARDED_FOR` (true behind Caddy),
+   `MCP_SOURCE_TIMEOUT_SECONDS`, `MCP_TOOL_TIMEOUT_SECONDS`. Gone: `MCP_REQUIRE_AUTH`,
+   `MCP_JWT_AUDIENCE` (remove them from the server's env). `MCP_PREMIUM_GATING` now defaults to `true`.
+6. `deploy/docker-compose.yml` (the connector VPS) still defines an `mcp` service whose
+   healthcheck calls `/freshness`. Production MCP runs on the FROST VPS from `/opt/frost`, so
+   this service looks stale: remove it, or switch its healthcheck to `/health` as staging does.
+   `/freshness` is cached now, so it is cheap, but it still depends on FROST.
+7. Caddy must pass `/mcp/premium` and `/.well-known/oauth-protected-resource/mcp/premium`
+   through to the MCP container (the staging block proxies the whole host, so it does).
+
+### Product decisions
+8. **Decided: the anonymous free tier stays.** `server.json` now says "Free tools without
+   login; premium with a login." (it said "Free login required." since Phase 2). Re-publish
+   the registry listing after deploy.
+9. **Decided** with 8: nobody loses access on deploy.
+
+### Repository
+10. Run **gitleaks** over the full history. I could not download it here; CI runs it, but
+    Actions has not run on this repo yet (no runs at all, also after a re-trigger). Check the
+    org and repo Actions settings.
+11. `pytest` is in the production `requirements.txt` (pre-existing). Move it to
+    `requirements-dev.txt`?
+
+### Data
+12. **Coverage boxes** (`validation.COVERAGE`): check that no station we serve lies outside
+    them, especially the North Sea platforms and stations right on the borders with
+    Belgium and Germany.
+
+### Staging and load
+13. Set up staging from `deploy/staging/README.md`: DNS record, checkout, env, compose
+    override, Caddy block, Supabase redirect URL. Check that the FROST service in
+    `/opt/frost/docker-compose.yml` is called `frost`.
+14. Run k6 against staging (`PROFILE=smoke`, then `load`) on Linux, and decide on
+    `--workers` or a second replica from the numbers. The local numbers come from Windows
+    and are not a capacity figure.
+15. New variables in `deploy/mcp.env.example`: `MCP_SOURCE_BREAKER_*`, `MCP_CACHE_*`.
+
+### Phase 4: database and map
+16–18. **Done (Mathis, 12-07)**: audit run, migrations reviewed, changed and run on production;
+    on `main` under `deploy/supabase/`.
+19. **Answered**: `mcp_05` does not block the platform app (1,367 API tests and 354 SQL checks
+    pass with 068; production has run with it since 12-07).
+20. **Map App**: decide whether to ship it. Shipping means setting `MCP_MAP_APP_ENABLED=true`
+    and accepting PDOK as an image origin in the CSP. Look at it in a host that renders MCP Apps first.
+
+21. **Dev login** (`mcp/local-dev-login`): `MCP_DEV_AUTH_SECRET` must never be set on a
+    server. It refuses to start when the secret is set and `MCP_RESOURCE_URL` is not on
+    localhost, and dev tokens count only from loopback without proxy headers. Review
+    `mcp_server/auth.py` ("Local development login"). How to test locally:
+    `docs/MCP_LOCAL_TESTING.md`.
+
+### Round 2: local test with real data (read-only)
+22. Run the server locally against the real FROST and Supabase (`docs/MCP_LOCAL_TESTING.md`,
+    option B: FROST URL + anon key) and check:
+    - how fast `get_data_freshness` is (first call, and after the cache expires);
+    - the keyword search: "green roof" should not return unrelated measures;
+    - `data_completeness` is on the 0–100 scale;
+    - the status of sensor_community in `get_data_freshness`;
+    - `unit_display` for temperature readings.
+
+### OAuth go-live, in order (#50)
+23. **Hook** (Mathis, platform migration + dashboard setting): every token with a `client_id`
+    gets `aud` = `https://mcp.geo-insights.nl` and `role` = `anon`. It must apply to
+    refreshed tokens too.
+24. Run `tests/mcp_contract/test_oauth_hook_live.py` with a test client (variables in its
+    docstring): a refreshed token keeps aud + role, and the platform API and monitoring
+    answer 401/403 to it. Check the token endpoint path it uses
+    (`<SUPABASE_URL>/auth/v1/oauth/token`).
+25. **Before dynamic registration goes on**: the consent page shows the client name and
+    redirect host (in #53; now held by a test). Then DCR on, then the end-to-end login from
+    claude.ai against `/mcp/premium`.
+26. **Asymmetric signing keys.** With HS256, the MCP host's `SUPABASE_JWT_SECRET` can sign any
+    token, `service_role` included (the host also holds `SUPABASE_SERVICE_ROLE_KEY` for API
+    keys, so it is critical either way, but the secret also lets its holder be any user on
+    every service). Plan: create an asymmetric (ES256/RS256) signing key in Supabase, let the
+    JWKS publish it, rotate it in as the signing key, wait out the longest token lifetime,
+    then unset `SUPABASE_JWT_SECRET` here. This server already verifies through the JWKS
+    (`MCP_JWKS_URL`), so no code change; monitoring and the platform API need the same switch.
+27. Once OAuth via claude.ai works: consider `MCP_SESSION_AUDIENCE=` (empty), so `/mcp` also
+    accepts only tokens issued for it. The /auth page and `/checkout` keep using session tokens.
+
+28. **The MCP server should not hold the service_role key.** What it uses Supabase for
+    today (from the code, 8 Dec 2026):
+
+    | Use | Credential today | Kind | Where |
+    |---|---|---|---|
+    | Catalog tables (schema `bgi_catalog`): `bgi_measures`, `bgi_measure_scores`, `measure_performance`, `parameter_units`, `measure_costs`, `measure_co_benefits`, `measure_constraints`, `measure_site_requirements`, `measure_evidence`, `measure_policy_context`, `policy_profiles`, `policy_weights` | anon key | read (GET) | `catalog_tools.py` via `SupabaseReadClient` |
+    | RPCs `bgi_catalog.mcp_find_municipalities`, `bgi_catalog.mcp_context_at` | anon key | read (functions) | `catalog_tools.py` |
+    | RPC `bgi_catalog.resolve_mcp_access(p_key_hash)`: API key → organization → `api` plan | **service_role** | read (executable by service_role only) | `auth.ApiKeyResolver` |
+    | Auth Admin API `GET`/`PUT /auth/v1/admin/users/{id}`: add or remove `mcp:tools:premium` in `app_metadata.mcp_scopes` | **service_role** | **write**, the only one | `payments.py`, called from the Stripe webhook |
+    | Sensor data | none (FROST, GET only) | read | `frost_client.py` |
+
+    No usage or request logging goes to the database: `RequestLogger` writes JSON lines to
+    stdout. No other table is written.
+
+    So the catalog side already needs nothing more than anon + RLS (`mcp_05` / 068 is live).
+    Proposal for the two service_role uses:
+    - **API key lookup → a dedicated role with one grant.** A `LOGIN` Postgres role
+      (say `mcp_key_resolver`, connecting through the pooler) with `EXECUTE` on
+      `bgi_catalog.resolve_mcp_access` and nothing else: no table grants, no schema usage
+      beyond that function. That works if the function is `SECURITY DEFINER` (it wraps
+      `public.resolve_api_key` and the plan tables); it is defined in platform migration 049,
+      which is not in this repo, so check that first. Cost here: a small Postgres client (asyncpg) for that
+      one call instead of PostgREST. Not `GRANT ... TO anon`: anyone could then probe the
+      function, and the per-IP limit is the only brake.
+    - **Premium grants → off the MCP host.** Move the Stripe webhook (and the
+      `app_metadata` write) to the platform, which already owns billing and organization
+      plans, or to a Supabase Edge Function that holds the key. A smaller step that keeps
+      the webhook here: write subscriptions to a table through a `SECURITY DEFINER`
+      function granted to the same dedicated role, and let the access token hook
+      (item 23) put `mcp_scopes` into the token from that table. Then no code anywhere
+      needs to write `app_metadata`.
+    - Afterwards: unset `SUPABASE_SERVICE_ROLE_KEY` on the MCP host; with item 26 (JWKS),
+      the host then holds no secret that can act for the whole project. `/checkout` needs
+      only the Stripe key.
+
+## Test results
+
+| | pytest (tests/) | ruff | mypy |
+|---|---|---|---|
+| Baseline (main, before Phase 0) | 1786 passed | clean | clean (app/) |
+| After Phase 0 | 1815 passed, 1 xfailed | clean | clean (app/ + mcp_server/) |
+| After Phase 1 | 1976 passed, 1 xfailed | clean | clean |
+| After Phase 2 | 2064 passed | clean | clean |
+| After Phase 3 | 2089 passed, 1 skipped | clean | clean |
+| After Phase 4 | 2112 passed, 1 skipped | clean | clean |
+| After dev login | 2146 passed, 1 skipped | clean | clean |
+| After review fixes | 2159 passed, 1 skipped | clean | clean |
+| After the #52 review (rebase + login model) | 2246 passed, 4 skipped (3 live hook tests, opt-in) | clean | clean |
+| Anonymous limit 120, service_role audit | 2247 passed, 4 skipped | clean | clean |
+
+The Phase 1 xfail was `get_measure_detail`'s missing output schema. Phase 2 closed it.
+The Phase 3 skip is the unknown-session test, which does not apply to a stateless server.

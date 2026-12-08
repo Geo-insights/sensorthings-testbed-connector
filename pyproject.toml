@@ -1,6 +1,7 @@
 [tool.pytest.ini_options]
 markers = [
     "integration: requires Docker with FROST-Server + PostGIS (deselect with '-m \"not integration\"')",
+    "inprocess_only: MCP contract test that needs the fake upstreams; skipped when MCP_CONTRACT_URL is set",
 ]
 # Exclude integration tests from default runs
 addopts = "-m 'not integration'"

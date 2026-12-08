@@ -12,10 +12,13 @@ from pydantic import BaseModel, Field
 
 
 class SourceInfo(BaseModel):
-    name: str
-    station_count: int
-    datastream_count: int
+    name: str = Field(description="Source key, as in the 'source' field of readings")
+    display_name: str
+    station_count: int | None = Field(description="Stations (FROST Things); null when the source could not be counted")
+    datastream_count: int | None
     source_attribution: str
+    available: bool = Field(default=True, description="False when this source could not be queried just now")
+    error: str | None = None
 
 
 class SourcesResult(BaseModel):
@@ -45,6 +48,7 @@ class Reading(BaseModel):
     parameter: str
     value: float | int | str | None = None
     unit: str
+    unit_display: str = Field(default="", description="The unit as people write it (°C, µg/m³): use this when showing a value; unit is the formal UCUM code (Cel, ug/m3)")
     timestamp: str | None = None
     station_name: str
     lat: float | None = None
@@ -57,6 +61,9 @@ class Reading(BaseModel):
 class ReadingsResult(BaseModel):
     readings: list[Reading]
     count: int
+    center_lat: float | None = Field(default=None, description="The requested point")
+    center_lon: float | None = Field(default=None, description="The requested point")
+    radius_km: float | None = Field(default=None, description="The requested radius")
     truncated: bool = Field(
         default=False,
         description="More datastreams lie in the radius than one query can scan; "
@@ -72,7 +79,8 @@ class FreshnessEntry(BaseModel):
     source_attribution: str
     latest_observation: str | None = None
     age_seconds: int | None = None
-    status: str = Field(description="One of: fresh (<1h), stale (<24h), offline (>24h), no_data, unreachable")
+    status: str = Field(description="One of: fresh (latest reading <1h old), stale (<24h), offline (nothing in "
+                                    "the last 24h), no_data (no stations), unreachable (query failed or timed out)")
     error: str | None = None
 
 
@@ -87,6 +95,7 @@ class HistoryReading(BaseModel):
     timestamp: str
     value: float | int | str | None = None
     unit: str
+    unit_display: str = Field(default="", description="The unit as people write it (°C, µg/m³): use this when showing a value; unit is the formal UCUM code (Cel, ug/m3)")
 
 
 class StationHistory(BaseModel):
