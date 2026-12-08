@@ -13,8 +13,9 @@ For every HTTP request there it:
 2. rate-limits per organization, else per user, else per client IP (429 + Retry-After);
    a caller without a login gets the stricter anonymous limit,
 3. answers 503 when a login could not be checked, and 401 when credentials are present
-   but invalid or expired (both endpoints), when there is no login on the premium
-   endpoint, or for a session token there (not issued for this server). Only the premium
+   but invalid or expired (both endpoints, Supabase session tokens included: they are
+   not issued for this server, #54), or when there is no login on the premium
+   endpoint. Only the premium
    endpoint's 401 points at protected resource metadata (RFC 9728),
 4. leaves the caller and client IP in the ASGI scope's state, where tool handlers read
    them (``caller_from_request``) for tier checks and the request log, and hands premium
@@ -246,9 +247,10 @@ class McpAccessMiddleware:
             client = scope.get("client")
             if not is_local_request(str(client[0]) if client else None, headers):
                 caller = INVALID
-        if premium and caller.auth_method == "session":
+        if caller.auth_method == "session":
             # A Supabase session token was issued for the platform, not for this server
-            # (MCP spec: tokens must be issued for the resource they are used at).
+            # (MCP spec: tokens must be issued for the resource they are used at). The
+            # Authenticator already refuses one; this stays as a second lock.
             caller = INVALID
 
         bucket = caller.rate_limit_key or f"ip:{ip}"

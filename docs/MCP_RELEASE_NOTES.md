@@ -12,6 +12,46 @@ under "After the #52 review", which change the login model of Phase 1.
 | `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
 | `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
 
+## #54: the MCP server as its own OAuth server (stacked on #52)
+
+Why: Supabase's Auth API accepts tokens of Supabase's OAuth server (`GET /auth/v1/user` gave
+200 with a hook-shaped token on 2026-12-08), so a client the user clicked Allow for could
+change their password. Hook 069 changes `aud` and `role`, not that. Design: issue #54,
+`docs/designs/mcp-oauth-server.md`.
+
+- **Authorization server here** (`mcp_server/oauth_server.py`, on the mcp SDK's
+  `mcp.server.auth`): `/.well-known/oauth-authorization-server`, `/authorize`, `/token`,
+  `/register` (open dynamic registration, 10 per IP per hour, 5000 clients at most),
+  `/revoke`. PKCE S256 required. Issuer: the origin of `MCP_RESOURCE_URL`; the premium
+  endpoint's metadata now says `authorization_servers = ["https://mcp.geo-insights.nl/"]`.
+- **Consent** (`/oauth/consent?request=...`): the user signs in with supabase-js on the page
+  as before; Allow/Deny is a POST to `/oauth/consent/decision` with the Supabase session
+  token in the header. That token is checked and dropped; the client never sees it.
+- **Tokens** are random strings (`gimcp_at_...`, `gimcp_rt_...`), stored as SHA-256 in SQLite
+  (`MCP_OAUTH_DB`, default `/app/data/oauth.sqlite3`). Access 1 h, refresh 30 days with
+  rotation; a code or refresh token used twice ends the whole grant, as does `/revoke`.
+- **Premium per request**: our tokens carry no app_metadata, so `app_metadata.mcp_scopes`
+  is read through the Admin API (service role key), cached 60 s. Lookup down: free tools
+  work, premium tools answer `auth_unavailable` (retry). Deleted user: token invalid,
+  grant revoked. A scope the client asks for is a label, never premium.
+- **Supabase tokens are no login on /mcp or /mcp/premium any more**: neither session
+  tokens nor tokens of Supabase's OAuth server. Session tokens are still checked for the
+  consent decision and `/checkout`. `MCP_OAUTH_AUDIENCE` is gone. The /auth page no longer
+  shows a token to copy; it says to add the premium URL as a connector.
+- **Checked locally** with the mcp SDK's own OAuth client against the server under uvicorn
+  (Supabase simulated with a local HS256 secret): discovery from the 401, registration,
+  authorize with `resource`, consent, token, 12 tools on /mcp/premium, refresh rotation,
+  replay revocation, a session token refused. Not yet with claude.ai or a real Supabase
+  login: that needs the deploy.
+- **Deploy** (production compose lives in `/opt/frost`, not in this repo): add
+  `volumes: [mcp_data:/app/data]` to the `mcp` service and `mcp_data:` under `volumes:`;
+  add `MCP_OAUTH_DB=/app/data/oauth.sqlite3`, remove `MCP_OAUTH_AUDIENCE` from `mcp.env`.
+  `SUPABASE_SERVICE_ROLE_KEY` must be set (premium lookup). Caddy must pass the whole host
+  (the new paths above included). After claude.ai works end to end: turn off Supabase's
+  OAuth server in the dashboard; hook 069 can go later.
+- **Known**: mcp SDK 2.3.0's `/revoke` wants a `client_secret` form field even for public
+  clients (an empty one is fine). CIMD (client ID metadata documents) is not offered yet.
+
 ## After the #52 review (8 Dec 2026)
 
 Mathis's review and the decisions taken with it change the login model. This section
@@ -38,7 +78,7 @@ replaces Phase 1's "`/mcp` requires a login" and the "Token audience" section be
 
   Protected resource metadata exists only for the premium endpoint
   (`resource` = `https://mcp.geo-insights.nl/mcp/premium`, `authorization_servers` =
-  `[<SUPABASE_URL>/auth/v1]`). The bare `/.well-known/oauth-protected-resource` and the
+  `[<SUPABASE_URL>/auth/v1]`; since #54 this server itself). The bare `/.well-known/oauth-protected-resource` and the
   `/mcp` form are 404, so nothing sends a `/mcp` client into a login. `MCP_REQUIRE_AUTH` is gone.
 - **Anonymous rate limit: 120 per minute per IP** (`MCP_RATE_LIMIT_ANONYMOUS_RPM`; staging 60).
   First set to 30, then raised: government users sit behind shared office IPs, so one IP
@@ -46,7 +86,7 @@ replaces Phase 1's "`/mcp` requires a login" and the "Token audience" section be
   applies on its own; `MCP_RATE_LIMIT_RPM` is the fallback when it is 0 and still turns
   all limits off at 0. Logins are limited per user or organization (500), not per IP. If a
   municipality still hits 120, the answer is an organization API key, not a higher IP limit.
-- **Token kinds** (`mcp_server/auth.py`, `JwtVerifier._kind`). `aud` and `role` must belong together:
+- **Token kinds** (superseded by #54, above: Supabase tokens are no login on the MCP endpoints). `aud` and `role` must belong together:
   - `aud` = `MCP_OAUTH_AUDIENCE` (`https://mcp.geo-insights.nl`), `role: anon` and a
     `client_id` claim: an OAuth token, as the access token hook shapes it.
   - `aud` in `MCP_SESSION_AUDIENCE` (`authenticated`) with `role: authenticated`: a session token.
@@ -66,7 +106,7 @@ replaces Phase 1's "`/mcp` requires a login" and the "Token audience" section be
   examples say to treat the host and its env as critical. See item 26 for the plan.
 - **Consent page**: a test now holds that the consent view shows the client name and the
   redirect host (and full URI) before the Allow button.
-- **Hook tests that need the real project**: `tests/mcp_contract/test_oauth_hook_live.py`,
+- **Hook tests that need the real project** (removed with #54): `tests/mcp_contract/test_oauth_hook_live.py`,
   skipped unless its `MCP_LIVE_*` variables are set (not run by me). It checks that a
   refreshed OAuth token still has `aud` = `https://mcp.geo-insights.nl` and `role: anon`, and
   that the platform API and monitoring refuse a hook-issued token.
@@ -261,10 +301,10 @@ so the numbers in older comments still match.
 
 ### Deploy (env and proxy; none of it applied)
 5. Variables in `deploy/mcp.env.example`: `MCP_RESOURCE_URL`, `MCP_PREMIUM_PATH`,
-   `MCP_OAUTH_ISSUER`, `MCP_JWKS_URL`, `MCP_OAUTH_AUDIENCE`, `MCP_SESSION_AUDIENCE`,
+   `MCP_OAUTH_ISSUER`, `MCP_JWKS_URL`, `MCP_OAUTH_DB` (#54), `MCP_SESSION_AUDIENCE`,
    `MCP_RATE_LIMIT_ANONYMOUS_RPM`, `MCP_TRUST_FORWARDED_FOR` (true behind Caddy),
    `MCP_SOURCE_TIMEOUT_SECONDS`, `MCP_TOOL_TIMEOUT_SECONDS`. Gone: `MCP_REQUIRE_AUTH`,
-   `MCP_JWT_AUDIENCE` (remove them from the server's env). `MCP_PREMIUM_GATING` now defaults to `true`.
+   `MCP_JWT_AUDIENCE`, `MCP_OAUTH_AUDIENCE` (remove them from the server's env). `MCP_PREMIUM_GATING` now defaults to `true`.
 6. `deploy/docker-compose.yml` (the connector VPS) still defines an `mcp` service whose
    healthcheck calls `/freshness`. Production MCP runs on the FROST VPS from `/opt/frost`, so
    this service looks stale: remove it, or switch its healthcheck to `/health` as staging does.

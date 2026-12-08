@@ -72,6 +72,8 @@ def install_fakes() -> tuple[mcp_fakes.FakeUpstream, mcp_fakes.FakeUpstream]:
     from mcp_server import server
     from mcp_server.auth import ApiKeyResolver, JwtVerifier
     from mcp_server.frost_client import FrostReadClient
+    from mcp_server.oauth_server import GeoInsightsOAuthProvider, OAuthTokenVerifier, UserScopeLookup
+    from mcp_server.oauth_store import OAuthStore
     from mcp_server.supabase_client import SupabaseReadClient
 
     frost, supabase = mcp_fakes.make_frost(), mcp_fakes.make_supabase()
@@ -84,6 +86,11 @@ def install_fakes() -> tuple[mcp_fakes.FakeUpstream, mcp_fakes.FakeUpstream]:
                                        transport=supabase.transport())
     server._key_resolver = ApiKeyResolver(mcp_fakes.SUPABASE_URL, "service-role-test",
                                           transport=supabase.transport())
+    server._oauth_provider = GeoInsightsOAuthProvider(
+        OAuthStore(":memory:"), issuer=server.settings.oauth_issuer,
+        resources={server.settings.premium_url, server.settings.resource_url})
+    server._oauth_verifier = OAuthTokenVerifier(server._oauth_provider, UserScopeLookup(
+        mcp_fakes.SUPABASE_URL, "service-role-test", transport=supabase.transport()))
     return frost, supabase
 
 
@@ -116,8 +123,8 @@ def mcp_target() -> Iterator[Target]:
     try:
         yield Target(
             url=f"http://127.0.0.1:{port}/mcp",
-            headers={"Authorization": f"Bearer {mcp_fakes.issue_token('user-free')}"},
-            premium_headers={"Authorization": f"Bearer {mcp_fakes.issue_token('user-premium', premium=True)}"},
+            headers={"Authorization": f"Bearer {mcp_fakes.oauth_token(mcp_fakes.FREE_USER)}"},
+            premium_headers={"Authorization": f"Bearer {mcp_fakes.oauth_token(mcp_fakes.PREMIUM_USER)}"},
             frost=frost,
             supabase=supabase,
         )

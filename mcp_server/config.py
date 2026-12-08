@@ -81,17 +81,15 @@ class McpSettings:
     supabase_project_url: str = os.getenv(
         "SUPABASE_URL", "https://upjxsqjnrnamsexrlkqx.supabase.co"
     )
-    # Token issuer (the "iss" claim) and authorization server. Empty: Supabase Auth of
-    # SUPABASE_URL, i.e. <SUPABASE_URL>/auth/v1.
+    # This server is its own OAuth 2.1 authorization server (#54): the issuer in its
+    # metadata. Empty: the origin of MCP_RESOURCE_URL (https://mcp.geo-insights.nl).
     oauth_issuer_env: str = os.getenv("MCP_OAUTH_ISSUER", "")
+    # Its store: clients, grants, codes and tokens (as hashes). On the mcp_data volume.
+    oauth_db_path: str = os.getenv("MCP_OAUTH_DB", "/app/data/oauth.sqlite3")
     jwks_url_env: str = os.getenv("MCP_JWKS_URL", "")
-    # "aud" of OAuth access tokens. Supabase's custom access token hook gives every token
-    # with a client_id this audience and role "anon", so the platform API and monitoring
-    # (which check aud = "authenticated") refuse them. Accepted on both endpoints.
-    oauth_audience: str = os.getenv("MCP_OAUTH_AUDIENCE", "https://mcp.geo-insights.nl")
-    # "aud" values of ordinary Supabase session tokens (from /auth), comma-separated.
-    # Accepted on /mcp only, never on the premium endpoint: they were not issued for this
-    # server. Empty turns them off, which is the plan once OAuth via claude.ai works.
+    # "aud" values of Supabase session tokens, comma-separated. Accepted only by the web
+    # pages that act for a signed-in user (the consent decision, /checkout), never as a
+    # login on the MCP endpoints.
     session_audiences_env: str = os.getenv("MCP_SESSION_AUDIENCE", "authenticated")
     # Legacy symmetric signing secret. Empty: only asymmetric keys from the JWKS.
     # Whoever holds it can sign ANY token of the project, service_role included, so while
@@ -128,11 +126,18 @@ class McpSettings:
 
     @property
     def oauth_issuer(self) -> str:
-        return (self.oauth_issuer_env or f"{self.supabase_project_url.rstrip('/')}/auth/v1").rstrip("/")
+        """This server as authorization server."""
+        u = urlparse(self.resource_url)
+        return (self.oauth_issuer_env or f"{u.scheme}://{u.netloc}").rstrip("/")
+
+    @property
+    def supabase_issuer(self) -> str:
+        """Supabase Auth: the "iss" of session tokens."""
+        return f"{self.supabase_project_url.rstrip('/')}/auth/v1"
 
     @property
     def jwks_url(self) -> str:
-        return self.jwks_url_env or f"{self.oauth_issuer}/.well-known/jwks.json"
+        return self.jwks_url_env or f"{self.supabase_issuer}/.well-known/jwks.json"
 
     @property
     def session_audiences(self) -> list[str]:

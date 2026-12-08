@@ -2,16 +2,15 @@
 
 protects: /mcp serves anonymous callers (free tools) and refuses only credentials that
           are present and wrong (401, no metadata); the premium endpoint always needs a
-          login (401 + WWW-Authenticate pointing at its metadata) and refuses session
-          tokens; OAuth tokens shaped by the access token hook (aud = this server, role
-          anon, client_id) work on both; token checks (signature, exp, iss, aud, kid,
-          alg, role); API keys; free vs premium tools; premium_required points at the
-          premium endpoint; mcp:tools:premium only from app_metadata; no token passthrough
+          login (401 + WWW-Authenticate pointing at its metadata); access tokens of this
+          server's own OAuth server (#54) work on both; Supabase tokens (session, or shaped
+          by hook 069) work on neither; API keys; free vs premium tools; premium_required
+          points at the premium endpoint; mcp:tools:premium only from the account's
+          app_metadata (Admin API), never from a requested scope; no token passthrough
 fails_when: a forged caller reaches a tool, an anonymous caller gets a 401 on /mcp, a
-            session token works on the premium endpoint, a client-requested scope or
-            user_metadata grants premium, a client token leaks upstream
-no_claim: Supabase's own OAuth server and its hook (authorize/token/registration, what a
-          refreshed token carries): see tests/mcp_contract/test_oauth_hook_live.py
+            Supabase token is a login, a client-requested scope grants premium, a client
+            token leaks upstream
+no_claim: the authorize/consent/token flow itself: see tests/test_mcp_oauth_server.py
 """
 
 from __future__ import annotations
@@ -107,22 +106,31 @@ async def test_premium_protected_resource_metadata(mcp_target: Target) -> None:
     assert resp.status_code == 200
     meta = resp.json()
     assert meta["resource"] == settings.premium_url
-    assert meta["authorization_servers"] == [settings.oauth_issuer]
-    assert meta["authorization_servers"][0].endswith("/auth/v1")
+    # This server is its own authorization server; the trailing slash is how the SDK's
+    # metadata writes the issuer, and the two must be identical (RFC 8414 3.3).
+    assert meta["authorization_servers"] == [settings.oauth_issuer.rstrip("/") + "/"]
+    async with httpx.AsyncClient() as http:
+        as_meta = (await http.get(_base(mcp_target) + "/.well-known/oauth-authorization-server")).json()
+    assert as_meta["issuer"] == meta["authorization_servers"][0]
+    assert as_meta["registration_endpoint"].endswith("/register")
     assert set(meta["scopes_supported"]) == {"mcp:tools:free", "mcp:tools:premium"}
     assert meta["bearer_methods_supported"] == ["header"]
 
 
-async def test_session_tokens_work_on_mcp_but_not_on_the_premium_endpoint(mcp_target: Target) -> None:
-    session = {"Authorization": f"Bearer {mcp_fakes.issue_token('user-premium', premium=True)}"}
-    assert (await _post(mcp_target, session)).status_code == 200
-    resp = await _post(mcp_target, session, premium=True)
+@pytest.mark.parametrize("premium", ENDPOINTS)
+@pytest.mark.parametrize("token", [
+    pytest.param(lambda: mcp_fakes.issue_token("user-premium", premium=True), id="session"),
+    pytest.param(lambda: mcp_fakes.issue_token("user-premium", premium=True, oauth=True), id="supabase-oauth"),
+])
+async def test_supabase_tokens_are_no_login(mcp_target: Target, token: Any, premium: bool) -> None:
+    """They open the whole Supabase account; this server issues its own tokens (#54)."""
+    resp = await _post(mcp_target, {"Authorization": f"Bearer {token()}"}, premium=premium)
     assert resp.status_code == 401
     assert 'error="invalid_token"' in resp.headers["www-authenticate"]
 
 
-async def test_oauth_tokens_work_on_both_endpoints(mcp_target: Target) -> None:
-    oauth = {"Authorization": f"Bearer {mcp_fakes.issue_token('user-premium', premium=True, oauth=True)}"}
+async def test_our_tokens_work_on_both_endpoints(mcp_target: Target) -> None:
+    oauth = {"Authorization": f"Bearer {mcp_fakes.oauth_token(mcp_fakes.PREMIUM_USER)}"}
     assert (await _post(mcp_target, oauth)).status_code == 200
     assert (await _post(mcp_target, oauth, premium=True)).status_code == 200
     premium_target = Target(url=_premium_url(mcp_target))
@@ -131,26 +139,19 @@ async def test_oauth_tokens_work_on_both_endpoints(mcp_target: Target) -> None:
     assert not result.is_error
 
 
-async def test_free_oauth_account_logs_in_on_the_premium_endpoint_but_stays_free(mcp_target: Target) -> None:
-    oauth = {"Authorization": f"Bearer {mcp_fakes.issue_token('user-free', oauth=True)}"}
-    async with Target(url=_premium_url(mcp_target)).client(headers=oauth) as client:
+async def test_free_account_logs_in_on_the_premium_endpoint_but_stays_free(mcp_target: Target) -> None:
+    """Also when the client asked for the premium scope: scopes are labels, the account decides."""
+    token = mcp_fakes.oauth_token(mcp_fakes.FREE_USER, scopes=["mcp:tools:free", "mcp:tools:premium"])
+    async with Target(url=_premium_url(mcp_target)).client(headers={"Authorization": f"Bearer {token}"}) as client:
         free = await client.call_tool("get_parameters", {})
         ranked = await client.call_tool("rank_measures", {"gemeente_code": "GM0599"})
     assert not free.is_error
     assert error_body(ranked)["error"] == "premium_required"
 
 
-@pytest.mark.parametrize("claims", [
-    pytest.param({"scope": "openid mcp:tools:premium"}, id="scope-claim"),
-    pytest.param({"scp": ["mcp:tools:premium"]}, id="scp-claim"),
-    pytest.param({"user_metadata": {"mcp_scopes": ["mcp:tools:premium"]}}, id="user-metadata"),
-])
-async def test_premium_never_comes_from_a_requested_scope(mcp_target: Target, claims: dict[str, Any]) -> None:
-    """mcp:tools:premium comes from app_metadata only (users and clients cannot write it)."""
-    token = mcp_fakes.issue_token("user-free", oauth=True, **claims)
-    async with Target(url=_premium_url(mcp_target)).client(headers={"Authorization": f"Bearer {token}"}) as client:
-        result = await client.call_tool("rank_measures", {"gemeente_code": "GM0599"})
-    assert error_body(result)["error"] == "premium_required"
+async def test_a_deleted_account_loses_its_token(mcp_target: Target) -> None:
+    oauth = {"Authorization": f"Bearer {mcp_fakes.oauth_token(mcp_fakes.GONE_USER)}"}
+    assert (await _post(mcp_target, oauth, premium=True)).status_code == 401
 
 
 def _forged(**overrides: Any) -> str:
@@ -160,13 +161,10 @@ def _forged(**overrides: Any) -> str:
 @pytest.mark.parametrize("premium", ENDPOINTS)
 @pytest.mark.parametrize("token", [
     pytest.param(lambda: _forged(exp_delta=-3600), id="expired"),
-    pytest.param(lambda: _forged(oauth=True, exp_delta=-3600), id="expired-oauth"),
+    pytest.param(lambda: "gimcp_at_" + "x" * 43, id="unknown-our-token"),
     pytest.param(lambda: _forged(audience="someone-else"), id="wrong-audience"),
     pytest.param(lambda: _forged(issuer="https://evil.example/auth/v1"), id="wrong-issuer"),
     pytest.param(lambda: _forged(kid="unknown-kid"), id="unknown-kid"),
-    # aud and role must belong together: what the hook makes, or an ordinary session.
-    pytest.param(lambda: _forged(oauth=True, role="authenticated"), id="oauth-aud-role-authenticated"),
-    pytest.param(lambda: _forged(audience=mcp_fakes.OAUTH_AUDIENCE, role="anon"), id="oauth-aud-no-client-id"),
     pytest.param(lambda: _forged(role="anon"), id="session-aud-role-anon"),
     pytest.param(lambda: _forged(role="service_role"), id="service-role"),
     pytest.param(lambda: jwt.encode({"sub": "x", "aud": "authenticated", "iss": mcp_fakes.ISSUER,

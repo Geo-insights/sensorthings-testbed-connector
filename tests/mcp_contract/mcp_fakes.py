@@ -49,7 +49,27 @@ _KEY_ROWS = {
 }
 
 
-OAUTH_AUDIENCE = "https://mcp.geo-insights.nl"  # what the access token hook sets
+OAUTH_AUDIENCE = "https://mcp.geo-insights.nl"  # what Supabase's hook 069 set (no login here since #54)
+
+# Supabase users as the Admin API knows them: the premium lookup of our OAuth tokens.
+FREE_USER = "00000000-0000-4000-8000-00000000f4ee"
+PREMIUM_USER = "00000000-0000-4000-8000-0000000094e1"
+GONE_USER = "00000000-0000-4000-8000-000000000909"
+_USERS = {FREE_USER: ["mcp:tools:free"], PREMIUM_USER: ["mcp:tools:free", "mcp:tools:premium"]}
+
+
+def oauth_token(sub: str = FREE_USER, *, scopes: list[str] | None = None, client_id: str = "test-client") -> str:
+    """An access token of the server's own OAuth server, as /token would give one after the
+    user allowed ``client_id``. ``scopes`` is what the client asked for: a label, never premium."""
+    import secrets
+
+    from mcp_server import server
+
+    provider = server._get_oauth_provider()
+    grant_id = secrets.token_urlsafe(8)
+    provider.store.add_grant(grant_id, client_id, sub)
+    token = provider._issue(client_id, grant_id, sub, scopes or ["mcp:tools:free"], server.settings.premium_url)
+    return token.access_token
 
 
 def issue_token(sub: str = "user-free", *, premium: bool = False, exp_delta: int = 3600,
@@ -296,6 +316,11 @@ def _supabase_handler(request: httpx.Request) -> httpx.Response:
     url = urlparse(str(request.url))
     if url.path == urlparse(JWKS_URL).path:
         return httpx.Response(200, json={"keys": [_PUBLIC_JWK]})
+    if url.path.startswith("/auth/v1/admin/users/"):
+        user_id = url.path.rsplit("/", 1)[-1]
+        if user_id not in _USERS:
+            return httpx.Response(404, json={"code": 404, "msg": "User not found"})
+        return httpx.Response(200, json={"id": user_id, "app_metadata": {"mcp_scopes": _USERS[user_id]}})
     path = url.path.split("/rest/v1/", 1)[-1]
     params = {k: v[0] for k, v in parse_qs(url.query).items()}
 

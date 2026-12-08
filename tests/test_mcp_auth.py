@@ -1,7 +1,8 @@
 """Tests for MCP server auth: access-token checks, scopes, the authenticator.
 
 protects: JwtVerifier (JWKS keys, rotation, outage, HS256 legacy secret; exp, iss, aud,
-          sub required), scope extraction, require_scope errors, Authenticator precedence
+          sub required), scope extraction, require_scope errors, Authenticator precedence,
+          Supabase session tokens refused on the MCP endpoints (#54)
 fails_when: a forged, expired or foreign token is accepted, a valid one is refused, an
             unreachable JWKS reads as "invalid" (it must read as "unavailable"), unknown
             scopes from app_metadata are trusted
@@ -201,16 +202,39 @@ class _Keys:
         return self.result
 
 
+class _OurTokens:
+    """Stands in for OAuthTokenVerifier: tokens starting with "ours_" are this server's."""
+
+    def __init__(self, result: AuthContext) -> None:
+        self.result = result
+
+    def is_ours(self, token: str) -> bool:
+        return token.startswith("ours_")
+
+    async def verify(self, token: str) -> AuthContext:
+        return self.result
+
+
 @pytest.mark.asyncio
 async def test_authenticator_precedence(jwks: Jwks) -> None:
     org = AuthContext(authenticated=True, org_id="o1", auth_method="api_key", failure=None)
-    keys = _Keys(org)
-    auth = Authenticator(_verifier(jwks), keys)  # type: ignore[arg-type]
-    assert await auth.authenticate({"x-api-key": "gi_k", "authorization": f"Bearer {_rs(_claims())}"}) is org
-    assert (await auth.authenticate({"authorization": f"Bearer {_rs(_claims())}"})).user_id == "user-1"
+    user = AuthContext(authenticated=True, user_id="user-1", auth_method="oauth", failure=None)
+    auth = Authenticator(_verifier(jwks), _Keys(org), _OurTokens(user))  # type: ignore[arg-type]
+    assert await auth.authenticate({"x-api-key": "gi_k", "authorization": "Bearer ours_1"}) is org
+    assert await auth.authenticate({"authorization": "Bearer ours_1"}) is user
     assert (await auth.authenticate({"authorization": "Basic abc"})).failure == FAIL_INVALID
     assert (await auth.authenticate({})).failure == FAIL_MISSING
     assert await auth.authenticate(None) is ANONYMOUS
+
+
+@pytest.mark.asyncio
+async def test_a_supabase_session_token_is_no_login_on_the_mcp_endpoints(jwks: Jwks) -> None:
+    """It opens the whole account (password included), so the MCP server never takes one."""
+    user = AuthContext(authenticated=True, user_id="user-1", auth_method="oauth", failure=None)
+    auth = Authenticator(_verifier(jwks), _Keys(ANONYMOUS), _OurTokens(user))  # type: ignore[arg-type]
+    session = _rs(_claims())
+    assert (await auth.jwt.verify(session)).auth_method == "session"  # valid as such
+    assert await auth.authenticate({"authorization": f"Bearer {session}"}) == INVALID
 
 
 # -- AuthContext --------------------------------------------------------------
@@ -249,60 +273,42 @@ def test_require_scope_when_the_login_could_not_be_checked() -> None:
     assert body["error"] == "auth_unavailable" and body["retryable"] is True
 
 
-# -- Token kinds: OAuth (shaped by the access token hook) and session -------------------
+# -- Session tokens and what is not one -----------------------------------------------
 #
-# Supabase's custom access token hook gives every token with a client_id aud = this
-# server and role anon (#52 review, 2026-12-07). Ordinary session tokens keep
-# aud/role "authenticated". aud and role must belong together.
+# JwtVerifier takes Supabase session tokens only (aud and role "authenticated"). Tokens of
+# Supabase's own OAuth server (shaped by hook 069: aud = this server, role anon) were a
+# login here until #54; they are not any more.
 
 MCP_AUD = "https://mcp.geo-insights.nl"
 
 
-def _oauth_claims(**overrides: Any) -> dict[str, Any]:
+def _supabase_oauth_claims(**overrides: Any) -> dict[str, Any]:
     return _claims(**{"aud": MCP_AUD, "role": "anon", "client_id": "claude-ai", **overrides})
-
-
-def _kind_verifier(jwks: Jwks, *, sessions: list[str] | None = None) -> JwtVerifier:
-    return JwtVerifier(issuer=ISSUER, jwks_url=JWKS_URL,
-                       audiences=["authenticated"] if sessions is None else sessions,
-                       oauth_audience=MCP_AUD, hs256_secret="", transport=jwks.transport(), clock=Clock())
-
-
-@pytest.mark.asyncio
-async def test_a_hook_shaped_token_is_an_oauth_login(jwks: Jwks) -> None:
-    ctx = await _kind_verifier(jwks).verify(_rs(_oauth_claims(
-        app_metadata={"mcp_scopes": [SCOPE_FREE, SCOPE_PREMIUM]})))
-    assert ctx.authenticated and ctx.auth_method == "oauth"
-    assert ctx.user_id == "user-1" and ctx.client_id == "claude-ai" and ctx.role == "anon"
-    assert ctx.has_scope(SCOPE_PREMIUM)
 
 
 @pytest.mark.asyncio
 async def test_an_ordinary_supabase_token_is_a_session_login(jwks: Jwks) -> None:
-    ctx = await _kind_verifier(jwks).verify(_rs(_claims()))
-    assert ctx.authenticated and ctx.auth_method == "session"
+    ctx = await _verifier(jwks).verify(_rs(_claims()))
+    assert ctx.authenticated and ctx.auth_method == "session" and ctx.user_id == "user-1"
 
 
 @pytest.mark.parametrize("claims", [
-    pytest.param(_oauth_claims(role="authenticated"), id="our-aud-role-authenticated"),
-    pytest.param(_oauth_claims(role="service_role"), id="our-aud-service-role"),
-    pytest.param(_oauth_claims(client_id=None), id="our-aud-no-client-id"),
-    pytest.param(_oauth_claims(client_id=""), id="our-aud-empty-client-id"),
+    pytest.param(_supabase_oauth_claims(), id="supabase-oauth-token"),
+    pytest.param(_supabase_oauth_claims(role="authenticated"), id="mcp-aud-role-authenticated"),
     pytest.param(_claims(role="anon"), id="session-aud-role-anon"),
     pytest.param(_claims(role="service_role"), id="session-aud-service-role"),
     pytest.param(_claims(role=None), id="session-aud-no-role"),
 ])
 @pytest.mark.asyncio
-async def test_aud_and_role_must_belong_together(jwks: Jwks, claims: dict[str, Any]) -> None:
-    assert await _kind_verifier(jwks).verify(_rs(claims)) == INVALID
+async def test_only_session_tokens_pass(jwks: Jwks, claims: dict[str, Any]) -> None:
+    assert await _verifier(jwks).verify(_rs(claims)) == INVALID
 
 
 @pytest.mark.asyncio
 async def test_session_tokens_can_be_switched_off(jwks: Jwks) -> None:
-    """MCP_SESSION_AUDIENCE="" (the plan once OAuth via claude.ai works) leaves OAuth only."""
-    v = _kind_verifier(jwks, sessions=[])
+    v = JwtVerifier(issuer=ISSUER, jwks_url=JWKS_URL, audiences=[], hs256_secret="",
+                    transport=jwks.transport(), clock=Clock())
     assert await v.verify(_rs(_claims())) == INVALID
-    assert (await v.verify(_rs(_oauth_claims()))).auth_method == "oauth"
 
 
 @pytest.mark.parametrize("extra", [
@@ -314,10 +320,18 @@ async def test_session_tokens_can_be_switched_off(jwks: Jwks) -> None:
 ])
 @pytest.mark.asyncio
 async def test_premium_comes_only_from_app_metadata(jwks: Jwks, extra: dict[str, Any]) -> None:
-    """A scope the OAuth client asked for, or user_metadata (the user can write it), is no premium."""
-    ctx = await _kind_verifier(jwks).verify(_rs(_oauth_claims(**extra)))
+    """A scope claim, or user_metadata (the user can write it), is no premium."""
+    ctx = await _verifier(jwks).verify(_rs(_claims(**extra)))
     assert ctx.authenticated
     assert ctx.scopes == frozenset({SCOPE_FREE})
+
+
+def test_premium_unknown_says_retry() -> None:
+    """A valid OAuth login whose premium could not be looked up: retry, not "buy"."""
+    with pytest.raises(ToolError) as exc:
+        require_scope(AuthContext(authenticated=True, user_id="u", scopes=frozenset({SCOPE_FREE}),
+                                  auth_method="oauth", failure=None, entitlement_unknown=True), SCOPE_PREMIUM)
+    assert json.loads(str(exc.value))["error"] == "auth_unavailable"
 
 
 def test_premium_required_points_at_the_premium_endpoint() -> None:
