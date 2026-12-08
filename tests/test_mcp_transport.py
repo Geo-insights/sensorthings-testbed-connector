@@ -31,7 +31,7 @@ OAUTH = {"Authorization": "Bearer oauth"}
 
 
 class _StubAuthenticator:
-    """'Bearer good' is a session token, 'Bearer oauth' an OAuth token; anything else is invalid."""
+    """'Bearer good' and 'Bearer oauth' are our OAuth tokens (two users); anything else is invalid."""
 
     async def authenticate(self, headers):  # type: ignore[no-untyped-def]
         value = headers.get("authorization", "")
@@ -39,7 +39,7 @@ class _StubAuthenticator:
             return AuthContext()
         if value == "Bearer good":
             return AuthContext(authenticated=True, user_id="u1", scopes=frozenset({SCOPE_FREE}),
-                               auth_method="session", failure=None)
+                               auth_method="oauth", failure=None)
         if value == "Bearer oauth":
             return AuthContext(authenticated=True, user_id="u2", role="anon", client_id="c1",
                                scopes=frozenset({SCOPE_FREE}), auth_method="oauth", failure=None)
@@ -65,7 +65,7 @@ def test_oauth_metadata_is_advertised_for_the_premium_endpoint_only(client: Test
     assert resp.status_code == 200
     body = resp.json()
     assert body["resource"] == "https://mcp.geo-insights.nl/mcp/premium"
-    assert body["authorization_servers"] == ["https://upjxsqjnrnamsexrlkqx.supabase.co/auth/v1"]
+    assert body["authorization_servers"] == ["https://mcp.geo-insights.nl/"]  # this server (#54)
     assert client.get("/.well-known/oauth-protected-resource").status_code == 404
     assert client.get("/.well-known/oauth-protected-resource/mcp").status_code == 404
 

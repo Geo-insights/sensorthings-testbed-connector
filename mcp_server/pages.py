@@ -128,16 +128,12 @@ async def auth_page(request: Request) -> HTMLResponse:
                 <p id="user-scopes"></p>
             </div>
             <div class="card">
-                <h2>Your Access Token (JWT)</h2>
-                <p>Use this token to authenticate MCP tool calls. Add it as a Bearer token in your MCP client configuration.</p>
-                <div class="token-box" id="jwt-token"></div>
-                <button class="btn btn-secondary" onclick="copyToken()">Copy Token</button>
-                <span id="copy-confirm" class="hidden" style="color:#34d399;margin-left:0.5rem">Copied!</span>
-            </div>
-            <div class="card">
-                <h2>MCP Client Configuration</h2>
-                <p>Add this to your Claude Desktop / Cursor config:</p>
-                <div class="token-box" id="mcp-config"></div>
+                <h2>Connect your MCP client</h2>
+                <p>Add this address as a connector (custom MCP server) in Claude, ChatGPT, Cursor or
+                    another MCP client. The client opens a Geo-Insights sign-in page; sign in with this
+                    account and click Allow. You never copy a token.</p>
+                <div class="token-box">https://mcp.geo-insights.nl/mcp/premium</div>
+                <p>The free tools also work without an account at https://mcp.geo-insights.nl/mcp.</p>
             </div>
             <button class="btn btn-secondary" onclick="signOut()" style="margin-top:1rem">Sign Out</button>
         </div>
@@ -193,13 +189,6 @@ async def auth_page(request: Request) -> HTMLResponse:
             await sbClient.auth.signOut();
         }}
 
-        function copyToken() {{
-            const token = document.getElementById('jwt-token').textContent;
-            navigator.clipboard.writeText(token);
-            document.getElementById('copy-confirm').classList.remove('hidden');
-            setTimeout(() => document.getElementById('copy-confirm').classList.add('hidden'), 2000);
-        }}
-
         function updateUI(session) {{
             if (session) {{
                 document.getElementById('auth-form').classList.add('hidden');
@@ -213,19 +202,6 @@ async def auth_page(request: Request) -> HTMLResponse:
                         : '<span class="badge badge-free">Free</span>'
                 ).join(' ');
                 document.getElementById('user-scopes').innerHTML = badges;
-                document.getElementById('jwt-token').textContent = session.access_token;
-
-                const config = JSON.stringify({{
-                    "mcpServers": {{
-                        "geo-insights": {{
-                            "url": "https://mcp.geo-insights.nl/mcp",
-                            "headers": {{
-                                "Authorization": "Bearer " + session.access_token
-                            }}
-                        }}
-                    }}
-                }}, null, 2);
-                document.getElementById('mcp-config').textContent = config;
             }} else {{
                 document.getElementById('auth-form').classList.remove('hidden');
                 document.getElementById('user-panel').classList.add('hidden');
@@ -375,7 +351,7 @@ async def payment_success_page(request: Request) -> HTMLResponse:
         <div class="card" style="text-align:center;padding:3rem 1.5rem">
             <h1 style="color:#34d399;margin-bottom:1rem">Payment Successful!</h1>
             <p>Your premium access is being activated. This usually takes a few seconds.</p>
-            <p>Sign out and back in to refresh your token with premium scopes.</p>
+            <p>Connected MCP clients get the premium tools within a minute; no new login needed.</p>
             <div style="margin-top:2rem;display:flex;gap:1rem;justify-content:center">
                 <a href="/auth" class="btn">Go to Account</a>
                 <a href="/pricing" class="btn btn-secondary">Back to Pricing</a>

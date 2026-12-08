@@ -21,6 +21,9 @@ services:
       dockerfile: mcp_server/Dockerfile
     env_file: /opt/mcp-staging/mcp-staging.env
     restart: unless-stopped
+    volumes:
+      # Its own OAuth database: staging never sees production's clients or tokens.
+      - mcp_staging_data:/app/data
     # Staging shares the host with FROST and production MCP: cap it so a load test
     # against staging cannot starve them. FROST itself is still shared, so load tests
     # stay small (see tests/load/README.md).
@@ -36,3 +39,6 @@ services:
       start_period: 15s
     labels:
       environment: staging
+
+volumes:
+  mcp_staging_data:

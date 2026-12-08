@@ -127,8 +127,8 @@ from mcp_server.middleware import McpAccessMiddleware  # noqa: E402
 
 
 class _Callers:
-    """Header 'x-who' picks the caller: 'org:<id>', 'user:<id>' (session token),
-    'oauth:<id>', 'bad', 'down' or nothing (anonymous)."""
+    """Header 'x-who' picks the caller: 'org:<id>', 'user:<id>' and 'oauth:<id>' (our OAuth
+    token), 'session:<id>' (a Supabase session token), 'bad', 'down' or nothing (anonymous)."""
 
     async def authenticate(self, headers):  # type: ignore[no-untyped-def]
         who = headers.get("x-who", "")
@@ -136,7 +136,10 @@ class _Callers:
             return AuthContext(authenticated=True, org_id=who[4:], user_id=None, auth_method="api_key",
                                scopes=frozenset({SCOPE_FREE}), failure=None)
         if who.startswith("user:"):
-            return AuthContext(authenticated=True, user_id=who[5:], auth_method="session",
+            return AuthContext(authenticated=True, user_id=who[5:], auth_method="oauth",
+                               scopes=frozenset({SCOPE_FREE}), failure=None)
+        if who.startswith("session:"):
+            return AuthContext(authenticated=True, user_id=who[8:], auth_method="session",
                                scopes=frozenset({SCOPE_FREE}), failure=None)
         if who.startswith("oauth:"):
             return AuthContext(authenticated=True, user_id=who[6:], role="anon", client_id="c1",
@@ -258,9 +261,11 @@ async def test_premium_endpoint_needs_a_login_and_points_at_its_metadata() -> No
     assert "error=" not in headers["www-authenticate"]
 
 
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/premium"])
 @pytest.mark.asyncio
-async def test_premium_endpoint_refuses_session_tokens() -> None:
-    status, headers, _ = await _call(_mw(), who="user:a", path="/mcp/premium")
+async def test_session_tokens_are_refused_on_both_endpoints(path: str) -> None:
+    """Second lock: the Authenticator already refuses them (#54)."""
+    status, headers, _ = await _call(_mw(), who="session:a", path=path)
     assert status == 401
     assert 'error="invalid_token"' in headers["www-authenticate"]
 

@@ -1,9 +1,10 @@
-"""The OAuth consent page (issue #50): served with strict headers, nothing reflected.
+"""The OAuth consent page (#50, #54): served with strict headers, nothing reflected.
 
-Supabase's OAuth 2.1 server sends users to Site URL + /oauth/consent?authorization_id=...;
-the page signs them in and approves or denies in the browser. These tests check what the
-server controls: the route, the headers, that the CSP hashes match the inline code, that
-the supabase-js script is pinned with SRI, and that request input never reaches the HTML.
+/authorize of this server's own OAuth server sends users to /oauth/consent?request=...;
+the page signs them in with supabase-js and posts Allow or Deny to this server. These
+tests check what the server controls: the route, the headers, that the CSP hashes match
+the inline code, that the supabase-js script is pinned with SRI, and that request input
+never reaches the HTML. The decision endpoint is tested in test_mcp_oauth_server.py.
 """
 
 from __future__ import annotations
@@ -41,14 +42,14 @@ def _csp(resp) -> dict[str, str]:  # type: ignore[no-untyped-def]
             for d in (p.strip() for p in resp.headers["content-security-policy"].split(";"))}
 
 
-def test_the_server_serves_the_page_at_the_supabase_authorization_path() -> None:
+def test_the_server_serves_the_page_where_authorize_sends_users() -> None:
     from mcp_server import server
 
     assert any(getattr(r, "path", None) == "/oauth/consent" for r in server.app.routes)
 
 
 def test_page_is_served_with_frame_and_cache_protection(client: TestClient) -> None:
-    resp = client.get("/oauth/consent?authorization_id=abcdef123456")
+    resp = client.get("/oauth/consent?request=abcdef123456")
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/html")
     assert resp.headers["x-frame-options"] == "DENY"
@@ -60,7 +61,7 @@ def test_page_is_served_with_frame_and_cache_protection(client: TestClient) -> N
     assert csp["frame-ancestors"] == "'none'"
     assert csp["base-uri"] == "'none'"
     assert csp["form-action"] == "'none'"
-    assert csp["connect-src"] == URL
+    assert csp["connect-src"] == f"'self' {URL}"
 
 
 def test_csp_allows_exactly_the_inline_script_and_style_by_hash(client: TestClient) -> None:
@@ -85,7 +86,7 @@ def test_supabase_js_is_pinned_with_subresource_integrity(client: TestClient) ->
 
 def test_request_input_is_not_reflected(client: TestClient) -> None:
     evil = "<img src=x onerror=alert(1)>"
-    html = client.get("/oauth/consent", params={"authorization_id": evil, "next": evil}).text
+    html = client.get("/oauth/consent", params={"request": evil, "next": evil}).text
     assert evil not in html and "onerror" not in html
 
 
@@ -123,8 +124,20 @@ def test_consent_view_shows_client_name_and_redirect_host_before_allow() -> None
     view = view[:view.index('id="approve-btn"')]
     assert 'class="value client-name"' in view
     assert 'id="redirect-host"' in view and 'id="redirect-uri"' in view
+    assert "not verified" in view  # anyone can register an app under any name
     script = re.findall(r"<script>(.*?)</script>", html, re.S)[0]
-    filled = script[script.index("const clientName"):script.index("show('consent')")]
-    assert ".client-name" in filled and "textContent = clientName" in filled
-    assert "getElementById('redirect-host').textContent = hostOf(data.redirect_uri" in filled
-    assert "getElementById('redirect-uri').textContent" in filled
+    filled = script[script.index("for (const el of document.querySelectorAll('.client-name'))"):
+                    script.index("show('consent')")]
+    assert "el.textContent = details.client_name" in filled
+    assert "getElementById('redirect-host').textContent = details.redirect_host" in filled
+    assert "getElementById('redirect-uri').textContent = details.redirect_uri" in filled
+
+
+def test_the_decision_goes_to_this_server_with_the_session_token() -> None:
+    """Not to Supabase's OAuth server (switched off after #54), and never in the URL."""
+    html, _ = cp.render(URL, ANON)
+    script = re.findall(r"<script>(.*?)</script>", html, re.S)[0]
+    assert "fetch('/oauth/consent/decision'" in script and "method: 'POST'" in script
+    assert "'Authorization': 'Bearer ' + session.access_token" in script
+    assert "fetch('/oauth/consent/request?id=' + encodeURIComponent(requestId)" in script
+    assert "auth.oauth" not in script and "authorization_id" not in script

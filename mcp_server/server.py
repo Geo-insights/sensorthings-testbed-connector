@@ -31,6 +31,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.streamable_http import TransportSecuritySettings
+from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request
@@ -74,6 +75,13 @@ from mcp_server.middleware import (
     caller_from_request,
     request_logger,
 )
+from mcp_server.oauth_server import (
+    GeoInsightsOAuthProvider,
+    OAuthTokenVerifier,
+    UserScopeLookup,
+    oauth_routes,
+)
+from mcp_server.oauth_store import OAuthStore
 from mcp_server.pages import auth_page, payment_success_page, pricing_page
 from mcp_server.params import (
     DEFAULT_POLICY_LIMIT,
@@ -176,6 +184,8 @@ _frost_client: FrostReadClient | None = None
 _supabase_client: SupabaseReadClient | None = None
 _key_resolver: ApiKeyResolver | None = None
 _jwt_verifier: JwtVerifier | None = None
+_oauth_provider: GeoInsightsOAuthProvider | None = None
+_oauth_verifier: OAuthTokenVerifier | None = None
 
 
 def _get_client() -> FrostReadClient:
@@ -244,8 +254,27 @@ def _get_jwt_verifier() -> JwtVerifier:
     return _jwt_verifier
 
 
+def _get_oauth_provider() -> GeoInsightsOAuthProvider:
+    """This server as OAuth 2.1 authorization server (#54). The store opens on first use."""
+    global _oauth_provider
+    if _oauth_provider is None:
+        _oauth_provider = GeoInsightsOAuthProvider(
+            OAuthStore(settings.oauth_db_path),
+            issuer=settings.oauth_issuer,
+            resources={settings.premium_url, settings.resource_url},
+        )
+    return _oauth_provider
+
+
+def _get_oauth_verifier() -> OAuthTokenVerifier:
+    global _oauth_verifier
+    if _oauth_verifier is None:
+        _oauth_verifier = OAuthTokenVerifier(_get_oauth_provider(), UserScopeLookup())
+    return _oauth_verifier
+
+
 def _get_authenticator() -> Authenticator:
-    return Authenticator(_get_jwt_verifier(), _get_key_resolver())
+    return Authenticator(_get_jwt_verifier(), _get_key_resolver(), _get_oauth_verifier())
 
 
 def _raise_frost_error(exc: Exception) -> NoReturn:
@@ -632,7 +661,9 @@ def protected_resource_metadata() -> dict[str, Any]:
     may start a login nobody asked for."""
     return {
         "resource": settings.premium_url,
-        "authorization_servers": [settings.oauth_issuer],
+        # Written as the SDK writes the issuer in this server's own metadata
+        # (/.well-known/oauth-authorization-server), so a client that compares them matches.
+        "authorization_servers": [str(AnyHttpUrl(settings.oauth_issuer))],
         "scopes_supported": [SCOPE_FREE, SCOPE_PREMIUM],
         "bearer_methods_supported": ["header"],
         "resource_name": "Geo-Insights Environmental Data",
@@ -715,8 +746,8 @@ def build_app() -> Starlette:
         Route("/auth", auth_page),
         Route("/pricing", pricing_page),
         Route("/payment/success", payment_success_page),
-        # Consent page of Supabase's OAuth 2.1 server (#50): Supabase sends users to
-        # Site URL + "/oauth/consent", so the Site URL must be https://mcp.geo-insights.nl.
+        # This server's own OAuth 2.1 authorization server (#54): /authorize sends the user
+        # here to sign in with their Geo Insights account and allow or deny the app.
         Route("/oauth/consent", consent_page),
         Route("/.well-known/glama.json", _glama_claim_endpoint),
     ]
@@ -724,6 +755,10 @@ def build_app() -> Starlette:
     # bare /.well-known/oauth-protected-resource: that would describe /mcp, which allows
     # anonymous use and must not send clients into a login.
     routes.append(Route(settings.premium_metadata_path, protected_resource_endpoint))
+    # The authorization server: metadata, /authorize, /token, /register, /revoke (mcp SDK),
+    # and the consent page's two endpoints.
+    provider = _get_oauth_provider()
+    routes += oauth_routes(provider)
     # Stripe payment endpoints (only when STRIPE_SECRET_KEY is configured)
     if stripe_enabled():
         routes += [
@@ -734,6 +769,9 @@ def build_app() -> Starlette:
     for route in reversed(routes):
         starlette_app.routes.insert(0, route)
     starlette_app.state.authenticator_factory = _get_authenticator
+    starlette_app.state.oauth_provider = provider
+    # Supabase session tokens, for the consent decision only (who is signing in).
+    starlette_app.state.session_verifier = _get_jwt_verifier()
     starlette_app.user_middleware.insert(0, Middleware(
         McpAccessMiddleware, authenticator=_get_authenticator, limiter=TokenBucketRateLimiter(),
     ))

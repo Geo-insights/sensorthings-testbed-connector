@@ -1,21 +1,23 @@
-"""``GET /oauth/consent``: the consent page of Supabase's OAuth 2.1 server (issue #50).
+"""``GET /oauth/consent``: the sign-in and consent page of this server's own OAuth 2.1
+authorization server (#54, part of #50).
 
-When an OAuth client (claude.ai, the MCP Inspector) asks for access, Supabase sends the
-user to the project's Site URL + authorization path, which is this page, with
-``?authorization_id=...``. The page signs the user in if needed and shows which app asks
-and where it will send them back. It then approves or denies through supabase-js. Supabase
-answers with the client's redirect URL (with a code or an error), and the page goes there.
+When an OAuth client (claude.ai, the MCP Inspector, Cursor, ...) asks for access, /authorize
+sends the user here with ``?request=<id>``. The page shows which app asks and where it will
+send them back (``/oauth/consent/request``), signs the user in with their Geo-Insights
+account through supabase-js if needed, and posts Allow or Deny with the Supabase session
+token (``/oauth/consent/decision``). The server answers with the client's redirect URL,
+with a code or an error, and the page goes there. The app never sees the Supabase session:
+it gets a token of this server, valid on the MCP server only.
 
-The server only serves the page; everything else runs in the browser with the user's own
-session, against Supabase. Hardened because the page has an Allow button and shows text
-that an OAuth client chose:
+Hardened because the page has an Allow button and shows text that an OAuth client chose:
 
 - ``frame-ancestors 'none'`` and ``X-Frame-Options: DENY``: it cannot be framed, so nobody
   can trick a click on Allow (clickjacking).
 - CSP: scripts are only the pinned supabase-js (with SRI) and this page's inline script,
-  by hash; the page connects only to Supabase; no forms, no base URL, no plugins.
+  by hash; the page connects only to this server and Supabase; no forms, no base URL.
 - The client's name, redirect URI and scopes are set with ``textContent``, never as HTML.
-- ``authorization_id`` must match a strict pattern before it goes into an API path.
+  The name is shown as not verified: anyone can register an app under any name.
+- The request id must match a strict pattern before it goes into a URL.
 - ``Referrer-Policy: no-referrer`` and ``Cache-Control: no-store``.
 """
 
@@ -32,9 +34,9 @@ from starlette.responses import HTMLResponse, PlainTextResponse, Response
 
 from mcp_server.config import settings
 
-# supabase-js 2.120.0 has auth.oauth.getAuthorizationDetails / approveAuthorization /
-# denyAuthorization. Pinned, with the SRI hash of exactly this file: a changed file on the
-# CDN does not run. To upgrade, change both (hash: openssl dgst -sha384 -binary | base64).
+# supabase-js 2.120.0, for signInWithPassword / getSession / signOut. Pinned, with the SRI
+# hash of exactly this file: a changed file on the CDN does not run. To upgrade, change both
+# (hash: openssl dgst -sha384 -binary | base64).
 SUPABASE_JS_URL = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.min.js"
 SUPABASE_JS_SRI = "sha384-WNkkpSDVun++lc5olg6hk3UJoG6WIndnfdfLtjOTYBJYWqroRMUETn46wGgXAmM5"
 
@@ -72,9 +74,10 @@ ul { margin: 0.25rem 0 0.5rem 1.25rem; color: #e2e8f0; }
 # Placeholders __SUPABASE_URL__ and __ANON_KEY__ become JSON string literals.
 _SCRIPT = """
 const sb = window.supabase.createClient(__SUPABASE_URL__, __ANON_KEY__);
-const ID_PATTERN = /^[A-Za-z0-9_-]{8,256}$/;
-const authorizationId = new URLSearchParams(window.location.search).get('authorization_id');
+const ID_PATTERN = /^[A-Za-z0-9_-]{32,64}$/;
+const requestId = new URLSearchParams(window.location.search).get('request');
 const views = ['loading', 'error', 'signin', 'consent', 'done'];
+let details = null;
 let busy = false;
 
 function show(view) {
@@ -84,65 +87,70 @@ function fail(text) {
   document.getElementById('error-text').textContent = text;
   show('error');
 }
-function hostOf(url) {
-  try { return new URL(url).host || url; } catch (e) { return url; }
-}
 function go(url) {
   let scheme = '';
-  try { scheme = new URL(url).protocol; } catch (e) { fail('The app sent an invalid return address.'); return; }
+  try { scheme = new URL(url).protocol; } catch (e) { fail('The app has an invalid return address.'); return; }
   if (['javascript:', 'data:', 'vbscript:', 'file:', 'blob:'].includes(scheme)) {
-    fail('The app sent an unsafe return address.');
+    fail('The app has an unsafe return address.');
     return;
   }
-  document.getElementById('done-host').textContent = hostOf(url);
+  document.getElementById('done-host').textContent = details ? details.redirect_host : '';
   show('done');
   window.location.assign(url);
 }
 
+async function loadDetails() {
+  const resp = await fetch('/oauth/consent/request?id=' + encodeURIComponent(requestId), { cache: 'no-store' });
+  const body = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(body.message || 'This sign-in request is unknown or has expired.');
+  return body;
+}
+
 async function load() {
-  if (!authorizationId || !ID_PATTERN.test(authorizationId)) {
-    fail('This link is missing a valid authorization request. Start again from the app that sent you here.');
+  if (!requestId || !ID_PATTERN.test(requestId)) {
+    fail('This link is missing a valid sign-in request. Start again from the app that sent you here.');
     return;
+  }
+  if (!details) {
+    try { details = await loadDetails(); } catch (e) { fail(e.message); return; }
   }
   const { data: sessionData } = await sb.auth.getSession();
   const session = sessionData.session;
   if (!session) { show('signin'); return; }
 
-  const { data, error } = await sb.auth.oauth.getAuthorizationDetails(authorizationId);
-  if (error || !data) {
-    fail((error && error.message) || 'This authorization request is invalid or has expired.');
-    return;
-  }
-  if (!('authorization_id' in data) && data.redirect_url) {
-    go(data.redirect_url);  // consented before: Supabase returns where to go
-    return;
-  }
-
-  const clientName = (data.client && data.client.name) || 'An unnamed app';
-  for (const el of document.querySelectorAll('.client-name')) el.textContent = clientName;
-  document.getElementById('redirect-host').textContent = hostOf(data.redirect_uri || '');
-  document.getElementById('redirect-uri').textContent = data.redirect_uri || '';
+  for (const el of document.querySelectorAll('.client-name')) el.textContent = details.client_name;
+  document.getElementById('redirect-host').textContent = details.redirect_host;
+  document.getElementById('redirect-uri').textContent = details.redirect_uri;
   document.getElementById('account-email').textContent = session.user.email || session.user.id;
-
-  const scopes = (data.scope || '').split(' ').filter(Boolean);
-  const list = document.getElementById('scope-list');
-  list.replaceChildren(...scopes.map((s) => { const li = document.createElement('li'); li.textContent = s; return li; }));
-  document.getElementById('scope-block').classList.toggle('hidden', scopes.length === 0);
   show('consent');
 }
 
-async function decide(approve) {
+async function decide(allow) {
   if (busy) return;
   busy = true;
   for (const b of document.querySelectorAll('#view-consent button')) b.disabled = true;
-  const { data, error } = approve
-    ? await sb.auth.oauth.approveAuthorization(authorizationId)
-    : await sb.auth.oauth.denyAuthorization(authorizationId);
-  if (error || !data || !data.redirect_url) {
-    fail((error && error.message) || 'Supabase did not return where to go next.');
+  const { data: sessionData } = await sb.auth.getSession();
+  const session = sessionData.session;
+  if (!session) { busy = false; show('signin'); return; }
+  const resp = await fetch('/oauth/consent/decision', {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + session.access_token },
+    body: JSON.stringify({ request: requestId, decision: allow ? 'allow' : 'deny' }),
+  });
+  const body = await resp.json().catch(() => ({}));
+  if (resp.status === 401) {
+    busy = false;
+    for (const b of document.querySelectorAll('#view-consent button')) b.disabled = false;
+    await sb.auth.signOut();
+    show('signin');
     return;
   }
-  go(data.redirect_url);
+  if (!resp.ok || !body.redirect) {
+    fail(body.message || 'The server did not say where to go next.');
+    return;
+  }
+  go(body.redirect);
 }
 
 async function signIn() {
@@ -186,7 +194,7 @@ _BODY = """
 
   <div id="view-signin" class="hidden">
     <h1>Sign in to continue</h1>
-    <p>An app wants to connect to your Geo-Insights account. Sign in first.</p>
+    <p>An app wants to use the Geo-Insights tools with your account. Sign in first.</p>
     <div class="msg hidden" id="signin-msg"></div>
     <div class="field"><label for="email">Email</label><input type="email" id="email" autocomplete="email"></div>
     <div class="field"><label for="password">Password</label>
@@ -197,20 +205,16 @@ _BODY = """
   </div>
 
   <div id="view-consent" class="hidden">
-    <h1><span class="client-name"></span> wants to connect to your Geo-Insights account</h1>
+    <h1><span class="client-name"></span> wants to use the Geo-Insights tools with your account</h1>
     <div class="card">
-      <div class="label">App</div>
+      <div class="label">App (name given by the app, not verified)</div>
       <div class="value client-name"></div>
       <div class="label">After you choose, you go back to</div>
       <div class="value" id="redirect-host"></div>
       <div class="small" id="redirect-uri"></div>
-      <div id="scope-block">
-        <div class="label">Requested</div>
-        <ul id="scope-list"></ul>
-      </div>
     </div>
-    <p>If you allow this, the app gets a token that acts as your Geo-Insights account: it can use
-      the Geo-Insights tools with your plan, as you.</p>
+    <p>If you allow this, the app can use the Geo-Insights MCP tools as you, with your plan.
+      It cannot see or change your projects, your account or your password.</p>
     <p class="warn">Only allow apps you trust and that you just asked to connect.</p>
     <div class="card">
       <div class="label">Signed in as</div>
@@ -252,7 +256,7 @@ def render(supabase_url: str, anon_key: str) -> tuple[str, str]:
         "default-src 'none'",
         f"script-src {_csp_hash(script)} {SUPABASE_JS_URL}",
         f"style-src {_csp_hash(_STYLE)}",
-        f"connect-src {supabase_origin}",
+        f"connect-src 'self' {supabase_origin}",
         "frame-ancestors 'none'",
         "base-uri 'none'",
         "form-action 'none'",
