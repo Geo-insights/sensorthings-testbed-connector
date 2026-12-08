@@ -8,12 +8,15 @@ Steps:
 
 import contextlib
 import json
+import os
 import urllib.parse
 import urllib.request
 
-BASE_URL = "https://cars-api.carsonline.eu"
-CLIENT_ID = "14563867-74aa-4772-88d2-a288027d6c7d"
-CLIENT_SECRET = "FFfK6/v/owXh6OcFtTrmQ+BWyxMhTLx1jk1vfpY4Jt8hz/SyaFFPfHoZlsO1Jl4p"
+# From the environment, never from this file: the repository is public. The client
+# secret that was here (2026-07-16 to 2026-12-08) must be treated as leaked.
+BASE_URL = os.environ.get("LEVELLOG_API_URL", "https://cars-api.carsonline.eu").rstrip("/")
+CLIENT_ID = os.environ.get("LEVELLOG_CLIENT_ID", "")
+CLIENT_SECRET = os.environ.get("LEVELLOG_CLIENT_SECRET", "")
 
 # Common OAuth2 token endpoint paths to try
 TOKEN_PATHS = [
@@ -82,6 +85,8 @@ def odata_get(path: str, token: str, top: int = 5) -> dict | list | None:
 
 
 def main() -> None:
+    if not CLIENT_ID or not CLIENT_SECRET:
+        raise SystemExit("Set LEVELLOG_CLIENT_ID and LEVELLOG_CLIENT_SECRET first.")
     # Step 1: Find the token endpoint
     print("=== Step 1: Discovering OAuth2 token endpoint ===\n")
     token_data = None
