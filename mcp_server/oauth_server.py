@@ -69,7 +69,8 @@ from mcp_server.oauth_store import OAuthStore
 logger = logging.getLogger(__name__)
 
 # Lifetimes, seconds.
-PENDING_TTL = 600
+# Long enough for a new user to sign up and confirm their email in between (10 min was not, 2026-12-08).
+PENDING_TTL = 1800
 CODE_TTL = 300
 ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 86_400

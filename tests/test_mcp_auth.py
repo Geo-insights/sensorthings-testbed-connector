@@ -263,7 +263,8 @@ def test_require_scope() -> None:
     assert body["error"] == "premium_required"
     assert body["required_scope"] == SCOPE_PREMIUM
     assert body["retryable"] is False
-    assert "API Pro" in body["fix"]
+    assert "/pricing" in body["fix"] and body["upgrade_url"].endswith("/pricing")
+    assert "X-API-Key" not in body["fix"] and "login_url" not in body  # a connector cannot use either
 
 
 def test_require_scope_when_the_login_could_not_be_checked() -> None:
@@ -345,7 +346,8 @@ def test_premium_required_points_at_the_premium_endpoint() -> None:
         bodies.append(json.loads(str(exc.value)))
     for body in bodies:
         assert body["error"] == "premium_required" and body["retryable"] is False
-        assert body["login_url"] == settings.premium_url == "https://mcp.geo-insights.nl/mcp/premium"
     anonymous, free = bodies
+    assert anonymous["login_url"] == settings.premium_url == "https://mcp.geo-insights.nl/mcp/premium"
     assert settings.premium_url in anonymous["fix"]  # no login yet: log in there
-    assert "pricing" in free["fix"]  # logged in, no plan: get one
+    assert free["upgrade_url"] == "https://mcp.geo-insights.nl/pricing" and "login_url" not in free
+    assert "no need to log in again" in free["fix"]  # logged in, no plan: upgrade, keep the connection

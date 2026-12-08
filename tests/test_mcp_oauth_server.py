@@ -32,6 +32,7 @@ from starlette.testclient import TestClient
 from mcp_server.auth import FAIL_UNAVAILABLE, INVALID, SCOPE_FREE, SCOPE_PREMIUM, AuthContext
 from mcp_server.oauth_server import (
     ACCESS_PREFIX,
+    PENDING_TTL,
     REFRESH_PREFIX,
     GeoInsightsOAuthProvider,
     OAuthTokenVerifier,
@@ -308,7 +309,7 @@ def test_a_request_is_decided_once_and_expires(client: TestClient, clock: Clock)
     assert _decide(client, request_id).status_code == 200
     assert _decide(client, request_id).status_code == 400
     late = _authorize(client, client_id, _pkce()[1])
-    clock.now += 601
+    clock.now += PENDING_TTL + 1
     assert client.get("/oauth/consent/request", params={"id": late}).status_code == 400
     assert _decide(client, late).status_code == 400
 
@@ -449,7 +450,7 @@ def test_purge_drops_what_expired_and_clients_nobody_uses(store: OAuthStore, clo
     store.add_client("unused", "{}", "1.2.3.4")
     store.add_client("used", "{}", "1.2.3.4")
     store.touch_client("used")
-    store.add_pending("r" * 43, "used", "{}", 600)
+    store.add_pending("r" * 43, "used", "{}", PENDING_TTL)
     store.add_grant("g", "used", USER)
     store.add_secret("refresh", "rt", "g", "{}", 100)
     clock.now += 8 * 86_400

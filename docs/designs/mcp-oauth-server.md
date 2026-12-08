@@ -82,7 +82,7 @@ CREATE TABLE access_tokens (token_hash TEXT PRIMARY KEY, grant_id TEXT NOT NULL,
 
 - **Tokens and codes** are `secrets.token_urlsafe(32)` (256 bits). Only their SHA-256 is stored.
 - **Lifetimes:**
-  - pending request: 10 min;
+  - pending request: 30 min (10 at first: too short for a sign-up with email confirmation);
   - code: 5 min, single use;
   - access token: 1 h;
   - refresh token: 30 d.
