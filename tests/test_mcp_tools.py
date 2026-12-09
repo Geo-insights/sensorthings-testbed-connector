@@ -349,10 +349,10 @@ async def test_get_readings_history_response_shape():
                 "properties": {"source": "knmi"},
                 "Locations": [{"location": {"coordinates": [4.47, 51.92]}}],
             },
-            "Observations": [
-                {"result": 17.0, "phenomenonTime": "2026-11-01T06:00:00Z"},
-                {"result": 18.5, "phenomenonTime": "2026-11-01T12:00:00Z"},
+            "Observations": [  # FROST answers newest first ($orderby desc)
                 {"result": 16.2, "phenomenonTime": "2026-11-01T18:00:00Z"},
+                {"result": 18.5, "phenomenonTime": "2026-11-01T12:00:00Z"},
+                {"result": 17.0, "phenomenonTime": "2026-11-01T06:00:00Z"},
             ],
         }
     ]}
@@ -362,6 +362,7 @@ async def test_get_readings_history_response_shape():
         start="2026-11-01T00:00:00Z", end="2026-11-02T00:00:00Z",
     )
     assert isinstance(result, HistoryResult)
+    assert result.truncated is False
     assert result.parameter == "temperature"
     assert result.total_readings == 3
     assert len(result.stations) == 1
@@ -388,8 +389,26 @@ async def test_get_readings_history_clamps_limit():
     )
     call_kwargs = mock_client.get_datastreams.call_args
     expand_str = call_kwargs.kwargs.get("expand", "")
-    # The $top in the Observations expand should be clamped to 1000
-    assert "$top=1000)" in expand_str
+    # The limit is clamped to 1000; one more is asked for, to see whether there are more
+    assert "$top=1001)" in expand_str
+    assert "$orderby=phenomenonTime desc" in expand_str
+
+
+@pytest.mark.asyncio
+async def test_get_readings_history_cut_keeps_the_newest_readings():
+    """protects=a limit cuts the oldest readings and says so (Iust 2026-12-09: it kept the
+    oldest, with truncated false); fails_when=order or flag regress; no_claim=FROST paging"""
+    ds = _ds(1, 51.92, 4.47)
+    ds["Observations"] = [{"result": float(h), "phenomenonTime": f"2026-11-01T{h:02d}:00:00Z"}
+                          for h in (23, 22, 21)]  # newest first, limit + 1 rows
+    mock_client = AsyncMock()
+    mock_client.get_datastreams.return_value = {"value": [ds]}
+    result = await tool_impls.get_readings_history(
+        mock_client, lat=51.92, lon=4.47, parameter="temperature",
+        start="2026-11-01T00:00:00Z", end="2026-11-02T00:00:00Z", limit=2,
+    )
+    assert [r.value for r in result.stations[0].readings] == [22.0, 23.0]
+    assert result.truncated is True
 
 
 @pytest.mark.asyncio

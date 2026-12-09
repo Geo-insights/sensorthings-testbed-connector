@@ -447,8 +447,8 @@ async def get_readings_history(
         if ds.get("@iot.id") is not None and _within(dist_km, radius_km):
             near.append((dist_km, ds))
     near.sort(key=lambda pair: _nearest_first(pair[0]))
+    truncated = len(rows) >= FROST_MAX_TOP or len(near) > MAX_HISTORY_STATIONS
     near = near[:MAX_HISTORY_STATIONS]
-    truncated = len(rows) >= FROST_MAX_TOP
 
     if not near:
         return HistoryResult(stations=[], parameter=canonical.value, period_start=start_iso,
@@ -464,8 +464,10 @@ async def get_readings_history(
                 f"{_THING_EXPAND},"
                 "Observations($select=phenomenonTime,result;"
                 f"$filter=phenomenonTime ge {start_iso} and phenomenonTime le {end_iso};"
-                f"$orderby=phenomenonTime asc;"
-                f"$top={limit})"
+                # Newest first and one more than asked: a cut keeps the most recent
+                # readings (it used to keep the oldest) and shows that it cut.
+                f"$orderby=phenomenonTime desc;"
+                f"$top={limit + 1})"
             ),
         )
     except CircuitOpen:
@@ -481,6 +483,10 @@ async def get_readings_history(
         observations = ds.get("Observations") or []
         if not observations:
             continue
+        if len(observations) > limit:
+            truncated = True
+            observations = observations[:limit]
+        observations = list(reversed(observations))  # oldest first, as before
 
         thing = ds.get("Thing") or {}
         s_lat, s_lon, dist_km = _distance(lat, lon, thing)

@@ -109,6 +109,17 @@ def _pgrst_quoted(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+_POLICY_ROW_CAP = 1000  # policy rows read per municipality (Rotterdam has ~100)
+
+
+async def _municipality_name(client: SupabaseReadClient, code: str) -> str | None:
+    try:
+        rows = await _find_municipalities(client, code=code, limit=1)
+    except ToolError:
+        return None
+    return rows[0].get("name") if rows else None
+
+
 # -- Tier 1 ----------------------------------------------------------------
 
 
@@ -400,7 +411,9 @@ async def get_policy_requirements(
         "select": "*,bgi_measures(name,slug)",
         "gemeente_code": f"eq.{gemeente_code}",
         "order": "requirement_type,document_date.desc",
-        "limit": str(limit + 1),  # one more than asked: tells whether there are more
+        # One rule comes back once per linked measure, so limit counts requirements after
+        # grouping (below), not rows: count and truncated used to disagree (19, truncated).
+        "limit": str(_POLICY_ROW_CAP + 1),
     }
 
     if measure_slug and measure_slug.strip():
@@ -417,8 +430,10 @@ async def get_policy_requirements(
         params["bgi_measures.slug"] = f"eq.{slug}"
 
     rows = await client.get("measure_policy_context", params=params)
-    truncated = len(rows) > limit
-    rows = rows[:limit]
+    rows_cut = len(rows) > _POLICY_ROW_CAP
+    rows = rows[:_POLICY_ROW_CAP]
+    if gemeente_name == gemeente_code:  # called with a code: give the name too
+        gemeente_name = next((r["gemeente_name"] for r in rows if r.get("gemeente_name")), None)             or await _municipality_name(client, gemeente_code) or gemeente_code
 
     # One rule linked to several measures comes back once per measure: show it once,
     # with every measure it covers (issue #51).
@@ -438,7 +453,7 @@ async def get_policy_requirements(
             requirement_text=r["requirement_text"],
             measure_name=measure,
             measure_names=[measure] if measure else [],
-            gemeente_name=r.get("gemeente_name", gemeente_name),
+            gemeente_name=r.get("gemeente_name") or gemeente_name,
             document_title=r["document_title"],
             document_date=r.get("document_date"),
             source_url=r.get("source_url"),
@@ -450,6 +465,8 @@ async def get_policy_requirements(
             validity=_validity(valid_until, today),
         )
     requirements = list(grouped.values())
+    truncated = rows_cut or len(requirements) > limit
+    requirements = requirements[:limit]
 
     return PolicyResult(
         gemeente_code=gemeente_code,
@@ -514,6 +531,14 @@ async def lookup_municipality(
 # -- Tier 2 ----------------------------------------------------------------
 
 
+_RANK_SCORING = (
+    "final_score = 0.7 * goal_score + 0.3 * cost_score. goal_score = the sum over goals of "
+    "the measure's catalog score (0-100) times goal_weights. cost_score = max(0, 100 - 0.3 * "
+    "typical capex in EUR per unit), 40 when the capex is unknown. A goal argument raises that "
+    "goal's profile weight 1.5x before the weights are scaled to sum to 1."
+)
+
+
 async def rank_measures(
     client: SupabaseReadClient,
     gemeente_code: str,
@@ -564,6 +589,8 @@ async def rank_measures(
     # Normalize weights
     total_w = sum(weights.values()) or 1.0
     weights = {k: v / total_w for k, v in weights.items()}
+
+    weights_shown = {g: round(w, 3) for g, w in sorted(weights.items(), key=lambda kv: -kv[1])}
 
     # Get all active measures with scores and costs
     measures_rows = await client.get("bgi_measures", params={
@@ -629,6 +656,8 @@ async def rank_measures(
         policy_profile=profile,
         goal=goal,
         goal_boosted=goal_boosted,
+        goal_weights=weights_shown,
+        scoring=_RANK_SCORING,
         measures=ranked,
         count=len(ranked),
         # Every active measure took part in the ranking, so all of them date it.
