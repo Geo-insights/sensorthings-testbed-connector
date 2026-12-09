@@ -55,6 +55,11 @@ CBS_CODE_RE = re.compile(r"^GM\d{4}$", re.IGNORECASE)
 # 's-Gravenhage, Bergen (NH.), Súdwest-Fryslân, Nuenen, Gerwen en Nederwetten.
 # Excludes %, _, *, \ and quotes other than the apostrophe, so a name can never act as
 # a LIKE or PostgREST wildcard.
+# Search words: letters, digits, spaces and the punctuation that occurs in measure names.
+# Everything else is refused here, not by the database: % and _ would be LIKE wildcards
+# ("%" returned the whole catalog), and "') OR 1=1--" was refused by Supabase's firewall
+# with a 403 instead of by us with a clear error (Iust's test, 2026-12-09).
+KEYWORD_RE = re.compile(r"^(?:[^\W_]|[ '\u2019.,()\-/&+])+$")
 NAME_RE = re.compile(r"^(?:[^\W_]|[ '\u2019.(),\-/])+$")  # \u2019: typographic apostrophe
 
 
@@ -92,6 +97,10 @@ def check_keyword(keyword: str | None) -> str | None:
                     f"Use at most {MAX_KEYWORD_LENGTH} characters")
     if any(not ch.isprintable() for ch in keyword):
         raise error("invalid_keyword", "keyword contains control characters", "Use plain text")
+    if keyword and not KEYWORD_RE.match(keyword):
+        raise error("invalid_keyword", f"keyword '{echo(keyword)}' contains characters a search cannot use",
+                    "Use words: letters, digits, spaces, hyphens and apostrophes (e.g. 'groen dak', 'wadi'); "
+                    "wildcards such as % and * are not needed, every keyword matches anywhere in the text")
     return keyword or None
 
 

@@ -214,7 +214,7 @@ async def test_server_version_is_server_json_version(mcp_target: Target) -> None
     assert info.version == json.loads(SERVER_JSON.read_text(encoding="utf-8"))["version"]
 
 
-def test_server_json_fits_the_registry() -> None:
+async def test_server_json_fits_the_registry() -> None:
     """The MCP registry refuses a description over 100 characters (schema 2025-12-11)."""
     data = json.loads(SERVER_JSON.read_text(encoding="utf-8"))
     assert len(data["description"]) <= 100

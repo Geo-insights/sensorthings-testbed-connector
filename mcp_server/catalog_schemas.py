@@ -179,6 +179,11 @@ class RankResult(BaseModel):
         description="True when the goal's weight was raised 1.5x; False when no goal was given "
                     "or the policy profile has no weight for it (then the ranking is the profile's own)",
     )
+    goal_weights: dict[str, float] = Field(
+        default_factory=dict,
+        description="The weight of each goal in goal_score, after the profile and the goal boost; sums to 1",
+    )
+    scoring: str = Field(default="", description="How final_score, goal_score and cost_score are computed")
     measures: list[RankedMeasure]
     count: int
     last_updated: str | None = None

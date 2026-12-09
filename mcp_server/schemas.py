@@ -116,6 +116,7 @@ class HistoryResult(BaseModel):
     total_readings: int
     truncated: bool = Field(
         default=False,
-        description="More datastreams lie in the radius than one query can scan; "
-                    "results may miss some nearby stations. Narrow the radius or add a parameter.",
+        description="Something was left out: a station had more readings in the window than limit "
+                    "(each station keeps its newest limit readings), or more stations lie in the radius "
+                    "than are returned. Raise limit, shorten the window or narrow the radius.",
     )

@@ -45,11 +45,23 @@ async def test_keyword_with_postgrest_syntax_stays_one_quoted_value():
 
 
 @pytest.mark.asyncio
-async def test_quotes_and_backslashes_in_a_keyword_are_escaped():
+@pytest.mark.parametrize("keyword", ['a")\\b', "%", "gr_en", "dak*", "') OR 1=1--", "x;y", "a=b"])
+async def test_wildcards_and_query_syntax_in_a_keyword_are_refused(keyword):
+    """We refuse these, not the database (Iust 2026-12-09: % listed the whole catalog,
+    ') OR 1=1-- got a 403 from Supabase's firewall)."""
+    client = AsyncMock()
+    with pytest.raises(ToolError, match="invalid_keyword"):
+        await catalog_tools.search_bgi_measures(client, keyword=keyword)
+    client.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_keywords_still_search_quoted():
     client = AsyncMock()
     client.get.return_value = []
-    await catalog_tools.search_bgi_measures(client, keyword='a")\\b')
-    assert client.get.call_args.kwargs["params"]["or"].startswith('(name.ilike."*a\\")\\\\b*",')
+    await catalog_tools.search_bgi_measures(client, keyword="Wadi's & groen-blauw (dak)")
+    assert client.get.call_args.kwargs["params"]["or"].startswith(
+        "(name.ilike.\"*Wadi's & groen-blauw (dak)*\",")
 
 
 @pytest.mark.asyncio
@@ -187,6 +199,29 @@ async def test_policy_code_is_normalized_and_needs_no_lookup():
 
 
 @pytest.mark.asyncio
+async def test_policy_by_code_answers_with_the_name():
+    """Iust 2026-12-09: gemeente_name was the code when called with a code."""
+    client = AsyncMock()
+    client.get.return_value = [_policy_row("Dak vergroenen", "Green Roof")]
+    result = await catalog_tools.get_policy_requirements(client, "GM0599")
+    assert result.gemeente_name == "Rotterdam"
+
+
+@pytest.mark.asyncio
+async def test_policy_limit_counts_requirements_not_rows():
+    """Iust 2026-12-09: count 19 with truncated true. One rule linked to two measures is two
+    rows but one requirement; limit and truncated now count requirements."""
+    rows = [_policy_row("Regel A", "Green Roof"), _policy_row("Regel A", "Blue Roof"),
+            _policy_row("Regel B", "Green Roof")]
+    client = AsyncMock()
+    client.get.return_value = rows
+    full = await catalog_tools.get_policy_requirements(client, "GM0599", limit=2)
+    assert (full.count, full.truncated) == (2, False)
+    cut = await catalog_tools.get_policy_requirements(client, "GM0599", limit=1)
+    assert (cut.count, cut.truncated) == (1, True)
+
+
+@pytest.mark.asyncio
 async def test_policy_unknown_name_is_not_found():
     client = AsyncMock()
     client.get.return_value = []
@@ -296,6 +331,24 @@ async def test_rank_measures_resolves_the_code_through_the_catalog_function():
     assert client.rpc.call_args.kwargs["params"]["p_code"] == "GM0599"
     assert client.rpc.call_args.kwargs["params"]["p_limit"] == 1
     assert (result.gemeente_code, result.gemeente_name) == ("GM0599", "Rotterdam")
+
+
+@pytest.mark.asyncio
+async def test_rank_measures_shows_its_weights_and_formula():
+    """Iust 2026-12-09: a policy maker could not follow the ranking without the weights."""
+    client = AsyncMock()
+    client.rpc.return_value = [{"cbs_code": "GM0599", "name": "Rotterdam"}]
+
+    async def get(table: str, **kwargs):  # type: ignore[no-untyped-def]
+        if table == "policy_profiles":
+            return [{"id": 1, "name": "Balanced",
+                     "policy_weights": [{"goal": "flood", "weight": 1}, {"goal": "heat", "weight": 1}]}]
+        return []
+
+    client.get.side_effect = get
+    result = await catalog_tools.rank_measures(client, "GM0599", goal="heat")
+    assert result.goal_weights == {"heat": 0.6, "flood": 0.4}  # 1.5 : 1 after the boost
+    assert "0.7 * goal_score + 0.3 * cost_score" in result.scoring
 
 
 @pytest.mark.asyncio
