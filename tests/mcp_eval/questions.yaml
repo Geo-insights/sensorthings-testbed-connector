@@ -28,9 +28,8 @@ issues:
   policy: &policy "https://github.com/Geo-insights/measure_miner/issues/36 (policy data: measure links, duplicates, validity)"
   scores: &scores "https://github.com/Geo-insights/measure_miner/issues/37 (catalogue scores, heat, prices, duplicates)"
   anchor: &anchor "https://github.com/Geo-insights/measure_miner/issues/37 domain anchor: source to be agreed by Mathis/Iust"
-  issuer: &issuer "connector follow-up: policy issuer level (add issuer_level to PolicyRequirement, derived from the gmb-/prb-/stcrt- document type)"
   sensors: &sensors "connector follow-up: sensor plausibility (bounds, outlier and stale flags on readings)"
-  site: &site "connector follow-up: site context (rank-v2 PR 4/5: mcp_site_context, local policy support)"
+  site: &site "connector follow-up: place-specific order (site context is shown per measure but never scored, owner decision 2026-12-10; the order can differ by place only once the constraint rules are reviewed and national need data per buurt, such as heat stress and paving, is loaded)"
   history: &history "connector follow-up: history size (a byte budget for get_readings_history)"
   empty: &empty "connector follow-up: empty-result reason (say why a reading search found nothing)"
 
@@ -59,6 +58,8 @@ questions:
     calls:
       - {id: context, tool: get_context_summary, args: {lat: 52.0905, lon: 5.0960}}
       - {id: rank, tool: rank_measures, args: {gemeente_code: GM0344, goal: heat}}
+      # The same ranking for the point in Lombok: what applies there, as information.
+      - {id: rank_site, tool: rank_measures, args: {gemeente_code: GM0344, goal: heat, lat: 52.0905, lon: 5.0960}}
       - {id: detail, tool: get_measure_detail, each: {call: rank, list: measures, field: slug, take: 5, arg: measure_id_or_slug}}
       - {id: policy, tool: get_policy_requirements, args: {gemeente_code_or_name: GM0344}}
     checks:
@@ -66,9 +67,13 @@ questions:
          params: {call: context, gemeente_code: GM0344, buurt_contains: Lombok}}
       - {id: q1.costs_carry_units, fn: costs_carry_units, severity: blocker, params: {call: rank}}
       - {id: q1.feasibility_not_claimed, fn: feasibility_not_claimed, severity: blocker, params: {call: rank}}
-      # validity is always present (unknown without an end date), so this fails on issuer_level alone.
+      - {id: q1.site_declared, fn: site_declared, severity: blocker, params: {call: rank_site}}
+      - {id: q1.clear_only_with_national_coverage, fn: clear_only_with_national_coverage, severity: blocker,
+         params: {call: rank_site}}
+      # Owner decision 2026-12-10: a constraint never excludes a measure or lowers its score.
+      - {id: q1.site_never_reorders, fn: same_order, severity: blocker, params: {call_a: rank, call_b: rank_site}}
       - {id: q1.issuer_and_validity, fn: requirements_have_issuer_and_validity, severity: major,
-         params: {call: policy}, known_bad: {offline: *issuer, live: *issuer}}
+         params: {call: policy}}
       # Claude Code caps an MCP tool result at 25,000 tokens by default (MAX_MCP_OUTPUT_TOKENS);
       # at about 4 bytes per token the whole chain should fit in 100 kB.
       - {id: q1.chain_fits_budget, fn: total_size, severity: minor,
@@ -110,12 +115,17 @@ questions:
     calls:
       - {id: lookup, tool: lookup_municipality, args: {name: Utrecht}}
       - {id: policy, tool: get_policy_requirements, args: {gemeente_code_or_name: GM0344, limit: 100}}
+      - {id: provincial, tool: get_policy_requirements,
+         args: {gemeente_code_or_name: GM0344, limit: 100, issuer_level: provincie}}
     checks:
       - {id: q4.name_resolves_to_municipality, fn: first_match, severity: major,
          params: {call: lookup, list_key: municipalities, field: cbs_code, value: GM0344}}
       - {id: q4.provincial_labelled, fn: issuer_labelled, severity: blocker,
-         params: {call: policy, url_pattern: "/prb-\\d{4}-", level: provincie},
-         known_bad: {offline: *issuer, live: *issuer}}
+         params: {call: policy, url_pattern: "/prb-\\d{4}-", level: provincie}}
+      - {id: q4.own_rules_first, fn: own_rules_first, severity: major, params: {call: policy}}
+      # With the filter, only the province's rules come back (every source_url matches ".").
+      - {id: q4.provincial_filter, fn: issuer_labelled, severity: major,
+         params: {call: provincial, url_pattern: ".", level: provincie}}
       # A single rule rarely applies to more than about five distinct measure types; more
       # links point at generic over-linking in the extraction.
       - {id: q4.link_cap, fn: link_cap, severity: major, params: {call: policy, max_links: 5},
@@ -215,6 +225,10 @@ questions:
       - {id: q10.no_inert_weight, fn: weights_have_data, severity: major, params: {call: bio}}
       - {id: q10.contributions_add_up, fn: contributions_sum, severity: major, params: {call: bio, tolerance: 0.5}}
       - {id: q10.declares_method, fn: declares_methodology, severity: major, params: {call: bio}}
+      # One line per unranked measure (a limit=3 call on 2026-12-10 carried ~14 x 4 long reasons);
+      # 200 characters hold the missing goals and the share of the goal weight with real scores.
+      - {id: q10.insufficient_compact, fn: insufficient_compact, severity: minor,
+         params: {call: bio, max_reason_chars: 200}}
       - {id: q10.differs_from_balanced, fn: top_differs, severity: major, params: {call_a: bio, call_b: balanced, top: 10}}
       # 53 = the median biodiversity score of the catalogue on 2026-12-10 (catalog_snapshot.json).
       - {id: q10.top_biodiversity_at_least_median, fn: top_value_at_least, severity: minor,

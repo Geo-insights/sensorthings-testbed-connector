@@ -72,6 +72,27 @@ BUURTEN = [
                        "gemeente_code": "GM0363", "gemeente_name": "Amsterdam", "population_density": 7000.0}),
 ]
 
+# bgi_catalog.mcp_site_context (platform migration 071) for the buurten above, with the
+# address density and its national percentile as production held them on 2026-12-10. None
+# of these points or buurten lies in a whitelisted layer on production (natura2000,
+# groundwater protection, the RCE protected townscapes), so each answers with the one row
+# carrying the buurt fields.
+SITE_FIGURES = {"BU03440123": (4517.0, 96.6), "BU00140000": (7001.0, 98.7), "BU05990110": (7013.0, 98.7),
+                "BU03630000": (6777.0, 98.5)}
+
+# measure_constraints rows on production (2026-12-10) for the whitelisted layers, as
+# (slug, constraint code, compatibility, explanation).
+CONSTRAINTS = [
+    ("bioswale-street", "groundwater_protection", "incompatible", "No infiltration in protection zone"),
+    ("rain-garden", "groundwater_protection", "incompatible",
+     "Infiltration measures are not allowed in groundwater protection zones"),
+    ("wadi-infiltration-swale", "groundwater_protection", "incompatible",
+     "Wadis infiltrate to ground — prohibited in GW protection zones"),
+    ("extensive-green-roof", "monument_zone", "incompatible", "Heritage protection zone"),
+    ("street-trees-large-canopy", "monument_zone", "incompatible", "Heritage protection zone"),
+    ("tree-trench", "monument_zone", "conditional", "Tree trenches may require permits in monument zones."),
+]
+
 # measure_performance rows as on production (parameter, typical, min, max, confidence).
 PERFORMANCE: dict[str, list[tuple[str, float, float | None, float | None, str]]] = {
     "grass-paver-grid": [
@@ -108,7 +129,7 @@ def _policy(code: str, name: str, rtype: str, text: str, doc: str, date: str, sl
     return [{
         "gemeente_code": code, "gemeente_name": name, "requirement_type": rtype, "requirement_text": text,
         "document_title": doc, "document_date": date,
-        "source_url": f"https://zoek.officielebekendmakingen.nl/{doc}.html",
+        "document_identifier": doc, "source_url": f"https://zoek.officielebekendmakingen.nl/{doc}.html",
         "subsidy_amount": amount, "subsidy_unit": unit, "quantitative_value": None, "quantitative_unit": None,
         "valid_until": None, "extracted_at": "2026-11-20T10:00:00+00:00", "slug": slug,
     } for slug in slugs]
@@ -287,6 +308,22 @@ def supabase_handler(data: EvalData) -> Callable[[httpx.Request], httpx.Response
                 best = min(BUURTEN, key=lambda b: _km(lat, lon, b[0], b[1]))
                 found = _km(lat, lon, best[0], best[1]) <= 2.0
                 return httpx.Response(200, json=[{**best[2], "match": "contains"}] if found else [])
+            if fn == "mcp_site_context":
+                if args.get("p_buurt_code"):
+                    match = [b[2] for b in BUURTEN if b[2]["buurt_code"] == args["p_buurt_code"]]
+                else:
+                    lat, lon = float(args["p_lat"]), float(args["p_lon"])
+                    best = min(BUURTEN, key=lambda b: _km(lat, lon, b[0], b[1]))
+                    match = [best[2]] if _km(lat, lon, best[0], best[1]) <= 2.0 else []
+                rows = []
+                for b in match:
+                    density, pct = SITE_FIGURES[b["buurt_code"]]
+                    rows.append({"buurt_code": b["buurt_code"], "buurt_name": b["buurt_name"],
+                                 "gemeente_code": b["gemeente_code"], "gemeente_name": b["gemeente_name"],
+                                 "address_density": density, "address_density_pct": pct, "constraint_code": None,
+                                 "constraint_label": None, "at_point": None, "buurt_share": None,
+                                 "layer_coverage": None, "source": None})
+                return httpx.Response(200, json=rows)
             return httpx.Response(404, json={"code": "PGRST202", "message": f"no fake for rpc {fn}"})
 
         if path == "bgi_measures":
@@ -315,7 +352,16 @@ def supabase_handler(data: EvalData) -> Callable[[httpx.Request], httpx.Response
                      "parameter_units": {"unit_symbol": _UNITS[k][0], "display_name": _UNITS[k][1]}}
                     for k, v, lo, hi, conf in PERFORMANCE.get(slug or "", [])]
             return httpx.Response(200, json=rows if "order" in params else data.unordered(rows))
-        if path in ("measure_co_benefits", "measure_constraints", "measure_site_requirements", "measure_evidence"):
+        if path == "measure_constraints":
+            rows = [{"measure_id": measure_id(slug), "constraint_type_code": code, "compatibility": compat,
+                     "penalty_factor": 1.0, "explanation": why} for slug, code, compat, why in CONSTRAINTS]
+            if slug is not None:
+                rows = [r for r in rows if r["measure_id"] == mid]
+            codes = params.get("constraint_type_code", "")
+            if codes.startswith("in.("):
+                rows = [r for r in rows if r["constraint_type_code"] in codes[4:-1].split(",")]
+            return httpx.Response(200, json=rows if "order" in params else data.unordered(rows))
+        if path in ("measure_co_benefits", "measure_site_requirements", "measure_evidence"):
             return httpx.Response(200, json=[])
         if path == "policy_profiles":
             name = _eq(params, "name")

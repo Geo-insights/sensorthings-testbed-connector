@@ -392,6 +392,17 @@ def _supabase_handler(request: httpx.Request) -> httpx.Response:
                 "gemeente_code": "GM0599", "gemeente_name": "Rotterdam", "population_density": 9000.0,
                 "match": "contains",
             }])
+        if fn == "mcp_site_context":
+            # Stadsdriehoek, Rotterdam, as production answered on 2026-12-10: no whitelisted
+            # constraint layer applies, so only the row carrying the buurt fields.
+            if args.get("p_buurt_code") not in (None, "BU05990110"):
+                return httpx.Response(200, json=[])
+            return httpx.Response(200, json=[{
+                "buurt_code": "BU05990110", "buurt_name": "Stadsdriehoek", "gemeente_code": "GM0599",
+                "gemeente_name": "Rotterdam", "address_density": 7013.0, "address_density_pct": 98.7,
+                "constraint_code": None, "constraint_label": None, "at_point": None, "buurt_share": None,
+                "layer_coverage": None, "source": None,
+            }])
         if fn == "resolve_mcp_access":
             row = _KEY_ROWS.get(str(args.get("p_key_hash")))
             return httpx.Response(200, json=[row] if row else [])

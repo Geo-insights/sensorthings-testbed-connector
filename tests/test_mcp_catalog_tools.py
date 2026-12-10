@@ -626,3 +626,266 @@ async def test_a_tree_shows_the_owners_prices_per_setting_and_stays_ranked():
     assert {(p.label, p.capex, p.opex) for p in tree.cost.prices} == {("paved", 5655, 50), ("green", 900, 50)}
     cost = next(c for c in tree.contributions if c.criterion == "cost")
     assert cost.imputed and cost.value > 0
+
+
+# -- issuer_level (connector #65) ----------------------------------------------------
+
+
+@pytest.mark.parametrize(("identifier", "url", "level"), [
+    ("gmb-2024-123456", None, "gemeente"),
+    ("prb-2025-19188", "https://zoek.officielebekendmakingen.nl/gmb-2025-1.html", "provincie"),  # identifier wins
+    (None, "https://zoek.officielebekendmakingen.nl/prb-2025-19188.html", "provincie"),
+    (None, "https://zoek.officielebekendmakingen.nl/wsb-2023-77.html", "waterschap"),
+    ("STCRT-2022-1", None, "rijk"),
+    ("", "https://example.test/regeling.pdf", "unknown"),
+    (None, None, "unknown"),
+    ("xgmb-2024-1", "https://example.test/notgmb-2024", "unknown"),
+])
+def test_issuer_level_comes_from_the_publication_type(identifier, url, level):
+    assert catalog_tools.issuer_level(identifier, url) == level
+
+
+def _issuer_rows() -> list[dict]:
+    return [
+        _policy_row("Provinciale regel", "Rain Garden", document_identifier="prb-2025-19188",
+                    source_url="https://zoek.officielebekendmakingen.nl/prb-2025-19188.html"),
+        _policy_row("Eigen regel", "Green Roof", document_identifier="gmb-2024-1",
+                    source_url="https://zoek.officielebekendmakingen.nl/gmb-2024-1.html"),
+        _policy_row("Onbekend", "Green Roof", source_url="https://example.test/regeling.pdf"),
+        _policy_row("Tweede eigen regel", "Green Roof", document_identifier="gmb-2023-9"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_municipalitys_own_rules_come_first_and_the_split_is_counted():
+    """#65: Utrecht's answer showed a provincial budget line (prb-) as one of the city's rules."""
+    client = AsyncMock()
+    client.get.return_value = _issuer_rows()
+    result = await catalog_tools.get_policy_requirements(client, "GM0344")
+    assert [(r.requirement_text, r.issuer_level) for r in result.requirements] == [
+        ("Eigen regel", "gemeente"), ("Tweede eigen regel", "gemeente"),
+        ("Provinciale regel", "provincie"), ("Onbekend", "unknown")]
+    assert result.issuer_counts == {"gemeente": 2, "provincie": 1, "unknown": 1}
+    assert result.issuer_level is None
+    assert "or" not in client.get.call_args.kwargs["params"]
+
+
+@pytest.mark.asyncio
+async def test_the_issuer_filter_narrows_the_read_and_checks_each_rule():
+    client = AsyncMock()
+    client.get.return_value = _issuer_rows()  # the fake ignores the filter; the tool re-checks
+    result = await catalog_tools.get_policy_requirements(client, "GM0344", issuer="provincie")
+    assert [r.requirement_text for r in result.requirements] == ["Provinciale regel"]
+    assert result.issuer_counts == {"provincie": 1} and result.issuer_level == "provincie"
+    assert client.get.call_args.kwargs["params"]["or"] == \
+        "(document_identifier.like.prb-*,source_url.like.*/prb-*)"
+
+
+@pytest.mark.asyncio
+async def test_unknown_issuers_are_filtered_after_the_read():
+    client = AsyncMock()
+    client.get.return_value = _issuer_rows()
+    result = await catalog_tools.get_policy_requirements(client, "GM0344", issuer="unknown")
+    assert [r.requirement_text for r in result.requirements] == ["Onbekend"]
+    assert "or" not in client.get.call_args.kwargs["params"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_issuer_level_is_an_error():
+    client = AsyncMock()
+    with pytest.raises(ToolError, match="invalid_issuer_level"):
+        await catalog_tools.get_policy_requirements(client, "GM0344", issuer="europa")
+    client.get.assert_not_called()
+
+
+# -- rank_measures: compact insufficient_data -------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_unranked_measures_get_one_short_reason_and_a_count():
+    client = _rank_client([
+        {"id": f"id-{i}", "name": f"M{i}", "slug": f"m{i}", "category": "biodiversity",
+         "bgi_measure_scores": [{"goal": "heat", "score": 50}], "measure_costs": []} for i in range(3)
+    ])
+    result = await catalog_tools.rank_measures(client, "GM0344", limit=1)
+    assert result.insufficient_count == 3
+    assert result.insufficient_data[0].model_dump() == {
+        "slug": "m0", "name": "M0",
+        "reason": "no score for flood, drought, biodiversity (25% of the goal weight has real scores)"}
+
+
+# -- rank_measures: site context (connector #64), information only ------------------------
+
+
+_UTRECHT = {"cbs_code": "GM0344", "name": "Utrecht"}
+
+
+def _site(code: str | None = None, *, gemeente: str = "GM0344", **extra: object) -> dict:
+    return {"buurt_code": "BU03440123", "buurt_name": "Lombok-West", "gemeente_code": gemeente,
+            "gemeente_name": "Utrecht" if gemeente == "GM0344" else "Elders", "address_density": 4517.0,
+            "address_density_pct": 96.6, "constraint_code": code, "constraint_label": None, "at_point": None,
+            "buurt_share": None, "layer_coverage": None, "source": None, **extra}
+
+
+def _missing_function() -> Exception:
+    import httpx
+
+    request = httpx.Request("POST", "http://supabase.test/rest/v1/rpc/mcp_site_context")
+    response = httpx.Response(404, json={"code": "PGRST202", "message": "Could not find the function"},
+                              request=request)
+    return httpx.HTTPStatusError("404", request=request, response=response)
+
+
+def _sited_client(site_rows: object, rules: list[dict] | None = None, context_at: list[dict] | None = None,
+                  ) -> AsyncMock:
+    measures = [
+        {"id": "a", "name": "Rain garden", "slug": "rain-garden", "category": "water_retention",
+         "scale": "site", "urban_form_suitability": "{urban,suburban}",
+         "bgi_measure_scores": _full_scores(60), "measure_costs": _m2_costs(100, 6)},
+        {"id": "b", "name": "Salt marsh", "slug": "managed-salt-marsh", "category": "biodiversity",
+         "scale": "basin", "urban_form_suitability": None,
+         "bgi_measure_scores": _full_scores(40), "measure_costs": _m2_costs(50, 1)},
+    ]
+    client = _rank_client(measures)
+
+    async def rpc(name: str, **kwargs):  # type: ignore[no-untyped-def]
+        if name == "mcp_find_municipalities":
+            return [_UTRECHT]
+        if name == "mcp_context_at":
+            return context_at or []
+        if isinstance(site_rows, Exception):
+            raise site_rows
+        return site_rows
+
+    inner_get = client.get.side_effect
+
+    async def get(table: str, **kwargs):  # type: ignore[no-untyped-def]
+        if table == "measure_constraints":
+            return rules or []
+        return await inner_get(table, **kwargs)
+
+    client.rpc.side_effect = rpc
+    client.get.side_effect = get
+    return client
+
+
+@pytest.mark.asyncio
+async def test_a_site_labels_each_measure_and_never_changes_the_order():
+    rules = [{"measure_id": "a", "constraint_type_code": "groundwater_protection", "compatibility": "incompatible",
+              "explanation": "Infiltration measures are not allowed in groundwater protection zones"}]
+    client = _sited_client([_site(), _site("groundwater_protection", at_point=True, buurt_share=0.3,
+                                           layer_coverage="national", source="PDOK")], rules)
+    plain = await catalog_tools.rank_measures(client, "GM0344")
+    sited = await catalog_tools.rank_measures(client, "GM0344", lat=52.0905, lon=5.096)
+
+    assert [(m.slug, m.final_score, m.score_range) for m in sited.measures] == \
+        [(m.slug, m.final_score, m.score_range) for m in plain.measures]
+    assert sited.context_used.site == "point"
+    detail = sited.context_used.site_detail
+    assert detail is not None and detail.buurt_code == "BU03440123" and detail.address_density_pct == 96.6
+    assert detail.urbanity == "very strongly urban (CBS class 1)"
+    assert {layer.code: layer.status for layer in detail.layers} == {
+        "natura2000": "not_found", "groundwater_protection": "applies", "monument_zone": "not_evaluated"}
+
+    by_slug = {m.slug: m for m in sited.measures}
+    garden, marsh = by_slug["rain-garden"], by_slug["managed-salt-marsh"]
+    assert garden.feasibility == marsh.feasibility == "permit_or_assessment_needed"
+    assert [(c.code, c.at_point, c.buurt_share, c.compatibility) for c in garden.constraints] == \
+        [("groundwater_protection", True, 0.3, "incompatible")]
+    assert marsh.constraints[0].compatibility is None  # the catalogue has no rule for it
+    assert (garden.urban_form_fit, marsh.urban_form_fit) == ("fits", "unknown")
+    assert any("same for every municipality and every site" in c for c in sited.caveats)
+    assert any("groundwater protection area" in c and "not that a measure is impossible" in c
+               for c in sited.caveats)
+    params = next(c.kwargs["params"] for c in client.get.call_args_list if c.args[0] == "measure_constraints")
+    assert params["constraint_type_code"] == "in.(groundwater_protection)"
+    assert params["order"].startswith("measure_id.asc")
+    site_call = next(c for c in client.rpc.call_args_list if c.args[0] == "mcp_site_context")
+    assert site_call.kwargs["params"] == {"p_lat": 52.0905, "p_lon": 5.096, "p_buurt_code": None}
+
+
+@pytest.mark.asyncio
+async def test_without_any_applying_layer_no_rules_are_read_and_nothing_is_claimed_clear():
+    client = _sited_client([_site()])
+    result = await catalog_tools.rank_measures(client, "GM0344", buurt_code="bu03440123")
+    assert result.context_used.site == "buurt"
+    # The townscape layer covers part of the country, so "no known constraint" would overclaim.
+    assert {m.feasibility for m in result.measures} == {"not_evaluated"}
+    assert all(c.args[0] != "measure_constraints" for c in client.get.call_args_list)
+    site_call = next(c for c in client.rpc.call_args_list if c.args[0] == "mcp_site_context")
+    assert site_call.kwargs["params"]["p_buurt_code"] == "BU03440123"
+
+
+@pytest.mark.asyncio
+async def test_a_site_in_another_municipality_is_refused():
+    client = _sited_client([_site(gemeente="GM0599")])
+    with pytest.raises(ToolError, match="location_outside_municipality") as info:
+        await catalog_tools.rank_measures(client, "GM0344", lat=51.92, lon=4.47)
+    assert "gemeente_code=GM0599" in str(info.value)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_site_function_still_answers_without_the_site():
+    """Before the owner runs migration 071, PostgREST answers 404 / PGRST202."""
+    client = _sited_client(_missing_function(), context_at=[{"gemeente_code": "GM0344", "gemeente_name": "Utrecht"}])
+    result = await catalog_tools.rank_measures(client, "GM0344", lat=52.0905, lon=5.096)
+    assert result.context_used.site == "unavailable" and result.context_used.site_detail is None
+    assert {m.feasibility for m in result.measures} == {"not_evaluated"}
+    assert {m.urban_form_fit for m in result.measures} == {None}
+    assert any("not available on this server yet" in c for c in result.caveats)
+    assert any("same for every municipality" in c for c in result.caveats)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_site_function_still_refuses_another_municipality():
+    point = _sited_client(_missing_function(), context_at=[{"gemeente_code": "GM0599", "gemeente_name": "Rotterdam"}])
+    with pytest.raises(ToolError, match="location_outside_municipality"):
+        await catalog_tools.rank_measures(point, "GM0344", lat=51.92, lon=4.47)
+    buurt = _sited_client(_missing_function())
+    with pytest.raises(ToolError, match="location_outside_municipality"):
+        await catalog_tools.rank_measures(buurt, "GM0344", buurt_code="BU05990110")
+
+
+@pytest.mark.asyncio
+async def test_other_site_failures_are_not_hidden():
+    import httpx
+
+    request = httpx.Request("POST", "http://supabase.test/rest/v1/rpc/mcp_site_context")
+    failure = httpx.HTTPStatusError("500", request=request, response=httpx.Response(500, request=request))
+    with pytest.raises(httpx.HTTPStatusError):
+        await catalog_tools.rank_measures(_sited_client(failure), "GM0344", lat=52.0905, lon=5.096)
+
+
+@pytest.mark.asyncio
+async def test_a_buurt_or_point_without_a_neighbourhood_is_an_error():
+    with pytest.raises(ToolError, match="buurt_not_found"):
+        await catalog_tools.rank_measures(_sited_client([]), "GM0344", buurt_code="BU03449999")
+    with pytest.raises(ToolError, match="location_not_found"):
+        await catalog_tools.rank_measures(_sited_client([]), "GM0344", lat=52.0905, lon=5.096)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kwargs", "code"), [
+    ({"lat": 52.09}, "invalid_site"),
+    ({"lon": 5.09}, "invalid_site"),
+    ({"lat": 52.09, "lon": 5.09, "buurt_code": "BU03440123"}, "invalid_site"),
+    ({"buurt_code": "BU0344"}, "invalid_buurt_code"),
+    ({"buurt_code": "BU0344012%"}, "invalid_buurt_code"),
+    ({"lat": 48.85, "lon": 2.35}, "outside_coverage"),
+    ({"lat": float("nan"), "lon": 5.0}, "invalid_coordinates"),
+])
+async def test_site_arguments_are_checked_before_any_query(kwargs: dict, code: str):
+    client = _sited_client([_site()])
+    with pytest.raises(ToolError, match=code):
+        await catalog_tools.rank_measures(client, "GM0344", **kwargs)
+    client.rpc.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_amsterdams_lettered_buurt_codes_are_accepted():
+    """517 Amsterdam buurten have codes like BU0363AD01."""
+    client = _sited_client([])
+    with pytest.raises(ToolError, match="buurt_not_found"):  # checked, sent, and not in the fake
+        await catalog_tools.rank_measures(client, "GM0344", buurt_code="BU0363AD01")
+    site_call = next(c for c in client.rpc.call_args_list if c.args[0] == "mcp_site_context")
+    assert site_call.kwargs["params"]["p_buurt_code"] == "BU0363AD01"

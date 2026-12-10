@@ -252,6 +252,63 @@ def test_empty_and_parameter_checks():
     assert not C.parameter_display(params, "p", "water_level", "Water level").passed
 
 
+def _sited(feasibility: str = "not_evaluated", coverage: str = "partial", **measure: Any) -> dict[str, Any]:
+    data = _rank(["a"])
+    data["measures"][0].update({"feasibility": feasibility, "urban_form_fit": "fits", **measure})
+    data["context_used"] = {"municipality_policy": "not_used", "site": "point", "site_detail": {"layers": [
+        {"code": "natura2000", "coverage": "national", "status": "not_found"},
+        {"code": "monument_zone", "coverage": coverage, "status": "not_found" if coverage == "national"
+         else "not_evaluated"}]}}
+    return data
+
+
+def test_site_declared():
+    assert C.site_declared(_calls(r=_sited()), "r").passed
+    assert not C.site_declared(_calls(r=_rank(["a"])), "r").passed  # a site given, not_evaluated
+    assert not C.site_declared(_calls(r=_sited(urban_form_fit=None)), "r").passed
+    assert not C.site_declared(_calls(r=_sited("permit_or_assessment_needed")), "r").passed  # names none
+    named = _sited("permit_or_assessment_needed", constraints=[{"code": "natura2000"}])
+    assert C.site_declared(_calls(r=named), "r").passed
+    unavailable = _rank(["a"], context_used={"site": "unavailable"})
+    assert not C.site_declared(_calls(r=unavailable), "r").passed
+    unavailable["caveats"] = ["The site check is not available"]
+    assert C.site_declared(_calls(r=unavailable), "r").passed
+
+
+def test_clear_only_with_national_coverage():
+    assert C.clear_only_with_national_coverage(_calls(r=_sited()), "r").passed
+    assert C.clear_only_with_national_coverage(_calls(r=_sited("no_known_constraint", "national")), "r").passed
+    assert not C.clear_only_with_national_coverage(_calls(r=_sited("no_known_constraint")), "r").passed
+
+
+def test_same_order():
+    assert C.same_order(_calls(a=_rank(["x", "y"]), b=_rank(["x", "y"])), "a", "b").passed
+    assert not C.same_order(_calls(a=_rank(["x", "y"]), b=_rank(["y", "x"])), "a", "b").passed
+    rescored = _rank(["x", "y"])
+    rescored["measures"][1]["final_score"] = 9.0
+    assert not C.same_order(_calls(a=_rank(["x", "y"]), b=rescored), "a", "b").passed
+
+
+def test_insufficient_compact():
+    ok = _rank([], insufficient_data=[{"slug": "b", "name": "B", "reason": "no score for heat"}],
+               insufficient_count=1)
+    assert C.insufficient_compact(_calls(r=ok), "r", 100).passed
+    assert not C.insufficient_compact(_calls(r=ok), "r", 10).passed  # reason too long
+    assert not C.insufficient_compact(_calls(r={**ok, "insufficient_count": 2}), "r", 100).passed
+    old = {**ok, "insufficient_data": [{"slug": "b", "name": "B", "reason": "x", "reasons": ["a", "b"]}]}
+    assert not C.insufficient_compact(_calls(r=old), "r", 100).passed
+
+
+def test_own_rules_first():
+    def policy(*levels: str) -> dict[str, Any]:
+        return {"requirements": [{"issuer_level": lvl} for lvl in levels], "issuer_counts": {"gemeente": 1}}
+
+    assert C.own_rules_first(_calls(p=policy("gemeente", "gemeente", "provincie", "unknown")), "p").passed
+    assert C.own_rules_first(_calls(p=policy()), "p").passed
+    assert not C.own_rules_first(_calls(p=policy("provincie", "gemeente")), "p").passed
+    assert not C.own_rules_first(_calls(p={"requirements": []}), "p").passed
+
+
 def test_size_checks():
     calls = {"a": [Outcome(True, {}, 50)], "b": [Outcome(True, {}, 60), Outcome(True, {}, 70)]}
     assert C.max_size(calls, "b", 70).passed and not C.max_size(calls, "b", 69).passed

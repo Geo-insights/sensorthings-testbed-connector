@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import BaseModel, Field
 
@@ -117,6 +117,10 @@ class MeasureDetail(BaseModel):
     last_updated: str | None = None
 
 
+IssuerLevel = Literal["gemeente", "provincie", "waterschap", "rijk", "unknown"]
+ISSUER_LEVELS: tuple[str, ...] = get_args(IssuerLevel)
+
+
 class PolicyRequirement(BaseModel):
     requirement_type: str
     requirement_text: str
@@ -141,12 +145,29 @@ class PolicyRequirement(BaseModel):
             "gives no end date. Do not present an unknown subsidy as open: check the source"
         ),
     )
+    issuer_level: IssuerLevel = Field(
+        default="unknown",
+        description=(
+            "Who issued the document, from its official publication type: gemeente (gmb-, the "
+            "municipality's own rule), provincie (prb-), waterschap (wsb-), rijk (stcrt-); unknown when "
+            "the document identifier and URL do not say. Present rules of other authorities as such, "
+            "not as the municipality's own"
+        ),
+    )
 
 
 class PolicyResult(BaseModel):
     gemeente_code: str
     gemeente_name: str
-    requirements: list[PolicyRequirement]
+    issuer_level: IssuerLevel | None = Field(default=None, description="The issuer_level filter, as given "
+                                                                       "(None: every issuer)")
+    requirements: list[PolicyRequirement] = Field(
+        description="The municipality's own rules (issuer_level gemeente) first, then those of other "
+                    "authorities (provincie, waterschap, rijk, unknown); within each, by type and newest first")
+    issuer_counts: dict[str, int] = Field(
+        default_factory=dict,
+        description="Requirements found per issuer_level, before limit: how many are the municipality's own "
+                    "(gemeente) and how many come from other authorities")
     count: int
     truncated: bool = Field(
         default=False,
@@ -232,11 +253,20 @@ class RankedMeasure(BaseModel):
     weakest_criterion: str = Field(description="The criterion that costs this measure the most points "
                                                "(largest weight x (100 - value))")
     cost: RankCost
-    feasibility: Literal["not_evaluated"] = Field(
+    feasibility: Literal["permit_or_assessment_needed", "no_known_constraint", "not_evaluated"] = Field(
         default="not_evaluated",
-        description="Whether the measure fits a site. not_evaluated: no site was checked (constraints such as "
-                    "monuments, Natura 2000 or cables are not part of this ranking)",
+        description="Information only, never part of the score. permit_or_assessment_needed: a protected area "
+                    "applies at the site (see constraints); no_known_constraint: none of the national layers "
+                    "applies; not_evaluated: no site was given, or a layer that does not cover the whole "
+                    "country found nothing. Cables, space and soil are never checked",
     )
+    constraints: list[SiteConstraint] = Field(default_factory=list,
+                                              description="The constraint layers that apply at the site")
+    urban_form_fit: Literal["fits", "unlikely_fit", "unknown"] | None = Field(
+        default=None,
+        description="Information only, not a screen: the buurt's density class against the catalogue's "
+                    "urban_form_suitability (a heuristic). None: no site was given")
+    urban_form_note: str | None = Field(default=None, description="Why urban_form_fit says what it says")
     scale: str | None = Field(default=None, description="Information only: the scale the measure works at")
     urban_form_suitability: str | None = Field(default=None, description="Information only, not used in the score")
     maintenance_level: str | None = None
@@ -247,19 +277,62 @@ class RankedMeasure(BaseModel):
 
 
 class InsufficientMeasure(BaseModel):
-    measure_id: str
+    slug: str = Field(description="The measure's slug (its UUID if it has none), for get_measure_detail")
     name: str
-    slug: str | None = None
-    goal_completeness: float = Field(description="Share of the goal weight on real scores (below 0.6)")
-    missing: list[str] = Field(description="Goal criteria without a usable score")
-    reasons: list[str]
+    reason: str = Field(description="Which goal scores are missing or under review")
+
+
+class SiteConstraint(BaseModel):
+    code: str = Field(description="The constraint layer: natura2000, groundwater_protection or monument_zone "
+                                  "(protected townscapes only)")
+    label: str
+    at_point: bool | None = Field(default=None, description="For a point: whether the point lies in the area")
+    buurt_share: float | None = Field(default=None, description="Share of the buurt inside the area, 0-1")
+    compatibility: str | None = Field(
+        default=None,
+        description="The catalogue's rule for this measure and this constraint (measure_constraints), not yet "
+                    "reviewed: read 'incompatible' as 'needs a permit or an assessment', not as impossible. "
+                    "None: the catalogue has no rule for it")
+    explanation: str | None = None
+
+
+class SiteLayerStatus(BaseModel):
+    code: str
+    label: str
+    coverage: Literal["national", "partial"] = Field(
+        description="national: the layer covers the whole country, so 'not_found' means none there; "
+                    "partial: it covers only part of it, so absence says nothing")
+    status: Literal["applies", "nearby", "not_found", "not_evaluated"] = Field(
+        description="applies: at the point (or in part of the buurt); nearby: in the point's buurt but not at "
+                    "the point; not_found: checked, none (national layers only); not_evaluated: the layer does "
+                    "not cover the whole country and nothing was found")
+    at_point: bool | None = None
+    buurt_share: float | None = None
+    source: str | None = None
+
+
+class SiteDetail(BaseModel):
+    buurt_code: str | None = None
+    buurt_name: str | None = None
+    gemeente_code: str | None = None
+    address_density: float | None = Field(default=None, description="Addresses per km2 around the buurt "
+                                                                    "(CBS omgevingsadressendichtheid)")
+    address_density_pct: float | None = Field(default=None, description="The buurt's percentile among all "
+                                                                        "Dutch buurten, 0-100")
+    urbanity: str | None = Field(default=None, description="CBS urbanity class from address_density")
+    layers: list[SiteLayerStatus] = Field(default_factory=list, description="Every constraint layer checked")
+    used_for: str = Field(default="information only: shown per measure, never changes a score or the order")
 
 
 class RankContext(BaseModel):
     municipality_policy: Literal["not_used"] = Field(
         default="not_used", description="Municipal policy and subsidies are not part of the score")
-    site: Literal["not_evaluated"] = Field(
-        default="not_evaluated", description="No site or neighbourhood was checked")
+    site: Literal["point", "buurt", "not_evaluated", "unavailable"] = Field(
+        default="not_evaluated",
+        description="point / buurt: the site given was checked for constraints and urban form (information "
+                    "only); not_evaluated: no site was given; unavailable: a site was given but the site "
+                    "check could not run (see caveats)")
+    site_detail: SiteDetail | None = Field(default=None, description="What the site check found, when it ran")
 
 
 class RankResult(BaseModel):
@@ -286,8 +359,9 @@ class RankResult(BaseModel):
     count: int
     insufficient_data: list[InsufficientMeasure] = Field(
         default_factory=list,
-        description="Measures not ranked because too little of their goal weight rests on real scores",
+        description="Measures not ranked because less than 60% of their goal weight rests on real scores",
     )
+    insufficient_count: int = Field(default=0, description="Number of measures in insufficient_data")
     last_updated: str | None = None
 
 

@@ -7,13 +7,16 @@ from __future__ import annotations
 
 import datetime
 import logging
+import re
 from collections.abc import Iterable
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
+import httpx
 from mcp.server.mcpserver.exceptions import ToolError
 
 from mcp_server import ranking
 from mcp_server.catalog_schemas import (
+    ISSUER_LEVELS,
     CoBenefit,
     CompareResult,
     ComparisonEntry,
@@ -24,6 +27,7 @@ from mcp_server.catalog_schemas import (
     CriterionWeight,
     GoalScore,
     InsufficientMeasure,
+    IssuerLevel,
     MeasureDetail,
     MeasureSummary,
     MunicipalityInfo,
@@ -36,6 +40,9 @@ from mcp_server.catalog_schemas import (
     RankedMeasure,
     RankResult,
     SearchMeasuresResult,
+    SiteConstraint,
+    SiteDetail,
+    SiteLayerStatus,
     SiteRequirements,
     UnitPrice,
 )
@@ -383,6 +390,26 @@ async def _measure_detail(
     return detail, measure
 
 
+# The publication type in an official document identifier (zoek.officielebekendmakingen.nl)
+# names who issued it: Gemeenteblad, Provinciaal blad, Waterschapsblad, Staatscourant. Utrecht's
+# answer used to show a provincial budget line (prb-2025-19188) as one of the city's own rules.
+_ISSUER_BY_PREFIX: dict[str, IssuerLevel] = {
+    "gmb": "gemeente", "prb": "provincie", "wsb": "waterschap", "stcrt": "rijk",
+}
+_IDENTIFIER_RE = re.compile(r"^(gmb|prb|wsb|stcrt)-\d{4}-\d+", re.IGNORECASE)
+_SOURCE_URL_RE = re.compile(r"/(gmb|prb|wsb|stcrt)-\d{4}-\d+", re.IGNORECASE)
+_ISSUER_ORDER = {level: i for i, level in enumerate(ISSUER_LEVELS)}
+
+
+def issuer_level(document_identifier: Any, source_url: Any) -> IssuerLevel:
+    """Who issued a rule, from the document identifier, else the source URL; unknown if neither says."""
+    for value, pattern in ((document_identifier, _IDENTIFIER_RE), (source_url, _SOURCE_URL_RE)):
+        match = pattern.search(value.strip()) if isinstance(value, str) else None
+        if match:
+            return _ISSUER_BY_PREFIX[match.group(1).lower()]
+    return "unknown"
+
+
 def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
     if not valid_until:
         return "unknown"
@@ -398,9 +425,11 @@ async def get_policy_requirements(
     gemeente_code_or_name: str,
     measure_slug: str | None = None,
     limit: int = 20,
+    issuer: str | None = None,
 ) -> PolicyResult:
     """Per-municipality regulatory requirements from Officiele Bekendmakingen."""
     limit = _check_limit(limit, 100)
+    level = cast("IssuerLevel | None", check_choice("issuer_level", issuer, ISSUER_LEVELS))
     # Resolve name to code if needed
     raw = gemeente_code_or_name.strip()
     if not raw:
@@ -461,6 +490,13 @@ async def get_policy_requirements(
         params["select"] = params["select"].replace("bgi_measures(name,slug)", "bgi_measures!inner(name,slug)")
         params["bgi_measures.slug"] = f"eq.{slug}"
 
+    prefix = next((p for p, lvl in _ISSUER_BY_PREFIX.items() if lvl == level), None)
+    if prefix is not None:
+        # Narrow the read to that issuer's documents, so the row cap is spent on them (Eindhoven
+        # has 4,000+ rows); the exact test is issuer_level() below. "unknown" has no prefix to
+        # filter on and is filtered after the read.
+        params["or"] = f"(document_identifier.like.{prefix}-*,source_url.like.*/{prefix}-*)"
+
     rows = await client.get("measure_policy_context", params=params)
     rows_cut = len(rows) > _POLICY_ROW_CAP
     rows = rows[:_POLICY_ROW_CAP]
@@ -495,15 +531,24 @@ async def get_policy_requirements(
             quantitative_unit=r.get("quantitative_unit"),
             valid_until=valid_until,
             validity=_validity(valid_until, today),
+            issuer_level=issuer_level(r.get("document_identifier"), r.get("source_url")),
         )
-    requirements = list(grouped.values())
+    requirements = [q for q in grouped.values() if level is None or q.issuer_level == level]
+    # The municipality's own rules first, then those of other authorities; the sort is
+    # stable, so within each issuer the order stays by type and newest document first.
+    requirements.sort(key=lambda q: _ISSUER_ORDER[q.issuer_level])
+    issuer_counts: dict[str, int] = {}
+    for q in requirements:
+        issuer_counts[q.issuer_level] = issuer_counts.get(q.issuer_level, 0) + 1
     truncated = rows_cut or len(requirements) > limit
     requirements = requirements[:limit]
 
     return PolicyResult(
         gemeente_code=gemeente_code,
         gemeente_name=gemeente_name,
+        issuer_level=level,
         requirements=requirements,
+        issuer_counts=issuer_counts,
         count=len(requirements),
         truncated=truncated,
         # When the requirements were extracted from their documents (document_date is per rule).
@@ -579,17 +624,187 @@ _RANK_SCORING = (
     "tier's first measure share its tier."
 )
 
-_RANK_CAVEATS = (
-    "This ranking is not place-specific yet: it ranks the national catalogue with the policy profile only, "
-    "so it is the same for every municipality. The municipality is used for its name.",
+_CAVEAT_NOT_PLACE_SPECIFIC = (
+    "This ranking is not place-specific: it ranks the national catalogue with the policy profile only, "
+    "so it is the same for every municipality. The municipality is used for its name."
+)
+_CAVEAT_SITE_INFO_ONLY = (
+    "The order is the same for every municipality and every site: the site check is information only and "
+    "never changes a score or the order (owner decision 2026-12-10, until each constraint rule has been "
+    "reviewed). Use feasibility, constraints and urban_form_fit per measure to discuss the site."
+)
+_CAVEAT_SCORES = (
     "The catalogue scores are under review (heat in particular is being redefined as outdoor thermal "
-    "comfort). Treat positions as indicative: compare tiers, not #1 against #2.",
+    "comfort). Treat positions as indicative: compare tiers, not #1 against #2."
+)
+_CAVEAT_NO_SITE = (
     "No site was checked: monuments, Natura 2000, groundwater protection, cables and space are not part "
-    "of this ranking, so feasibility is not_evaluated for every measure.",
+    "of this ranking, so feasibility is not_evaluated for every measure. Give lat and lon, or buurt_code, "
+    "to see which protected areas apply there."
+)
+_CAVEAT_SITE_UNAVAILABLE = (
+    "A site was given, but the site check is not available on this server yet (the database function "
+    "mcp_site_context is missing): no protected area or urban form was checked, so feasibility is "
+    "not_evaluated for every measure."
+)
+_CAVEAT_URBAN_FORM = (
+    "urban_form_fit compares the buurt's CBS urbanity class (from its address density) with the catalogue's "
+    "urban_form_suitability tags. It is a heuristic shown as information; it does not screen measures out."
+)
+_CAVEATS_AFTER = (
     "Municipal policy and subsidies are not part of the score; get_policy_requirements lists them.",
     "Costs are compared only per m2. A measure priced per unit, per metre or as a lump sum shows its real "
     "price, but its cost criterion uses a fixed reference value (imputed).",
 )
+
+# The site function's error when it does not exist yet (before the owner runs migration 071):
+# PostgREST answers 404 with code PGRST202. The ranking then still answers, without the site.
+_FUNCTION_MISSING = "PGRST202"
+# BU + the municipality's 4 digits + wijk and buurt. Usually digits, but Amsterdam's 517
+# buurten use letters (BU0363AD01), so the last four may be letters or digits.
+_BUURT_CODE_RE = re.compile(r"^BU\d{4}[0-9A-Z]{4}$")
+
+
+def _site_caveat(site: ranking.Site) -> str:
+    where = (f"the point in buurt {site.buurt_name} ({site.buurt_code})" if site.mode == "point"
+             else f"buurt {site.buurt_name} ({site.buurt_code})")
+    applying = [f"{f.label} ({f.code}" + (f", {f.buurt_share:.0%} of the buurt" if f.buurt_share else "") + ")"
+                for f in site.applying]
+    found = ("applies: " + "; ".join(applying)) if applying else "no protected area applies"
+    partial = [f.label for f in site.layers if f.coverage == "partial" and f.status != "applies"]
+    gap = (f" The layer of {', '.join(partial)} covers only part of the country, so finding none there means "
+           "nothing (not_evaluated)." if partial else "")
+    return (f"Site check at {where}: {found}. A protected area means a permit or an assessment is needed, not "
+            "that a measure is impossible; the catalogue's constraint rules are not reviewed yet." + gap +
+            " Cables, available space, soil and groundwater depth are not checked.")
+
+
+def _check_site_args(lat: float | None, lon: float | None, buurt_code: str | None) -> tuple[str | None, str | None]:
+    """(mode, buurt_code): "point", "buurt" or None, checked before any query."""
+    buurt = (buurt_code or "").strip().upper() or None
+    if (lat is None) != (lon is None):
+        raise ToolError(_error_json(
+            "invalid_site", "A site point needs both lat and lon",
+            "Give lat and lon together (WGS84), or buurt_code instead, or neither for no site check",
+        ))
+    if lat is not None and buurt is not None:
+        raise ToolError(_error_json(
+            "invalid_site", "Give a point (lat and lon) or a buurt_code, not both",
+            "Leave out buurt_code to check the point, or lat and lon to check the whole buurt",
+        ))
+    if lat is not None and lon is not None:
+        if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+            raise ToolError(_error_json(
+                "invalid_coordinates", f"Coordinates lat={lat}, lon={lon} are outside valid range",
+                "Latitude must be -90..90, longitude -180..180",
+            ))
+        check_coverage(lat, lon, "context")
+        return "point", None
+    if buurt is not None:
+        if not _BUURT_CODE_RE.match(buurt):
+            raise ToolError(_error_json(
+                "invalid_buurt_code", f"'{echo(buurt_code)}' is not a CBS buurt code",
+                "Use BU and 8 characters (e.g. BU03440123, BU0363AD01); get_context_summary gives the code of a point",
+            ))
+        return "buurt", buurt
+    return None, None
+
+
+def _outside(found_code: str, found_name: str | None, gemeente_code: str, gemeente_name: str) -> ToolError:
+    place = f"{found_name} ({found_code})" if found_name else found_code
+    return ToolError(_error_json(
+        "location_outside_municipality",
+        f"The site lies in {place}, not in {gemeente_name} ({gemeente_code})",
+        f"Use gemeente_code={found_code} for this site, or give a site inside {gemeente_name}",
+    ))
+
+
+def _function_missing(exc: Exception) -> bool:
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    try:
+        code = exc.response.json().get("code")
+    except (ValueError, AttributeError):
+        code = None
+    return code == _FUNCTION_MISSING or (code is None and exc.response.status_code == 404)
+
+
+async def _site_context(
+    client: SupabaseReadClient, mode: str, lat: float | None, lon: float | None, buurt: str | None,
+    gemeente_code: str, gemeente_name: str,
+) -> ranking.Site | None:
+    """The site, or None when the site function does not exist yet. Refuses a site in another municipality."""
+    try:
+        rows = await client.rpc("mcp_site_context", params={"p_lat": lat, "p_lon": lon, "p_buurt_code": buurt})
+    except httpx.HTTPStatusError as exc:
+        if not _function_missing(exc):
+            raise
+        logger.warning("rank_measures: mcp_site_context is missing; ranking without the site")
+        # Still refuse a site in another municipality: the point through mcp_context_at, a
+        # buurt by its code (BU + the 4 digits of its municipality + wijk and buurt).
+        if mode == "point":
+            found = await client.rpc("mcp_context_at", params={"p_lat": lat, "p_lon": lon})
+            row = found[0] if isinstance(found, list) and found else {}
+            code, name = row.get("gemeente_code"), row.get("gemeente_name")
+        else:
+            code, name = f"GM{(buurt or '')[2:6]}", None
+        if code and code != gemeente_code:
+            raise _outside(code, name, gemeente_code, gemeente_name) from None
+        return None
+
+    site = ranking.parse_site(rows if isinstance(rows, list) else [], mode)
+    if site.buurt_code is None:
+        if mode == "point":
+            raise ToolError(_error_json(
+                "location_not_found", f"No neighbourhood (buurt) found at lat={lat}, lon={lon}",
+                "Use a point on land in the Netherlands, or give buurt_code instead",
+            ))
+        raise ToolError(_error_json(
+            "buurt_not_found", f"No buurt with code {buurt}",
+            "get_context_summary gives the buurt_code of a point; codes follow the CBS 2024 boundaries",
+        ))
+    if site.gemeente_code and site.gemeente_code != gemeente_code:
+        raise _outside(site.gemeente_code, site.gemeente_name, gemeente_code, gemeente_name)
+    return site
+
+
+async def _constraint_rules(
+    client: SupabaseReadClient, site: ranking.Site,
+) -> dict[str, dict[str, tuple[str | None, str | None]]]:
+    """measure_id -> constraint code -> (compatibility, explanation), for the layers that apply."""
+    codes = sorted({f.code for f in site.applying})
+    if not codes:
+        return {}
+    rows = await client.get("measure_constraints", params={
+        "select": "measure_id,constraint_type_code,compatibility,explanation",
+        "constraint_type_code": f"in.({','.join(codes)})",
+        # Ordered, so a measure with two rules for one constraint answers the same way every time.
+        "order": "measure_id.asc,constraint_type_code.asc,compatibility.asc",
+        "limit": "1000",
+    })
+    rules: dict[str, dict[str, tuple[str | None, str | None]]] = {}
+    for r in rows:
+        per_measure = rules.setdefault(str(r.get("measure_id")), {})
+        code = str(r.get("constraint_type_code"))
+        if code not in per_measure:
+            per_measure[code] = (r.get("compatibility"), r.get("explanation"))
+    return rules
+
+
+def _site_detail(site: ranking.Site) -> SiteDetail:
+    cls = ranking.urbanity(site.address_density)
+    return SiteDetail(
+        buurt_code=site.buurt_code,
+        buurt_name=site.buurt_name,
+        gemeente_code=site.gemeente_code,
+        address_density=site.address_density,
+        address_density_pct=site.address_density_pct,
+        urbanity=f"{cls[1]} (CBS class {cls[0]})" if cls else None,
+        layers=[SiteLayerStatus(code=f.code, label=f.label, coverage=f.coverage,  # type: ignore[arg-type]
+                                status=f.status, at_point=f.at_point,  # type: ignore[arg-type]
+                                buurt_share=f.buurt_share, source=f.source)
+                for f in site.layers],
+    )
 
 
 def _measure_input(row: dict[str, Any]) -> ranking.MeasureInput:
@@ -626,13 +841,21 @@ async def rank_measures(
     goal: str | None = None,
     policy_profile: str = "Balanced",
     limit: int = 10,
+    lat: float | None = None,
+    lon: float | None = None,
+    buurt_code: str | None = None,
 ) -> RankResult:
-    """Rank the BGI catalogue with a policy profile (methodology rank-v2, mcp_server/ranking.py)."""
+    """Rank the BGI catalogue with a policy profile (methodology rank-v2, mcp_server/ranking.py).
+
+    With a site (lat and lon, or buurt_code), each measure also says which protected areas
+    apply there and whether it fits the buurt's urban form: information only, never a score.
+    """
     limit = _check_limit(limit, 50)
     goal = _check_goal(goal)
 
     gemeente_code = check_cbs_code(gemeente_code)
     profile = check_choice("policy_profile", policy_profile, POLICY_PROFILES) or "Balanced"
+    mode, buurt = _check_site_args(lat, lon, buurt_code)
     muni_rows = await _find_municipalities(client, code=gemeente_code, limit=1)
     if not muni_rows:
         raise ToolError(_error_json(
@@ -641,6 +864,7 @@ async def rank_measures(
             "Use lookup_municipality to find valid codes",
         ))
     gemeente_name = muni_rows[0]["name"]
+    site = await _site_context(client, mode, lat, lon, buurt, gemeente_code, gemeente_name) if mode else None
 
     # Get policy weights. An unknown profile used to fall back to Balanced silently while
     # the result still named the requested profile; now it is refused above, and a known
@@ -680,10 +904,23 @@ async def rank_measures(
     })
     rows_by_id = {str(m["id"]): m for m in measures_rows}
     outcome = ranking.rank((_measure_input(m) for m in measures_rows), weights)
+    rules = await _constraint_rules(client, site) if site else {}
 
     ranked: list[RankedMeasure] = []
     for s in outcome.ranked[:limit]:
         row = rows_by_id[s.measure.measure_id]
+        # The site is read after the scores and only labels them: nothing below feeds the order.
+        feasibility: str = "not_evaluated"
+        constraints: list[SiteConstraint] = []
+        fit: str | None = None
+        fit_note: str | None = None
+        if site is not None:
+            feasibility, applying = ranking.feasibility(site, rules.get(s.measure.measure_id, {}))
+            constraints = [SiteConstraint(code=c.finding.code, label=c.finding.label, at_point=c.finding.at_point,
+                                          buurt_share=c.finding.buurt_share, compatibility=c.compatibility,
+                                          explanation=c.explanation) for c in applying]
+            fit, fit_note = ranking.urban_form_fit(row.get("urban_form_suitability"), row.get("scale"),
+                                                   site.address_density)
         ranked.append(RankedMeasure(
             rank=s.rank,
             tier=s.tier,
@@ -704,6 +941,10 @@ async def rank_measures(
             ],
             weakest_criterion=s.weakest,
             cost=_rank_cost(s.cost),
+            feasibility=feasibility,  # type: ignore[arg-type]
+            constraints=constraints,
+            urban_form_fit=fit,  # type: ignore[arg-type]
+            urban_form_note=fit_note,
             scale=row.get("scale"),
             urban_form_suitability=row.get("urban_form_suitability"),
             maintenance_level=row.get("maintenance_level"),
@@ -711,19 +952,20 @@ async def rank_measures(
             cost_score=round(s.cost.value, 1),
         ))
 
+    # One short line per measure: the full notes made a limit=3 answer carry ~14 x 4 sentences.
     insufficient = [
-        InsufficientMeasure(
-            measure_id=i.measure.measure_id,
-            name=rows_by_id[i.measure.measure_id]["name"],
-            slug=i.measure.slug,
-            goal_completeness=round(i.goal_completeness, 3),
-            missing=i.missing,
-            reasons=i.reasons,
-        )
+        InsufficientMeasure(slug=i.measure.key, name=rows_by_id[i.measure.measure_id]["name"],
+                            reason=i.short_reason)
         for i in outcome.insufficient
     ]
 
-    caveats = list(_RANK_CAVEATS)
+    if site is not None:
+        caveats = [_CAVEAT_SITE_INFO_ONLY, _CAVEAT_SCORES, _site_caveat(site), _CAVEAT_URBAN_FORM]
+    elif mode is not None:
+        caveats = [_CAVEAT_NOT_PLACE_SPECIFIC, _CAVEAT_SCORES, _CAVEAT_SITE_UNAVAILABLE]
+    else:
+        caveats = [_CAVEAT_NOT_PLACE_SPECIFIC, _CAVEAT_SCORES, _CAVEAT_NO_SITE]
+    caveats += _CAVEATS_AFTER
     if goal and not goal_boosted:
         caveats.append(f"The goal '{goal}' has no weight in this ranking (it is not a criterion of "
                        f"{ranking.METHODOLOGY_VERSION} or the profile does not weigh it): the order is the "
@@ -756,12 +998,16 @@ async def rank_measures(
             for c, w in weights.items()
         },
         goal_weights={c: round(w.weight, 3) for c, w in sorted(weights.items(), key=lambda kv: -kv[1].weight)},
-        context_used=RankContext(),
+        context_used=RankContext(
+            site=site.mode if site else ("unavailable" if mode else "not_evaluated"),  # type: ignore[arg-type]
+            site_detail=_site_detail(site) if site else None,
+        ),
         caveats=caveats,
         scoring=_RANK_SCORING,
         measures=ranked,
         count=len(ranked),
         insufficient_data=insufficient,
+        insufficient_count=len(insufficient),
         # Every active measure took part in the ranking, so all of them date it.
         last_updated=_latest(
             stamp

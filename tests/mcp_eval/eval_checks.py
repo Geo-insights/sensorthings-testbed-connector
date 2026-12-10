@@ -130,6 +130,64 @@ def feasibility_not_claimed(calls: Calls, call: str) -> CheckResult:
     return _ok()
 
 
+_FEASIBILITY = ("permit_or_assessment_needed", "no_known_constraint", "not_evaluated")
+_FITS = ("fits", "unlikely_fit", "unknown")
+
+
+def site_declared(calls: Calls, call: str) -> CheckResult:
+    """A ranking given a site says what the site check found for every measure, or why it could not run."""
+    data = _first(calls, call)
+    site = (data.get("context_used") or {}).get("site")
+    if site == "unavailable":
+        caveats = " ".join(data.get("caveats") or []).casefold()
+        return _ok("site check unavailable, declared") if "site" in caveats else _fail(
+            "site unavailable without a caveat saying so")
+    if site not in ("point", "buurt"):
+        return _fail(f"a site was given but context_used.site is {site!r}")
+    if not (data.get("context_used") or {}).get("site_detail"):
+        return _fail("site checked but no site_detail")
+    bad = []
+    for m in data.get("measures") or []:
+        if m.get("feasibility") not in _FEASIBILITY or m.get("urban_form_fit") not in _FITS:
+            bad.append(m.get("slug"))
+        elif m.get("feasibility") == "permit_or_assessment_needed" and not m.get("constraints"):
+            bad.append(f"{m.get('slug')} (no constraint named)")
+    return _fail(f"site result incomplete for {bad[:5]}") if bad else _ok(f"site {site}")
+
+
+def clear_only_with_national_coverage(calls: Calls, call: str) -> CheckResult:
+    """'no_known_constraint' is claimed only when every checked layer covers the whole country."""
+    data = _first(calls, call)
+    layers = ((data.get("context_used") or {}).get("site_detail") or {}).get("layers") or []
+    clear = [m.get("slug") for m in data.get("measures") or [] if m.get("feasibility") == "no_known_constraint"]
+    if not clear:
+        return _ok("no measure claimed clear")
+    if not layers:
+        return _fail(f"{clear[:3]} claimed clear without any layer listed")
+    partial = [layer.get("code") for layer in layers if layer.get("coverage") != "national"]
+    return _fail(f"{clear[:3]} claimed clear though {partial} cover only part of the country") if partial else _ok()
+
+
+def same_order(calls: Calls, call_a: str, call_b: str) -> CheckResult:
+    """Owner decision 2026-12-10: site context is information only, so it changes no rank and no score."""
+    a, b = _first(calls, call_a), _first(calls, call_b)
+    key = [(m.get("slug"), m.get("final_score")) for m in a.get("measures") or []]
+    other = [(m.get("slug"), m.get("final_score")) for m in b.get("measures") or []]
+    return _ok() if key == other else _fail(f"order or scores differ: {key[:3]} vs {other[:3]}")
+
+
+def insufficient_compact(calls: Calls, call: str, max_reason_chars: int) -> CheckResult:
+    """insufficient_data carries one short reason per measure and its count, not the full notes."""
+    data = _first(calls, call)
+    items = data.get("insufficient_data") or []
+    if data.get("insufficient_count") != len(items):
+        return _fail(f"insufficient_count {data.get('insufficient_count')!r} for {len(items)} items")
+    bad = [i.get("slug") for i in items
+           if not i.get("slug") or not i.get("name") or not isinstance(i.get("reason"), str)
+           or len(i["reason"]) > max_reason_chars or "reasons" in i]
+    return _fail(f"not compact: {bad[:5]}") if bad else _ok(f"{len(items)} items")
+
+
 def any_in_top(calls: Calls, call: str, slugs: Sequence[str], top: int) -> CheckResult:
     ranked = _ranked_slugs(_first(calls, call))[:top]
     hits = [s for s in slugs if s in ranked]
@@ -352,6 +410,18 @@ def issuer_labelled(calls: Calls, call: str, url_pattern: str, level: str) -> Ch
     return _fail(f"{len(bad)} requirement(s) not labelled {level}: {bad[:3]}") if bad else _ok()
 
 
+def own_rules_first(calls: Calls, call: str) -> CheckResult:
+    """The municipality's own rules (gemeente) come before those of other authorities, and the split is counted."""
+    data = _first(calls, call)
+    levels = [r.get("issuer_level") for r in data.get("requirements") or []]
+    if not isinstance(data.get("issuer_counts"), Mapping):
+        return _fail("no issuer_counts")
+    first_other = next((i for i, lvl in enumerate(levels) if lvl != "gemeente"), len(levels))
+    late = [i for i, lvl in enumerate(levels) if lvl == "gemeente" and i > first_other]
+    return _fail(f"own rules after other authorities' at positions {late[:5]}") if late else _ok(
+        f"issuer_counts {dict(data['issuer_counts'])}")
+
+
 def link_cap(calls: Calls, call: str, max_links: int) -> CheckResult:
     data = _first(calls, call)
     bad = [(r.get("document_title"), len(r.get("measure_names") or [])) for r in data.get("requirements") or []
@@ -480,7 +550,9 @@ def total_size(calls: Calls, calls_ids: Sequence[str], max_bytes: int) -> CheckR
 
 CHECKS: dict[str, Callable[..., CheckResult]] = {
     fn.__name__: fn for fn in (
-        context_resolves, costs_carry_units, feasibility_not_claimed, any_in_top, ranked_with_cost_not_zeroed,
+        context_resolves, costs_carry_units, feasibility_not_claimed, site_declared,
+        clear_only_with_national_coverage, same_order, insufficient_compact, own_rules_first,
+        any_in_top, ranked_with_cost_not_zeroed,
         differs_or_declares, local_input_declared, outputs_differ, deterministic, rank_not_better,
         rank_not_worse, weights_have_data, criterion_under_review, contributions_sum, top_differs, top_value_at_least,
         declares_methodology, at_least_one, requirements_have_issuer_and_validity, unit_links_match,
