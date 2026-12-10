@@ -620,6 +620,33 @@ async def test_impossible_readings_are_withheld_and_counted_with_their_reason():
 
 
 @pytest.mark.asyncio
+async def test_an_official_value_just_below_zero_is_kept_as_about_zero():
+    """protects=Luchtmeetnet De Zilk SO2 -0.08 µg/m³ (production, 2026-12-10) is measurement noise around
+    zero: kept and flagged, never withheld or called a fault; it still counts as a reference;
+    fails_when=it is withheld, unflagged, or the same value from a low-cost sensor is kept"""
+    result = await _latest([
+        _row("GEO_Luchtmeetnet De Zilk-Vogelaarsdreef", "luchtmeetnet", "Sulfur dioxide", "ug/m3", -0.08, 60),
+        _row("GEO_SensorCommunity 1", "sensor_community", "Sulfur dioxide", "ug/m3", -0.08, 3, ds_id=2),
+    ])
+    assert [(r.source, r.value) for r in result.readings] == [("luchtmeetnet", -0.08)]
+    flag = result.readings[0].flags[0]
+    assert flag.code == "below_zero" and "about zero" in flag.detail and "fault" in flag.detail
+    assert [(g.parameter, g.count) for g in result.withheld] == [("Sulfur dioxide", 1)]
+    assert result.withheld[0].examples[0].source == "sensor_community"
+
+
+@pytest.mark.asyncio
+async def test_a_sensors_air_pressure_is_not_judged_against_knmi_sea_level_pressure():
+    """protects=KNMI reports pressure at sea level, a sensor at its own height: a correct sensor at
+    110 m reads about 13 hPa lower; fails_when=it is flagged as an outlier"""
+    result = await _latest([
+        _row("GEO_KNMI Maastricht", "knmi_weather", "Air pressure", "hPa", 1013.0, 10),
+        _row("GEO_SensorCommunity 4711", "sensor_community", "Air pressure", "hPa", 1000.0, 3, ds_id=2),
+    ])
+    assert all(not r.flags for r in result.readings)
+
+
+@pytest.mark.asyncio
 async def test_station_names_lose_the_internal_prefix():
     """fails_when=a client sees 'GEO_Luchtmeetnet ...'"""
     result = await _latest([_row("GEO_Luchtmeetnet Amsterdam-Oude Schans", "luchtmeetnet", "Nitrogen dioxide",
@@ -782,11 +809,28 @@ async def test_freshness_of_a_live_source_needs_one_short_window():
 
 
 @pytest.mark.asyncio
-async def test_freshness_of_a_silent_source_widens_to_a_day_then_stops():
-    frost = ReadingsFrost([], counts={"bro_groundwater": (3, 3)}, latest={"bro_groundwater": None})
+async def test_freshness_of_a_silent_sensor_community_widens_to_a_day_then_stops():
+    frost = ReadingsFrost([], counts={"sensor_community": (3, 3)}, latest={"sensor_community": None})
     result = await tool_impls.get_data_freshness(frost)  # type: ignore[arg-type]
-    assert next(e for e in result.sources if e.source == "bro_groundwater").status == "offline"
-    assert len([f for f in frost.obs_filters if "'bro_groundwater'" in f]) == 3
+    assert next(e for e in result.sources if e.source == "sensor_community").status == "offline"
+    assert len([f for f in frost.obs_filters if "'sensor_community'" in f]) == 3
+
+
+@pytest.mark.asyncio
+async def test_freshness_of_other_sources_asks_one_day_window():
+    """protects=a source that lags an hour or more (Luchtmeetnet, Samen Meten) is not slowed down by two
+    empty short windows first; fails_when=it gets more than one query, or not the 24-hour one"""
+    import datetime
+
+    now = datetime.datetime.now(datetime.UTC)
+    frost = ReadingsFrost([], counts={"luchtmeetnet": (1, 1)},
+                          latest={"luchtmeetnet": (now - datetime.timedelta(hours=2)).isoformat()})
+    result = await tool_impls.get_data_freshness(frost)  # type: ignore[arg-type]
+    assert next(e for e in result.sources if e.source == "luchtmeetnet").status == "stale"
+    lm = [f for f in frost.obs_filters if "'luchtmeetnet'" in f]
+    assert len(lm) == 1
+    since = datetime.datetime.fromisoformat(lm[0].rsplit("ge ", 1)[1].replace("Z", "+00:00"))
+    assert (now - since).total_seconds() == pytest.approx(86_400, abs=5)
 
 
 # -- History: hourly means, station count, byte budget (connector #63) ---------------------
@@ -886,6 +930,57 @@ async def test_history_answer_stays_under_the_byte_budget_and_keeps_the_newest()
     for station in result.stations:  # every station is cut at the same moment
         assert station.readings[0].timestamp >= oldest_kept
         assert station.readings[-1].timestamp == newest
+
+
+@pytest.mark.asyncio
+async def test_history_counts_a_sensor_two_sources_publish_once():
+    """protects=#61 twins in history: Sensor.Community 68085 and Samen Meten LTD_68085 lie 1 m apart near
+    Amsterdam Centraal (production, 2026-12-10); fails_when=they take two of the station slots, or the
+    copy disappears without being named; no_claim=the twin pattern covers every network"""
+    sc = _history_ds(1, [("2026-12-04T11:40:00Z", 3.0)], name="GEO_SensorCommunity 68085")
+    sm = _history_ds(2, [("2026-12-04T11:00:00Z", 7.5)], name="GEO_SamenMeten LTD_68085")
+    sm["Thing"]["properties"]["source"] = "samen_meten"
+    sm["Thing"]["Locations"][0]["location"]["coordinates"] = [4.48, 51.9205]
+    other = _history_ds(3, [("2026-12-04T11:40:00Z", 9.0)], name="GEO_SensorCommunity 4711")
+    mock_client = AsyncMock()
+    # The copy is nearest: it still must not take a slot of its own.
+    mock_client.get_datastreams.side_effect = [{"value": [sm, sc, other]}, {"value": [sm, sc, other]}]
+    result = await tool_impls.get_readings_history(mock_client, *ROTTERDAM, parameter="pm25", aggregate="raw",
+                                                   start="2026-12-04T00:00:00Z", end="2026-12-05T00:00:00Z",
+                                                   max_stations=2)
+    assert [(s.station_name, s.source) for s in result.stations] == [
+        ("SensorCommunity 68085", "sensor_community"), ("SensorCommunity 4711", "sensor_community")]
+    assert [(t.source, t.station_name) for t in result.stations[0].also_published_as] == [
+        ("samen_meten", "SamenMeten LTD_68085")]
+    assert result.twins_merged == 1 and result.truncated is False
+    ids = mock_client.get_datastreams.call_args_list[1].kwargs["filter_"]
+    assert sorted(ids.removeprefix("id in (").removesuffix(")").split(",")) == ["1", "2", "3"]
+
+
+@pytest.mark.asyncio
+async def test_history_falls_back_to_the_copy_when_the_original_has_no_readings():
+    sc = _history_ds(1, [], name="GEO_SensorCommunity 68085")
+    sm = _history_ds(2, [("2026-12-04T11:00:00Z", 7.5)], name="GEO_SamenMeten LTD_68085")
+    sm["Thing"]["properties"]["source"] = "samen_meten"
+    result = await _history([sc, sm], aggregate="raw")
+    assert [s.source for s in result.stations] == ["samen_meten"]
+    assert [t.source for t in result.stations[0].also_published_as] == ["sensor_community"]
+    assert result.twins_merged == 0
+
+
+@pytest.mark.asyncio
+async def test_history_keeps_an_official_value_just_below_zero_with_a_note():
+    row = _history_ds(1, [("2026-12-04T11:00:00Z", -0.08), ("2026-12-04T10:00:00Z", 1.2)],
+                      name="GEO_Luchtmeetnet De Zilk-Vogelaarsdreef", prop="Sulfur dioxide")
+    row["Thing"]["properties"]["source"] = "luchtmeetnet"
+    mock_client = AsyncMock()
+    mock_client.get_datastreams.side_effect = [{"value": [row]}, {"value": [row]}]
+    result = await tool_impls.get_readings_history(mock_client, *ROTTERDAM, parameter="so2", aggregate="raw",
+                                                   start="2026-12-04T00:00:00Z", end="2026-12-05T00:00:00Z")
+    station = result.stations[0]
+    assert [r.value for r in station.readings] == [1.2, -0.08]
+    assert result.withheld == []
+    assert len(station.notes) == 1 and "1 observation(s)" in station.notes[0] and "about zero" in station.notes[0]
 
 
 @pytest.mark.asyncio

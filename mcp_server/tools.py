@@ -26,6 +26,7 @@ from mcp_server.plausibility import (
     REFERENCE_SOURCES,
     STALE_AFTER_SECONDS,
     Bounds,
+    below_zero_detail,
     bounds_text,
     out_of_bounds,
     outlier_detail,
@@ -48,6 +49,7 @@ from mcp_server.schemas import (
     SourceState,
     StationHistory,
     TwinReading,
+    TwinStation,
     WithheldExample,
     WithheldGroup,
 )
@@ -359,11 +361,12 @@ async def get_latest_readings(
         unit = (ds.get("unitOfMeasurement") or {}).get("symbol", "")
         value = obs.get("result")
         timestamp = obs.get("phenomenonTime")
-        broken = out_of_bounds(param_name, value)
+        broken = out_of_bounds(param_name, value, source)
         if broken is not None:
             withheld.add(param_name, broken, display_unit(unit),
                          WithheldExample(station_name=name, source=source, value=value, timestamp=timestamp))
             continue
+        near_zero = below_zero_detail(param_name, value, source)
         readings.append(Reading(
             parameter=param_name,
             value=value,
@@ -377,6 +380,7 @@ async def get_latest_readings(
             source=source,
             source_attribution=_get_attribution(source),
             distance_km=dist_km,
+            flags=[ReadingFlag(code="below_zero", detail=near_zero)] if near_zero else [],
         ))
 
     # Twins and outliers are judged on everything in the radius, before the nearest
@@ -407,7 +411,8 @@ async def get_latest_readings(
 
 
 class _Withheld:
-    """Physically impossible readings, per parameter: counted with examples, never silently dropped."""
+    """Readings outside the physically possible range, per parameter: counted with examples, never
+    silently dropped."""
 
     MAX_EXAMPLES = 5
 
@@ -520,8 +525,8 @@ async def _empty_reason(client: FrostReadClient, canonical: CanonicalDatastream 
     if withheld.count:
         return EmptyReason(
             code="all_withheld",
-            message=f"All {withheld.count} reading(s) within {radius_km:g} km were physically impossible "
-                    "(broken sensors) and were left out; see withheld.")
+            message=f"All {withheld.count} reading(s) within {radius_km:g} km were outside the physically "
+                    "possible range and were left out; see withheld.")
     if in_radius:
         keys = sorted({str(((ds.get("Thing") or {}).get("properties") or {}).get("source", "unknown"))
                        for ds in in_radius})
@@ -735,24 +740,29 @@ async def get_readings_history(
         if ds.get("@iot.id") is not None and _within(dist_km, radius_km):
             near.append((dist_km, ds))
     near.sort(key=lambda pair: _nearest_first(pair[0]))
-    if len(rows) >= FROST_MAX_TOP or len(near) > max_stations:
-        notes.append(f"Only the nearest {min(len(near), max_stations)} station(s) are returned"
-                     + (f" of {len(near)} in the radius" if len(rows) < FROST_MAX_TOP else "")
+    # One entry per physical sensor: a Samen Meten copy of a Sensor.Community or Ohnics
+    # sensor joins the original's entry instead of taking a station slot of its own, so
+    # max_stations counts sensors, not copies.
+    sensors = _group_twins([ds for _, ds in near])
+    if len(rows) >= FROST_MAX_TOP or len(sensors) > max_stations:
+        notes.append(f"Only the nearest {min(len(sensors), max_stations)} station(s) are returned"
+                     + (f" of {len(sensors)} in the radius" if len(rows) < FROST_MAX_TOP else "")
                      + f"; max_stations (at most {MAX_HISTORY_STATIONS}) sets how many.")
-    near = near[:max_stations]
+    sensors = sensors[:max_stations]
+    chosen = [ds for copies in sensors for ds in copies]
 
-    if not near:
+    if not chosen:
         return HistoryResult(stations=[], parameter=canonical.value, period_start=start_iso,
                              period_end=end_iso, total_readings=0, aggregation="hourly" if hourly else "raw",
                              truncated=bool(notes), truncation_note=" ".join(notes) or None)
 
     # Step 2: observations in the window for the chosen datastreams only, newest first, one
     # more than wanted: a cut keeps the most recent readings and shows that it cut.
-    per_station = min(MAX_RAW_PER_STATION, HOURLY_RAW_BUDGET // len(near)) if hourly else limit
-    ids = ",".join(str(ds["@iot.id"]) for _, ds in near)
+    per_station = min(MAX_RAW_PER_STATION, HOURLY_RAW_BUDGET // len(chosen)) if hourly else limit
+    ids = ",".join(str(ds["@iot.id"]) for ds in chosen)
     try:
         data = await client.get_datastreams(
-            top=len(near),
+            top=len(chosen),
             filter_=f"id in ({ids})",
             expand=(
                 f"{_THING_EXPAND},"
@@ -769,7 +779,7 @@ async def get_readings_history(
         raise
 
     withheld = _Withheld()
-    stations: list[StationHistory] = []
+    built: dict[Any, StationHistory] = {}
     cut_per_station = cut_raw_fetch = False
     for ds in data.get("value", []):
         observations = ds.get("Observations") or []
@@ -786,14 +796,16 @@ async def get_readings_history(
         param_name = (ds.get("ObservedProperty") or {}).get("name") or canonical.meta.display_name
 
         kept: list[dict[str, Any]] = []
+        near_zero = 0
         for obs in observations:
             if not obs.get("phenomenonTime"):
                 continue
-            broken = out_of_bounds(param_name, obs.get("result"))
+            broken = out_of_bounds(param_name, obs.get("result"), source)
             if broken is not None:
                 withheld.add(param_name, broken, display_unit(unit), WithheldExample(
                     station_name=name, source=source, value=obs.get("result"), timestamp=obs["phenomenonTime"]))
                 continue
+            near_zero += below_zero_detail(param_name, obs.get("result"), source) is not None
             kept.append(obs)
 
         if hourly:
@@ -808,7 +820,7 @@ async def get_readings_history(
                         for obs in reversed(kept)]  # oldest first
 
         if readings:
-            stations.append(StationHistory(
+            built[ds.get("@iot.id")] = StationHistory(
                 station_name=name,
                 source=source,
                 source_attribution=_get_attribution(source),
@@ -816,7 +828,12 @@ async def get_readings_history(
                 lon=s_lon,
                 distance_km=dist_km,
                 readings=readings,
-            ))
+                notes=[f"{near_zero} observation(s) of this official station are just below zero, within its "
+                       "measurement uncertainty: read them as about zero, not as a fault"
+                       + (" (hourly means include them)" if hourly else "")] if near_zero else [],
+            )
+
+    stations, twins_merged = _pick_twins(sensors, built)
 
     if cut_per_station:
         notes.append(f"Each station keeps its newest {limit} {'hourly means' if hourly else 'readings'} "
@@ -826,7 +843,6 @@ async def get_readings_history(
                      "older hours of a station that reports more often were not fetched. Shorten the window "
                      "for full coverage.")
 
-    stations.sort(key=lambda st: _nearest_first(st.distance_km))
     result = HistoryResult(
         stations=stations,
         parameter=canonical.value,
@@ -835,6 +851,7 @@ async def get_readings_history(
         total_readings=sum(len(st.readings) for st in stations),
         aggregation="hourly" if hourly else "raw",
         withheld=withheld.groups(),
+        twins_merged=twins_merged,
     )
     result, budget_note = _fit_byte_budget(result, hourly)
     if budget_note:
@@ -842,6 +859,61 @@ async def get_readings_history(
     result.truncated = bool(notes)
     result.truncation_note = " ".join(notes) or None
     return result
+
+
+_ORIGINAL_FIRST = {"samen_meten": 1}  # a republished copy ranks after the original network's
+
+
+def _ds_source(ds: dict[str, Any]) -> str:
+    return str(((ds.get("Thing") or {}).get("properties") or {}).get("source", "unknown"))
+
+
+def _group_twins(datastreams: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group datastreams (nearest first) by physical sensor; within a group the original network first.
+
+    A Samen Meten copy (twin_key) joins the group of the same sensor from another source.
+    Two datastreams of one source stay apart: Sensor.Community splits some stations per
+    instrument, and those are two measurements, not copies.
+    """
+    groups: list[list[dict[str, Any]]] = []
+    by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for ds in datastreams:
+        key = twin_key(public_station_name((ds.get("Thing") or {}).get("name", "")))
+        group = by_key.get(key) if key is not None else None
+        if group is not None and _ds_source(ds) not in {_ds_source(g) for g in group}:
+            group.append(ds)
+            continue
+        group = [ds]
+        groups.append(group)
+        if key is not None and key not in by_key:
+            by_key[key] = group
+    for group in groups:
+        group.sort(key=lambda ds: _ORIGINAL_FIRST.get(_ds_source(ds), 0))
+    return groups
+
+
+def _pick_twins(sensors: list[list[dict[str, Any]]],
+                built: dict[Any, StationHistory]) -> tuple[list[StationHistory], int]:
+    """One station per physical sensor: the original network's if it has readings, else the copy's.
+
+    The other copies are named in ``also_published_as``, so a client neither counts the
+    sensor twice nor misses that another source publishes it. Returns the stations, nearest
+    first, and how many copies with readings were left out.
+    """
+    stations: list[StationHistory] = []
+    merged = 0
+    for copies in sensors:
+        present = [built[ds.get("@iot.id")] for ds in copies if ds.get("@iot.id") in built]
+        if not present:
+            continue
+        keep = present[0]
+        merged += len(present) - 1
+        keep.also_published_as = [
+            TwinStation(source=_ds_source(ds), station_name=public_station_name((ds.get("Thing") or {}).get("name", "")))
+            for ds in copies if built.get(ds.get("@iot.id")) is not keep]
+        stations.append(keep)
+    stations.sort(key=lambda st: _nearest_first(st.distance_km))
+    return stations, merged
 
 
 def _hour_start(value: str) -> datetime.datetime | None:
@@ -909,8 +981,14 @@ FRESH_SECONDS = 3600
 STALE_SECONDS = STALE_AFTER_SECONDS  # one rule for 'stale' and 'offline' (plausibility.py)
 _STATUS_ORDER = {"fresh": 0, "stale": 1, "offline": 2, "no_data": 3, "unreachable": 4}
 
-# Look-back windows for "the latest observation of a source", shortest first.
-_FRESHNESS_WINDOWS = (900, FRESH_SECONDS, STALE_SECONDS)
+# Look-back windows for "the latest observation of a source". One 24-hour window for every
+# source (it is what "offline" means), except the ones listed in _NARROW_FIRST.
+_FRESHNESS_WINDOWS = (STALE_SECONDS,)
+# Sources asked in widening windows, shortest first, stopping at the first hit. Only
+# sensor_community: it is the one source whose 24-hour query timed out (eval of 2026-12-10,
+# connector #62). A source that lags by an hour or more (Luchtmeetnet publishes hourly,
+# Samen Meten 1 to 4 hours late) would only spend its budget on two empty windows first.
+_NARROW_FIRST: dict[str, tuple[int, ...]] = {"sensor_community": (900, FRESH_SECONDS, STALE_SECONDS)}
 
 
 def _parse_phenomenon_time(value: str) -> datetime.datetime:
@@ -928,17 +1006,19 @@ def _status(age_seconds: int) -> str:
 async def _latest_observation(client: FrostReadClient, meta: SourceMeta, now: datetime.datetime) -> str | None:
     """The source's latest phenomenonTime within 24 hours, or None.
 
-    Asked in widening windows (15 minutes, 1 hour, 24 hours), stopping at the first hit.
     One 24-hour query timed out for sensor_community (the eval of 2026-12-10, connector
-    #62) while its data came through: it is the busiest source (thousands of datastreams
-    reporting every few minutes), and "newest of the last 24 hours" makes FROST collect
-    and sort a day of its observations. A live source answers from the 15-minute window,
-    a fraction of that; a silent one gets three empty answers, each fast (an empty window
-    has nothing to sort). Unbounded it was worse: a silent source made FROST read the
-    whole table (30 s+, 2026-12-04).
+    #62) while its data came through. The cause is not measured (FROST's database is not
+    reachable from here for an EXPLAIN); probably it is the volume: it is the busiest source
+    (thousands of datastreams reporting every few minutes), FROST's only time index is per
+    datastream (DATASTREAM_ID, PHENOMENON_TIME_START, deploy/frost/README.md), so "newest of
+    the last 24 hours over all its datastreams" likely collects and sorts a day of its
+    observations. So that source is asked in widening windows (15 minutes, 1 hour, 24
+    hours): a live source should answer from the first, a fraction of the rows. Whether this
+    fixes the timeout is to be checked on production after deploy. Unbounded it was worse
+    for every source: a silent one made FROST read the whole table (30 s+, 2026-12-04).
     """
     flt = f"Datastream/Thing/properties/source eq {_odata_string(meta.key)}"
-    for window in _FRESHNESS_WINDOWS:
+    for window in _NARROW_FIRST.get(meta.key, _FRESHNESS_WINDOWS):
         since = (now - datetime.timedelta(seconds=window)).strftime("%Y-%m-%dT%H:%M:%SZ")
         obs = await client.get_observations(top=1, orderby="phenomenonTime desc",
                                             filter_=f"{flt} and phenomenonTime ge {since}",

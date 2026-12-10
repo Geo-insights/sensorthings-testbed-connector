@@ -131,8 +131,10 @@ async def get_readings_history(
     (samples = observations averaged), or every observation with aggregate="raw".
     limit caps the readings per station. The answer stays under about 90 kB: when
     something is left out, truncated is true and truncation_note says what and how to
-    narrow the request; the newest data is always kept. Physically impossible values are
-    left out and counted in withheld.
+    narrow the request; the newest data is always kept. Values outside the physically
+    possible range are left out and counted in withheld. A sensor that two sources publish
+    is one station (the other copy in also_published_as); a station's notes say what to
+    mention with its readings.
 
     Hosts that support MCP Apps show the result as an interactive chart; other clients
     get the same structured result.

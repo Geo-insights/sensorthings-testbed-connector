@@ -47,10 +47,11 @@ class ParametersResult(BaseModel):
 
 
 class ReadingFlag(BaseModel):
-    code: Literal["stale", "outlier"] = Field(
+    code: Literal["stale", "outlier", "below_zero"] = Field(
         description="stale: older than 24 hours, not a current value. outlier: far from the official "
                     "stations (or, without one nearby, the other sensors) within the radius; it may be a "
-                    "real local peak, but do not present it as typical")
+                    "real local peak, but do not present it as typical. below_zero: an official station's "
+                    "value just below zero, within its measurement uncertainty: report it as about zero")
     detail: str = Field(description="Why, in words, with the threshold and its source")
 
 
@@ -78,7 +79,8 @@ class Reading(BaseModel):
     distance_km: float | None = Field(default=None, description="Distance from the requested point")
     flags: list[ReadingFlag] = Field(
         default_factory=list,
-        description="Reasons to doubt this reading (stale, outlier); empty when there are none. Mention "
+        description="Reasons to doubt or qualify this reading (stale, outlier, below_zero); empty when "
+                    "there are none. Mention "
                     "a flag whenever you show a flagged value")
     also_published_as: list[TwinReading] = Field(
         default_factory=list,
@@ -120,7 +122,8 @@ class EmptyReason(BaseModel):
         description="no_source_measures_parameter: no source in Geo-Insights measures it anywhere. "
                     "no_station_in_radius: sources measure it, none within the radius (see sources and "
                     "their status). stations_without_observations: stations exist in the radius but have "
-                    "sent nothing. all_withheld: every reading was physically impossible (see withheld)")
+                    "sent nothing. all_withheld: every reading was outside the physically possible range "
+                    "(see withheld)")
     message: str = Field(description="The reason in words, naming the sources")
     sources: list[SourceState] = Field(default_factory=list,
                                        description="The sources that measure the parameter, with their state")
@@ -139,8 +142,8 @@ class ReadingsResult(BaseModel):
     )
     withheld: list[WithheldGroup] = Field(
         default_factory=list,
-        description="Readings in the radius left out because they are physically impossible (a broken "
-                    "sensor), per parameter with the bounds and their source. Say so when you summarise "
+        description="Readings in the radius left out because they are outside the physically possible "
+                    "range, per parameter with the bounds and their source. Say so when you summarise "
                     "the readings; never quote them as measurements")
     twins_merged: int = Field(default=0, description="Readings merged into another source's reading of "
                                                      "the same sensor (see also_published_as)")
@@ -176,6 +179,13 @@ class HistoryReading(BaseModel):
     samples: int | None = Field(default=None, description="With hourly aggregation: the observations averaged")
 
 
+class TwinStation(BaseModel):
+    """The same physical sensor, published by another source."""
+
+    source: str
+    station_name: str
+
+
 class StationHistory(BaseModel):
     station_name: str
     source: str
@@ -184,6 +194,15 @@ class StationHistory(BaseModel):
     lon: float | None = None
     distance_km: float | None = Field(default=None, description="Distance from the requested point")
     readings: list[HistoryReading]
+    also_published_as: list[TwinStation] = Field(
+        default_factory=list,
+        description="The same physical sensor as published by another source (Samen Meten republishes "
+                    "Sensor.Community and Ohnics sensors). Left out as a station of its own, so the sensor "
+                    "is counted once in any average or comparison")
+    notes: list[str] = Field(
+        default_factory=list,
+        description="What to say along with these readings, e.g. official values just below zero that "
+                    "mean about zero")
 
 
 class HistoryResult(BaseModel):
@@ -202,4 +221,6 @@ class HistoryResult(BaseModel):
         default=None, description="What was left out and how to narrow the request")
     withheld: list[WithheldGroup] = Field(
         default_factory=list,
-        description="Observations left out because they are physically impossible (a broken sensor)")
+        description="Observations left out because they are outside the physically possible range")
+    twins_merged: int = Field(default=0, description="Stations left out because they are another source's "
+                                                     "copy of a returned station (see also_published_as)")
