@@ -49,9 +49,20 @@ class CostEntry(BaseModel):
     value_typical: float | None = None
     value_low: float | None = None
     value_high: float | None = None
-    unit_basis: str = "per_m2"
+    unit_basis: str = Field(default="per_m2", description="per_m2, per_unit, per_linear_m or lump_sum: "
+                                                         "compare values only within one unit_basis")
     currency: str = "EUR"
+    price_year: int | None = Field(default=None, description="The year the price applies to, when known")
+    region: str | None = Field(default=None, description="Where the price comes from (NL, US, ...)")
     confidence: str | None = None
+
+
+class UnitPrice(BaseModel):
+    label: str = Field(description="The setting the price applies to, e.g. paved or green")
+    capex: float | None = Field(default=None, description="Build cost per unit")
+    opex: float | None = Field(default=None, description="Yearly maintenance cost per unit")
+    unit_basis: str = "per_unit"
+    currency: str = "EUR"
 
 
 class CoBenefit(BaseModel):
@@ -97,6 +108,11 @@ class MeasureDetail(BaseModel):
     co_benefits: list[CoBenefit] = Field(default_factory=list)
     constraints: list[Constraint] = Field(default_factory=list)
     site_requirements: SiteRequirements | None = None
+    unit_prices: list[UnitPrice] = Field(
+        default_factory=list,
+        description="Current price per unit and setting, for measures priced per unit (e.g. a street tree "
+                    "in paving or in green). Where present, use these rather than an older per_unit row in costs",
+    )
     evidence_count: int = 0
     last_updated: str | None = None
 
@@ -155,18 +171,90 @@ class MunicipalityResult(BaseModel):
 # -- Tier 2 schemas --------------------------------------------------------
 
 
+class CriterionWeight(BaseModel):
+    weight: float = Field(description="Share of final_score, after the goal boost; all weights sum to 1")
+    profile_weight: float = Field(description="The raw weight in the policy profile (policy_weights)")
+    boosted: bool = Field(default=False, description="True when the goal argument raised this weight 1.5x")
+    source: str = Field(description="Where the weight comes from")
+
+
+class Contribution(BaseModel):
+    criterion: str = Field(description="heat, flood, drought, biodiversity or cost")
+    weight: float
+    value: float = Field(description="The measure's value for this criterion, 0-100 (higher is better; "
+                                     "for cost: cheaper)")
+    imputed: bool = Field(description="True: the measure has no usable value, so a fixed reference value "
+                                      "of the methodology is used. Say so when you present this measure")
+    contribution: float = Field(description="weight x value; the contributions add up to final_score")
+    note: str | None = Field(default=None, description="Why the value is imputed")
+
+
+class RankCost(BaseModel):
+    capex_typical: float | None = Field(default=None, description="Build cost, in unit_basis")
+    opex_typical: float | None = Field(default=None, description="Yearly maintenance cost, in unit_basis")
+    unit_basis: str | None = Field(default=None, description="per_m2, per_unit, per_linear_m or lump_sum")
+    currency: str | None = None
+    price_year: int | None = None
+    region: str | None = None
+    comparable: bool = Field(description="True when a per-m2 build and maintenance cost exist, so the cost "
+                                         "criterion is this measure's own. False: the price is shown but "
+                                         "not compared (no m2 conversion is invented)")
+    ten_year_cost_per_m2: float | None = Field(default=None, description="capex + 10 x yearly opex, EUR per m2, "
+                                                                         "when comparable")
+    price_source: str | None = Field(default=None, description="measure_costs or unit_prices")
+    prices: list[UnitPrice] = Field(default_factory=list, description="Price per unit and setting "
+                                                                      "(e.g. paved, green), when the "
+                                                                      "measure has them")
+    note: str | None = None
+
+
 class RankedMeasure(BaseModel):
     rank: int
+    tier: int = Field(description="Measures whose score_range overlaps that of the tier's first measure share "
+                                  "a tier: present measures within a tier as equally good, not as #1 vs #2")
     measure_id: str
     name: str
     name_nl: str | None = None
     slug: str | None = None
     category: str
-    final_score: float
-    goal_score: float
-    cost_score: float
+    final_score: float = Field(description="Sum of the contributions, 0-100")
+    score_range: list[float] = Field(description="[low, high]: final_score +/- (5 + 30 x (1 - completeness)), "
+                                                 "a heuristic band, not a confidence interval")
+    completeness: float = Field(description="Share of the weight that rests on the measure's own values (0-1)")
+    goal_completeness: float = Field(description="The same share over the goal criteria only; below 0.6 a "
+                                                 "measure is listed under insufficient_data instead")
+    contributions: list[Contribution]
+    weakest_criterion: str = Field(description="The criterion that costs this measure the most points "
+                                               "(largest weight x (100 - value))")
+    cost: RankCost
+    feasibility: Literal["not_evaluated"] = Field(
+        default="not_evaluated",
+        description="Whether the measure fits a site. not_evaluated: no site was checked (constraints such as "
+                    "monuments, Natura 2000 or cables are not part of this ranking)",
+    )
+    scale: str | None = Field(default=None, description="Information only: the scale the measure works at")
+    urban_form_suitability: str | None = Field(default=None, description="Information only, not used in the score")
     maintenance_level: str | None = None
-    feasibility: str | None = None
+    goal_score: float = Field(description="Deprecated, will be removed in the next release: the weighted mean "
+                                          "of the goal criteria (use contributions)")
+    cost_score: float = Field(description="Deprecated, will be removed in the next release: the cost "
+                                          "criterion's value (use contributions)")
+
+
+class InsufficientMeasure(BaseModel):
+    measure_id: str
+    name: str
+    slug: str | None = None
+    goal_completeness: float = Field(description="Share of the goal weight on real scores (below 0.6)")
+    missing: list[str] = Field(description="Goal criteria without a usable score")
+    reasons: list[str]
+
+
+class RankContext(BaseModel):
+    municipality_policy: Literal["not_used"] = Field(
+        default="not_used", description="Municipal policy and subsidies are not part of the score")
+    site: Literal["not_evaluated"] = Field(
+        default="not_evaluated", description="No site or neighbourhood was checked")
 
 
 class RankResult(BaseModel):
@@ -179,13 +267,22 @@ class RankResult(BaseModel):
         description="True when the goal's weight was raised 1.5x; False when no goal was given "
                     "or the policy profile has no weight for it (then the ranking is the profile's own)",
     )
+    methodology_version: str = Field(description="The ranking method; scores of different versions do not compare")
+    weights: dict[str, CriterionWeight] = Field(default_factory=dict, description="Weight per criterion")
     goal_weights: dict[str, float] = Field(
         default_factory=dict,
-        description="The weight of each goal in goal_score, after the profile and the goal boost; sums to 1",
+        description="Deprecated, will be removed in the next release: the same weights as `weights`, as numbers",
     )
-    scoring: str = Field(default="", description="How final_score, goal_score and cost_score are computed")
+    context_used: RankContext = Field(default_factory=RankContext,
+                                      description="Which local inputs the ranking used")
+    caveats: list[str] = Field(default_factory=list, description="Limits of this ranking: tell the user")
+    scoring: str = Field(default="", description="How final_score is computed")
     measures: list[RankedMeasure]
     count: int
+    insufficient_data: list[InsufficientMeasure] = Field(
+        default_factory=list,
+        description="Measures not ranked because too little of their goal weight rests on real scores",
+    )
     last_updated: str | None = None
 
 
@@ -214,8 +311,16 @@ class ComparisonEntry(BaseModel):
     scale: str | None = None
     maintenance_level: str | None = None
     goal_scores: dict[str, int] = Field(default_factory=dict)
-    capex_typical: float | None = None
-    opex_typical: float | None = None
+    capex_typical: float | None = Field(default=None, description="Build cost, in unit_basis")
+    opex_typical: float | None = Field(default=None, description="Yearly maintenance cost, in unit_basis")
+    unit_basis: str | None = Field(default=None, description="Of capex_typical and opex_typical: per_m2, per_unit, "
+                                                             "per_linear_m or lump_sum. Compare costs only "
+                                                             "between measures with the same unit_basis")
+    currency: str | None = None
+    price_year: int | None = None
+    prices: list[UnitPrice] = Field(default_factory=list, description="Price per unit and setting, for "
+                                                                      "measures priced that way")
+    cost_note: str | None = None
     retention_mm: float | None = None
     cooling_effect_deg_c: float | None = None
     infiltration_rate_mm_hr: float | None = None
