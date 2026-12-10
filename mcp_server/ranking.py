@@ -485,19 +485,23 @@ SITE_LIST_VERSION = "owner-decision-2026-12-10"
 class SiteLayer:
     code: str  # measure_constraints.constraint_type_code of the catalogue
     label: str
-    coverage: str  # "national" or "partial": the default when the site function gives none
+    # "national", "partial" or "none" (no layer loaded, so not checked): the default when
+    # the database does not say.
+    coverage: str
 
 
-# The layers bgi_catalog.mcp_site_context checks (national open data only; never a layer
-# derived from a customer's project area). The function reports coverage only on rows of
-# layers that apply, so a layer it returns nothing for takes the coverage below. Checked on
-# production 2026-12-10: the natura2000 and groundwater_protection polygons reach all 12
-# provinces; the protected-townscape layer (RCE beschermde stads- en dorpsgezichten) holds 7
-# polygons, so absence from it says nothing about most of the country.
+# The layers the site check knows about (national open data only; never a layer derived
+# from a customer's project area). bgi_catalog.mcp_site_context reports coverage only on
+# rows of layers that apply; bgi_catalog.mcp_site_context_layers() lists every layer it
+# checks, and when that list is read it overrides the defaults below. As platform migration
+# 071 is written (2026-12-10), natura2000 and groundwater_protection are whitelisted and
+# reach all 12 provinces. No heritage layer is whitelisted: prod has no national layer of
+# RCE protected townscapes (the 7 RCE polygons on prod were loaded for one customer's area,
+# and only 3 of them are townscapes), so townscapes are not checked anywhere ("none").
 SITE_LAYERS: tuple[SiteLayer, ...] = (
     SiteLayer("natura2000", "Natura 2000 area", "national"),
     SiteLayer("groundwater_protection", "groundwater protection area", "national"),
-    SiteLayer("monument_zone", "protected townscape (RCE beschermd stads- of dorpsgezicht)", "partial"),
+    SiteLayer("monument_zone", "protected townscape (RCE beschermd stads- of dorpsgezicht)", "none"),
 )
 # Names the site function may use for the heritage layer, mapped to the catalogue's code.
 SITE_CODE_ALIASES: dict[str, str] = {"protected_townscape": "monument_zone", "heritage": "monument_zone"}
@@ -545,24 +549,50 @@ def site_code(raw: Any) -> str | None:
     return SITE_CODE_ALIASES.get(raw, raw)
 
 
-def _status(applies: bool, nearby: bool, coverage: str) -> str:
+def _status(applies: bool, nearby: bool, coverage: str, checked: bool = True) -> str:
     if applies:
         return "applies"
     if nearby:
         return "nearby"
-    return "not_found" if coverage == "national" else "not_evaluated"
+    return "not_found" if coverage == "national" and checked else "not_evaluated"
 
 
-def parse_site(rows: Iterable[Mapping[str, Any]], mode: str) -> Site:
+def checked_layers(rows: Iterable[Mapping[str, Any]]) -> dict[str, tuple[str, bool]]:
+    """code -> (coverage, shares computed) from the rows of bgi_catalog.mcp_site_context_layers()."""
+    out: dict[str, tuple[str, bool]] = {}
+    for r in rows:
+        code = site_code(r.get("constraint_code"))
+        if code is None:
+            continue
+        coverage = str(r["layer_coverage"]) if r.get("layer_coverage") in ("national", "partial") else "partial"
+        before = out.get(code)
+        if before is not None and "partial" in (before[0], coverage):
+            coverage = "partial"
+        computed = r.get("share_computed_at") is not None and (before is None or before[1])
+        out[code] = (coverage, computed)
+    return out
+
+
+def parse_site(rows: Iterable[Mapping[str, Any]], mode: str,
+               layers: Mapping[str, tuple[str, bool]] | None = None) -> Site:
     """The rows of bgi_catalog.mcp_site_context as one Site.
 
     A layer applies at a point when the point lies in it (at_point), and for a buurt when
     any share of the buurt lies in it. For a point, a layer that covers part of the point's
     buurt but not the point is "nearby": shown, but it does not apply to the measure.
+
+    layers: what checked_layers() read from the database, when it could. A known layer that
+    is not in it was not checked (coverage "none"). Without it, SITE_LAYERS' defaults hold.
     """
     rows = list(rows)
     head = next((r for r in rows if r.get("buurt_code")), rows[0] if rows else {})
     defaults = {layer.code: layer for layer in SITE_LAYERS}
+    if layers is not None:
+        # The database's list is the truth about what was checked; the defaults only name the layers.
+        defaults = {code: SiteLayer(code, layer.label, layers.get(code, ("none", False))[0])
+                    for code, layer in defaults.items()}
+        for listed, (coverage, _) in layers.items():
+            defaults.setdefault(listed, SiteLayer(listed, listed, coverage))
     merged: dict[str, dict[str, Any]] = {}
     for r in rows:
         code = site_code(r.get("constraint_code"))
@@ -583,21 +613,24 @@ def parse_site(rows: Iterable[Mapping[str, Any]], mode: str) -> Site:
             entry["sources"].add(str(r["source"]))
 
     findings: list[SiteFinding] = []
-    for code in [layer.code for layer in SITE_LAYERS] + sorted(c for c in merged if c not in defaults):
+    for code in list(defaults) + sorted(c for c in merged if c not in defaults):
         layer = defaults.get(code)
         found = merged.get(code)
         # An unknown layer is taken as partial: nothing is claimed about where it does not reach.
         coverage = (found or {}).get("coverage") or (layer.coverage if layer else "partial")
         label = (found or {}).get("label") or (layer.label if layer else code)
+        # A buurt is checked through its precomputed shares; while they are not computed for a
+        # layer, its share is unknown and finding nothing there means nothing.
+        checked = mode == "point" or layers is None or layers.get(code, ("none", False))[1]
         if found is None:
-            findings.append(SiteFinding(code, label, coverage, _status(False, False, coverage)))
+            findings.append(SiteFinding(code, label, coverage, _status(False, False, coverage, checked)))
             continue
         share = found["share"]
         if mode == "point":
             applies, nearby = bool(found["at_point"]), bool(share and share > 0)
         else:
             applies, nearby = bool((share and share > 0) or found["at_point"]), False
-        findings.append(SiteFinding(code, label, coverage, _status(applies, nearby, coverage),
+        findings.append(SiteFinding(code, label, coverage, _status(applies, nearby, coverage, checked),
                                     found["at_point"], round(share, 3) if share is not None else None,
                                     ", ".join(sorted(found["sources"])) or None))
     return Site(mode, head.get("buurt_code"), head.get("buurt_name"), head.get("gemeente_code"),

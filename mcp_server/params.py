@@ -149,7 +149,8 @@ SiteLon = Annotated[float | None, _param(
 BuurtCode = Annotated[str | None, _param(
     "CBS neighbourhood code (BU + 4 digits of the municipality + 4 characters, e.g. BU03440123) instead of "
     "lat/lon; get_context_summary gives it for a point. Checks constraints and urban form for the whole "
-    "buurt; information only",
+    "buurt; information only. Amsterdam's lettered codes (BU0363AD01) are not accepted by the site check yet: "
+    "give lat/lon of a point in the buurt instead",
     pattern=r"^BU\d{4}[0-9A-Za-z]{4}$",
 )]
 IssuerLevelFilter = Annotated[str | None, _param(

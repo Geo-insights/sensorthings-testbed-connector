@@ -299,13 +299,14 @@ class SiteConstraint(BaseModel):
 class SiteLayerStatus(BaseModel):
     code: str
     label: str
-    coverage: Literal["national", "partial"] = Field(
+    coverage: Literal["national", "partial", "none"] = Field(
         description="national: the layer covers the whole country, so 'not_found' means none there; "
-                    "partial: it covers only part of it, so absence says nothing")
+                    "partial: it covers only part of it, so absence says nothing; none: no layer is loaded, "
+                    "so it was not checked at all")
     status: Literal["applies", "nearby", "not_found", "not_evaluated"] = Field(
         description="applies: at the point (or in part of the buurt); nearby: in the point's buurt but not at "
-                    "the point; not_found: checked, none (national layers only); not_evaluated: the layer does "
-                    "not cover the whole country and nothing was found")
+                    "the point; not_found: checked, none (national layers only); not_evaluated: not checked, or "
+                    "the layer does not cover the whole country and nothing was found")
     at_point: bool | None = None
     buurt_share: float | None = None
     source: str | None = None

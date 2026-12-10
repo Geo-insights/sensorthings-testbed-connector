@@ -9,7 +9,8 @@ before the goal sort); goal="xyz", duplicate slugs and unknown slugs passed sile
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+import json
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -727,17 +728,42 @@ def _site(code: str | None = None, *, gemeente: str = "GM0344", **extra: object)
             "buurt_share": None, "layer_coverage": None, "source": None, **extra}
 
 
-def _missing_function() -> Exception:
+def _postgrest_error(status: int, body: dict) -> Exception:
     import httpx
 
     request = httpx.Request("POST", "http://supabase.test/rest/v1/rpc/mcp_site_context")
-    response = httpx.Response(404, json={"code": "PGRST202", "message": "Could not find the function"},
-                              request=request)
-    return httpx.HTTPStatusError("404", request=request, response=response)
+    return httpx.HTTPStatusError(str(status), request=request, response=httpx.Response(status, json=body,
+                                                                                       request=request))
+
+
+def _missing_function() -> Exception:
+    return _postgrest_error(404, {"code": "PGRST202", "message": "Could not find the function"})
+
+
+# What PostgREST sends for the errors migration 071 raises on purpose (SQLSTATE as the code).
+def _no_such_buurt() -> Exception:
+    return _postgrest_error(500, {"code": "P0002", "message": "mcp_site_context: buurt_code BU03449999 does not "
+                                  "exist", "details": None, "hint": "Use a current CBS buurt code (2024 boundaries)."})
+
+
+def _bad_argument() -> Exception:
+    return _postgrest_error(400, {"code": "22023", "message": "mcp_site_context: buurt_code BU0363AD01 is not a "
+                                  "CBS buurt code", "details": None,
+                                  "hint": "A CBS buurt code is BU followed by 8 digits, e.g. BU03440000."})
+
+
+# bgi_catalog.mcp_site_context_layers() as migration 071 is written: two national layers, shares computed.
+_LAYERS_071 = [
+    {"constraint_code": "groundwater_protection", "constraint_label": "Groundwater protection area",
+     "layer_coverage": "national", "source": "INSPIRE / Provincies (GWBG)",
+     "share_computed_at": "2026-12-10T12:00:00+00:00"},
+    {"constraint_code": "natura2000", "constraint_label": "Natura 2000 area", "layer_coverage": "national",
+     "source": "PDOK (natura2000)", "share_computed_at": "2026-12-10T12:00:00+00:00"},
+]
 
 
 def _sited_client(site_rows: object, rules: list[dict] | None = None, context_at: list[dict] | None = None,
-                  ) -> AsyncMock:
+                  layers: object = None) -> AsyncMock:
     measures = [
         {"id": "a", "name": "Rain garden", "slug": "rain-garden", "category": "water_retention",
          "scale": "site", "urban_form_suitability": "{urban,suburban}",
@@ -753,6 +779,10 @@ def _sited_client(site_rows: object, rules: list[dict] | None = None, context_at
             return [_UTRECHT]
         if name == "mcp_context_at":
             return context_at or []
+        if name == "mcp_site_context_layers":
+            if isinstance(layers, Exception):
+                raise layers
+            return _LAYERS_071 if layers is None else layers
         if isinstance(site_rows, Exception):
             raise site_rows
         return site_rows
@@ -766,6 +796,7 @@ def _sited_client(site_rows: object, rules: list[dict] | None = None, context_at
 
     client.rpc.side_effect = rpc
     client.get.side_effect = get
+    client.breaker = MagicMock()
     return client
 
 
@@ -809,8 +840,15 @@ async def test_without_any_applying_layer_no_rules_are_read_and_nothing_is_claim
     client = _sited_client([_site()])
     result = await catalog_tools.rank_measures(client, "GM0344", buurt_code="bu03440123")
     assert result.context_used.site == "buurt"
-    # The townscape layer covers part of the country, so "no known constraint" would overclaim.
+    # No townscape layer is loaded, so "no known constraint" would overclaim.
     assert {m.feasibility for m in result.measures} == {"not_evaluated"}
+    caveat = next(c for c in result.caveats if c.startswith("Site check"))
+    assert "none of the checked layers (Natura 2000 area, groundwater protection area) applies" in caveat
+    assert "Not checked: protected townscape" in caveat and "no national layer is loaded" in caveat
+    assert "covers only part of the country" not in caveat  # it is not a partial layer: it is absent
+    assert result.context_used.site_detail is not None
+    townscape = next(layer for layer in result.context_used.site_detail.layers if layer.code == "monument_zone")
+    assert (townscape.coverage, townscape.status) == ("none", "not_evaluated")
     assert all(c.args[0] != "measure_constraints" for c in client.get.call_args_list)
     site_call = next(c for c in client.rpc.call_args_list if c.args[0] == "mcp_site_context")
     assert site_call.kwargs["params"]["p_buurt_code"] == "BU03440123"
@@ -857,11 +895,76 @@ async def test_other_site_failures_are_not_hidden():
 
 
 @pytest.mark.asyncio
-async def test_a_buurt_or_point_without_a_neighbourhood_is_an_error():
-    with pytest.raises(ToolError, match="buurt_not_found"):
-        await catalog_tools.rank_measures(_sited_client([]), "GM0344", buurt_code="BU03449999")
+async def test_an_unknown_buurt_is_not_found_and_not_an_outage():
+    """071 raises P0002, which PostgREST sends as HTTP 500; it is the database's answer, not a fault."""
+    client = _sited_client(_no_such_buurt())
+    with pytest.raises(ToolError, match="buurt_not_found") as info:
+        await catalog_tools.rank_measures(client, "GM0344", buurt_code="BU03449999")
+    body = json.loads(str(info.value))
+    assert body["retryable"] is False and "get_context_summary" in body["fix"]
+    client.breaker.record_success.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_buurt_does_not_open_the_breaker():
+    """Through the real client: five mistyped codes in a row leave the catalog open for everyone."""
+    import httpx
+
+    from mcp_server.supabase_client import SupabaseReadClient
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/rpc/mcp_find_municipalities"):
+            return httpx.Response(200, json=[_UTRECHT])
+        if path.endswith("/rpc/mcp_site_context"):
+            return httpx.Response(500, json={"code": "P0002", "message": "buurt_code does not exist"})
+        return httpx.Response(200, json=[])
+
+    client = SupabaseReadClient(url="http://supabase.test", anon_key="anon", cb_threshold=5, cb_cooldown=300,
+                                transport=httpx.MockTransport(handle))
+    try:
+        for i in range(6):
+            with pytest.raises(ToolError, match="buurt_not_found"):
+                await catalog_tools.rank_measures(client, "GM0344", buurt_code=f"BU0344990{i}")
+        assert client.breaker.failures == 0 and not client.breaker.is_open
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_a_point_without_a_neighbourhood_is_an_error():
     with pytest.raises(ToolError, match="location_not_found"):
         await catalog_tools.rank_measures(_sited_client([]), "GM0344", lat=52.0905, lon=5.096)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_site_argument_is_explained_not_reported_as_a_server_fault():
+    client = _sited_client(_bad_argument())
+    with pytest.raises(ToolError, match="invalid_site") as info:
+        await catalog_tools.rank_measures(client, "GM0344", lat=52.0905, lon=5.096)
+    assert "query_rejected" not in str(info.value)
+
+
+@pytest.mark.asyncio
+async def test_layers_the_database_lists_decide_what_was_checked():
+    """A townscape layer whitelisted later is picked up without a release; an unknown buurt share is not 'clear'."""
+    townscapes = [*_LAYERS_071, {"constraint_code": "monument_zone", "constraint_label": "Protected townscape",
+                                 "layer_coverage": "national", "source": "RCE",
+                                 "share_computed_at": "2026-12-11T00:00:00+00:00"}]
+    point = await catalog_tools.rank_measures(_sited_client([_site()], layers=townscapes), "GM0344",
+                                              lat=52.0905, lon=5.096)
+    assert {m.feasibility for m in point.measures} == {"no_known_constraint"}
+
+    not_computed = [{**row, "share_computed_at": None} for row in townscapes]
+    buurt = await catalog_tools.rank_measures(_sited_client([_site()], layers=not_computed), "GM0344",
+                                              buurt_code="BU03440123")
+    assert {m.feasibility for m in buurt.measures} == {"not_evaluated"}
+    assert any("not computed yet" in c for c in buurt.caveats)
+
+    # Without the layers function (or before 071), the defaults hold: townscapes are not checked.
+    fallback = await catalog_tools.rank_measures(_sited_client([_site()], layers=_missing_function()), "GM0344",
+                                                 lat=52.0905, lon=5.096)
+    assert {m.feasibility for m in fallback.measures} == {"not_evaluated"}
 
 
 @pytest.mark.asyncio
@@ -882,10 +985,11 @@ async def test_site_arguments_are_checked_before_any_query(kwargs: dict, code: s
 
 
 @pytest.mark.asyncio
-async def test_amsterdams_lettered_buurt_codes_are_accepted():
-    """517 Amsterdam buurten have codes like BU0363AD01."""
-    client = _sited_client([])
-    with pytest.raises(ToolError, match="buurt_not_found"):  # checked, sent, and not in the fake
+async def test_amsterdams_lettered_buurt_codes_are_sent_and_a_refusal_points_to_a_point():
+    """517 Amsterdam buurten have codes like BU0363AD01. 071 refuses them (22023); a point in the buurt works."""
+    client = _sited_client(_bad_argument())
+    with pytest.raises(ToolError, match="invalid_buurt_code") as info:
         await catalog_tools.rank_measures(client, "GM0344", buurt_code="BU0363AD01")
+    assert "lat and lon" in json.loads(str(info.value))["fix"]
     site_call = next(c for c in client.rpc.call_args_list if c.args[0] == "mcp_site_context")
     assert site_call.kwargs["params"]["p_buurt_code"] == "BU0363AD01"

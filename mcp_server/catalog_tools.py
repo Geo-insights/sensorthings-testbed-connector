@@ -660,9 +660,17 @@ _CAVEATS_AFTER = (
 # The site function's error when it does not exist yet (before the owner runs migration 071):
 # PostgREST answers 404 with code PGRST202. The ranking then still answers, without the site.
 _FUNCTION_MISSING = "PGRST202"
+# The errors migration 071's function raises on purpose. PostgREST passes the SQLSTATE on
+# as the body's code: 22023 (a malformed argument) as HTTP 400, P0002 (a well-formed buurt
+# code that does not exist) as HTTP 500. Both are answers about the request, not outages.
+_SITE_BAD_ARGUMENT = "22023"
+_SITE_NO_SUCH_BUURT = "P0002"
 # BU + the municipality's 4 digits + wijk and buurt. Usually digits, but Amsterdam's 517
 # buurten use letters (BU0363AD01), so the last four may be letters or digits.
 _BUURT_CODE_RE = re.compile(r"^BU\d{4}[0-9A-Z]{4}$")
+# What migration 071 accepts as a buurt_code (digits only). Amsterdam's lettered codes exist
+# in the database, but the function refuses them; a point inside the buurt works.
+_NUMERIC_BUURT_CODE_RE = re.compile(r"^BU\d{8}$")
 
 
 def _site_caveat(site: ranking.Site) -> str:
@@ -670,13 +678,27 @@ def _site_caveat(site: ranking.Site) -> str:
              else f"buurt {site.buurt_name} ({site.buurt_code})")
     applying = [f"{f.label} ({f.code}" + (f", {f.buurt_share:.0%} of the buurt" if f.buurt_share else "") + ")"
                 for f in site.applying]
-    found = ("applies: " + "; ".join(applying)) if applying else "no protected area applies"
+    checked = [f.label for f in site.layers if f.coverage != "none"]
+    if applying:
+        found = "applies: " + "; ".join(applying)
+    elif checked:
+        found = f"none of the checked layers ({', '.join(checked)}) applies"
+    else:
+        found = "no layer could be checked"
     partial = [f.label for f in site.layers if f.coverage == "partial" and f.status != "applies"]
     gap = (f" The layer of {', '.join(partial)} covers only part of the country, so finding none there means "
            "nothing (not_evaluated)." if partial else "")
+    # A layer that is not loaded must never read as "checked, nothing found".
+    missing = [f.label for f in site.layers if f.coverage == "none" and f.status != "applies"]
+    unchecked = (f" Not checked: {', '.join(missing)} (no national layer is loaded on this server), so "
+                 "feasibility stays not_evaluated." if missing else "")
+    unshared = [f.label for f in site.layers
+                if site.mode == "buurt" and f.coverage == "national" and f.status == "not_evaluated"]
+    stale = (f" The buurt shares of {', '.join(unshared)} are not computed yet, so that layer was not "
+             "evaluated for this buurt." if unshared else "")
     return (f"Site check at {where}: {found}. A protected area means a permit or an assessment is needed, not "
             "that a measure is impossible; the catalogue's constraint rules are not reviewed yet." + gap +
-            " Cables, available space, soil and groundwater depth are not checked.")
+            unchecked + stale + " Cables, available space, soil and groundwater depth are not checked.")
 
 
 def _check_site_args(lat: float | None, lon: float | None, buurt_code: str | None) -> tuple[str | None, str | None]:
@@ -719,14 +741,58 @@ def _outside(found_code: str, found_name: str | None, gemeente_code: str, gemeen
     ))
 
 
+def _postgrest_error(exc: httpx.HTTPStatusError) -> dict[str, Any]:
+    try:
+        body = exc.response.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
 def _function_missing(exc: Exception) -> bool:
     if not isinstance(exc, httpx.HTTPStatusError):
         return False
-    try:
-        code = exc.response.json().get("code")
-    except (ValueError, AttributeError):
-        code = None
+    code = _postgrest_error(exc).get("code")
     return code == _FUNCTION_MISSING or (code is None and exc.response.status_code == 404)
+
+
+def _site_refusal(client: SupabaseReadClient, exc: httpx.HTTPStatusError, buurt: str | None) -> ToolError | None:
+    """The tool's answer to an error the site function raises on purpose, or None for any other error."""
+    code = _postgrest_error(exc).get("code")
+    if code == _SITE_NO_SUCH_BUURT:
+        # PostgREST sends P0002 as HTTP 500, which the client counted as a failure of the
+        # database. The database answered (the buurt does not exist), so record it as an
+        # answer: a few mistyped codes must not open the breaker for every caller.
+        client.breaker.record_success()
+        return ToolError(_error_json(
+            "buurt_not_found", f"No buurt with code {buurt}",
+            "get_context_summary gives the buurt_code of a point; codes follow the CBS 2024 boundaries",
+        ))
+    if code == _SITE_BAD_ARGUMENT:
+        if buurt is not None and not _NUMERIC_BUURT_CODE_RE.match(buurt):
+            return ToolError(_error_json(
+                "invalid_buurt_code",
+                f"The site check does not accept lettered buurt codes such as {buurt} yet",
+                "Give lat and lon of a point inside the buurt instead; the check finds the buurt from the point",
+            ))
+        # Every other argument is checked before the call, so this is a mismatch between the
+        # server's checks and the database's: say so rather than blame the caller.
+        return ToolError(_error_json(
+            "invalid_site", "The site check refused the site arguments",
+            "Give lat and lon inside the Netherlands, or a CBS buurt_code (BU and 8 digits)",
+        ))
+    return None
+
+
+async def _checked_layers(client: SupabaseReadClient) -> dict[str, tuple[str, bool]] | None:
+    """The layers the site check covers, from the database, or None when it cannot say."""
+    try:
+        rows = await client.rpc("mcp_site_context_layers", params={})
+    except httpx.HTTPStatusError as exc:
+        if not _function_missing(exc):
+            raise
+        return None
+    return ranking.checked_layers(rows if isinstance(rows, list) else [])
 
 
 async def _site_context(
@@ -737,6 +803,9 @@ async def _site_context(
     try:
         rows = await client.rpc("mcp_site_context", params={"p_lat": lat, "p_lon": lon, "p_buurt_code": buurt})
     except httpx.HTTPStatusError as exc:
+        refusal = _site_refusal(client, exc, buurt)
+        if refusal is not None:
+            raise refusal from None
         if not _function_missing(exc):
             raise
         logger.warning("rank_measures: mcp_site_context is missing; ranking without the site")
@@ -752,7 +821,7 @@ async def _site_context(
             raise _outside(code, name, gemeente_code, gemeente_name) from None
         return None
 
-    site = ranking.parse_site(rows if isinstance(rows, list) else [], mode)
+    site = ranking.parse_site(rows if isinstance(rows, list) else [], mode, await _checked_layers(client))
     if site.buurt_code is None:
         if mode == "point":
             raise ToolError(_error_json(

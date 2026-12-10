@@ -444,7 +444,7 @@ def test_a_point_applies_only_where_it_lies_in_the_area():
         _site_row("groundwater_protection", at_point=False, buurt_share=0.2, layer_coverage="national"),
     ], "point")
     assert (site.buurt_code, site.gemeente_code, site.address_density_pct) == ("BU03440123", "GM0344", 96.6)
-    # The townscape layer has no row: it covers part of the country, so absence says nothing.
+    # No townscape layer is loaded (migration 071 whitelists none), so it was not checked.
     assert _layers(site) == {"natura2000": "applies", "groundwater_protection": "nearby",
                              "monument_zone": "not_evaluated"}
     assert [f.code for f in site.applying] == ["natura2000"]
@@ -465,6 +465,29 @@ def test_nothing_found_on_national_layers_is_not_found_and_only_then_clear(monke
     national = tuple(layer for layer in R.SITE_LAYERS if layer.coverage == "national")
     monkeypatch.setattr(R, "SITE_LAYERS", national)
     assert R.feasibility(R.parse_site([_site_row()], "point"), {}) == ("no_known_constraint", [])
+
+
+def test_a_layer_that_is_not_loaded_is_never_reported_as_checked():
+    site = R.parse_site([_site_row()], "point")
+    townscape = next(f for f in site.layers if f.code == "monument_zone")
+    assert (townscape.coverage, townscape.status) == ("none", "not_evaluated")
+
+
+def test_the_databases_layer_list_overrides_the_defaults():
+    listed = R.checked_layers([
+        {"constraint_code": "natura2000", "layer_coverage": "national", "share_computed_at": "2026-12-10"},
+        {"constraint_code": "protected_townscape", "layer_coverage": "national", "share_computed_at": None},
+        {"constraint_code": "Natura 2000; DROP", "layer_coverage": "national", "share_computed_at": "2026-12-10"},
+    ])
+    assert listed == {"natura2000": ("national", True), "monument_zone": ("national", False)}
+    point = R.parse_site([_site_row()], "point", listed)
+    # groundwater_protection is not in the list, so it was not checked this time.
+    assert {f.code: (f.coverage, f.status) for f in point.layers} == {
+        "natura2000": ("national", "not_found"), "groundwater_protection": ("none", "not_evaluated"),
+        "monument_zone": ("national", "not_found")}
+    # For a buurt, a layer whose shares are not computed says nothing about the buurt.
+    buurt = R.parse_site([_site_row()], "buurt", listed)
+    assert _layers(buurt)["monument_zone"] == "not_evaluated" and _layers(buurt)["natura2000"] == "not_found"
 
 
 def test_the_narrower_coverage_of_two_sources_wins():

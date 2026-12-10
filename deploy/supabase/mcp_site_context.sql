@@ -23,18 +23,28 @@
 --                 layer_coverage text, source text)
 --
 --   - exactly one of (p_lat, p_lon) or p_buurt_code; a point inside the NL bounding box;
---     p_buurt_code ~ '^BU[0-9]{8}$'; anything else raises with a clear message
+--     p_buurt_code ~ '^BU[0-9]{8}$'; anything else raises SQLSTATE 22023 (PostgREST: HTTP
+--     400), and a well-formed buurt code that does not exist raises P0002 (PostgREST: HTTP
+--     500). The server answers these as invalid_site / invalid_buurt_code and buurt_not_found,
+--     and does not count P0002 against its circuit breaker. Amsterdam's 517 lettered codes
+--     (BU0363AD01) exist in geo_context.neighborhoods but fail that pattern: the server tells
+--     the caller to give a point in the buurt instead, until the function accepts them
 --   - one row per whitelisted layer that applies (at_point, or buurt_share > 0 for a buurt;
 --     a point also gets the share of its buurt), plus always one row with constraint_code
 --     NULL carrying the buurt fields, so "no constraint" differs from "nothing found"
---   - whitelist: national open data only: natura2000, groundwater_protection, and heritage
---     = only the RCE protected townscapes (beschermde stads- en dorpsgezichten). Never a
---     row derived from areas_of_interest (underground_utilities and the like), so no
---     customer's project area can leak through an anon function
+--   - whitelist: national open data only. The contract names natura2000,
+--     groundwater_protection, and heritage = only the RCE protected townscapes (beschermde
+--     stads- en dorpsgezichten). Migration 071 as committed (78895d3) whitelists natura2000
+--     and groundwater_protection only: prod has no national townscape layer (the RCE rows
+--     on prod were loaded for one customer's area of interest, and only 3 of the 7 are
+--     townscapes), so protected townscapes are not checked anywhere. Never a row derived
+--     from areas_of_interest (underground_utilities and the like), so no customer's project
+--     area can leak through an anon function
 --   - layer_coverage 'national' or 'partial' per layer; the server never claims "no known
---     constraint" where a layer does not reach (the connector assumes, for a layer it gets
---     no row for: natura2000 and groundwater_protection national, heritage partial, as
---     checked on production 2026-12-10; mcp_server/ranking.py SITE_LAYERS)
+--     constraint" where a layer does not reach or is not loaded. It reads the checked layers
+--     from bgi_catalog.mcp_site_context_layers() (also in 071); without it, it assumes
+--     natura2000 and groundwater_protection national and townscapes not loaded
+--     (mcp_server/ranking.py SITE_LAYERS)
 --   - address_density_pct: the buurt's percentile among all Dutch buurten, precomputed
 --   - buurt_share from a precomputed table (ST_MakeValid, ST_Area), between 0 and 1
 --   - STABLE SECURITY DEFINER SET search_path = ''; REVOKE ALL FROM PUBLIC;
