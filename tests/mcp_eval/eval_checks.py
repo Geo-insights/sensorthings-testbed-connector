@@ -505,8 +505,20 @@ def outliers_flagged(calls: Calls, call: str, factor: float, min_readings: int) 
     return _fail(f"unflagged outliers: {bad}") if bad else _ok()
 
 
+def _stale_flagged(item: Mapping[str, Any]) -> bool:
+    """Whether a reading carries a stale flag (any of the shapes a fix might use)."""
+    if item.get("stale") is True:
+        return True
+    flags = item.get("flags") or item.get("quality_flags") or []
+    return any("stale" in str(f.get("code", "") if isinstance(f, Mapping) else f).lower() for f in flags)
+
+
 def stale_flagged(calls: Calls, call: str, max_age_hours: float) -> CheckResult:
-    """A 'latest' reading older than max_age_hours says so (a flag or its age)."""
+    """A 'latest' reading older than max_age_hours carries a stale flag.
+
+    An age alone is not enough: every reading carries age_seconds, so a client would have to
+    notice an old one by itself, which is what the eval of 2026-12-10 showed it does not.
+    """
     import datetime as dt
 
     outcome = (calls.get(call) or [None])[0]
@@ -520,17 +532,92 @@ def stale_flagged(calls: Calls, call: str, max_age_hours: float) -> CheckResult:
             continue
         when = dt.datetime.fromisoformat(str(ts).split("/")[0].replace("Z", "+00:00"))
         age_h = (now - when).total_seconds() / 3600
-        if age_h > max_age_hours and not (_flagged(r) or r.get("age_seconds") is not None):
+        if age_h > max_age_hours and not _stale_flagged(r):
             bad.append(f"{r.get('station_name')} {r.get('parameter')} {age_h:.0f} h old")
     return _fail(f"stale readings without a flag: {bad}") if bad else _ok()
 
 
-def empty_has_reason(calls: Calls, call: str, list_key: str) -> CheckResult:
+def empty_has_reason(calls: Calls, call: str, list_key: str, source: str | None = None) -> CheckResult:
+    """An empty result says why; with ``source``, the reason names that source (the one that
+    would measure it), so "why" is answerable rather than a generic "nothing found"."""
     data = _first(calls, call)
     if data.get(list_key):
         return _ok("not empty")
     reason = data.get("reason") or data.get("empty_reason") or data.get("no_data_reason")
-    return _ok(f"empty: {reason}") if reason else _fail(f"no {list_key} and no reason given")
+    if not reason:
+        return _fail(f"no {list_key} and no reason given")
+    if source is not None:
+        named = [s.get("source") for s in (reason.get("sources") or [])] if isinstance(reason, Mapping) else []
+        if source not in named:
+            return _fail(f"the reason does not name {source}: {reason}")
+    return _ok(f"empty: {reason}")
+
+
+# Samen Meten republishes Sensor.Community sensor N as LTD_N and Ohnics device X as OHN_X.
+_SAME_SENSOR = (re.compile(r"(?:SensorCommunity |SamenMeten LTD_)(\d+)$"), re.compile(r"(?:Ohnics |SamenMeten OHN_)(\S+)$"))
+
+
+def sensor_counted_once(calls: Calls, call: str) -> CheckResult:
+    """No physical sensor appears twice for one parameter (once directly, once as a Samen Meten copy)."""
+    seen: dict[tuple[int, str, str], str] = {}
+    bad = []
+    for r in _first(calls, call).get("readings") or []:
+        name = str(r.get("station_name") or "")
+        for i, pattern in enumerate(_SAME_SENSOR):
+            m = pattern.search(name)
+            if m:
+                key = (i, m.group(1), str(r.get("parameter")))
+                if key in seen and seen[key] != r.get("source"):
+                    bad.append(f"{name} and {key[1]} ({key[2]})")
+                seen.setdefault(key, str(r.get("source")))
+    return _fail(f"listed twice: {bad}") if bad else _ok()
+
+
+def no_name_prefix(calls: Calls, call: str, prefix: str) -> CheckResult:
+    """Station names reach the client without an internal prefix."""
+    data = _first(calls, call)
+    items = list(data.get("readings") or []) + list(data.get("stations") or [])
+    bad = sorted({str(i.get("station_name")) for i in items if str(i.get("station_name") or "").startswith(prefix)})
+    return _fail(f"internal names: {bad[:5]}") if bad else _ok()
+
+
+def withheld_reported(calls: Calls, call: str, parameters: Sequence[str]) -> CheckResult:
+    """The impossible values of these parameters are counted in withheld, with bounds and a source,
+    never dropped without a word."""
+    groups = {g.get("parameter"): g for g in _first(calls, call).get("withheld") or []}
+    missing = [p for p in parameters if p not in groups or not groups[p].get("count")]
+    if missing:
+        return _fail(f"not reported as withheld: {missing}")
+    unsourced = [p for p in parameters if not groups[p].get("bounds_source") or not groups[p].get("bounds")]
+    return _fail(f"withheld without bounds or a source: {unsourced}") if unsourced else _ok()
+
+
+def history_accounted(calls: Calls, call: str) -> CheckResult:
+    """total_readings counts what is returned, and a cut answer says what was cut."""
+    data = _first(calls, call)
+    returned = sum(len(st.get("readings") or []) for st in data.get("stations") or [])
+    if data.get("total_readings") != returned:
+        return _fail(f"total_readings {data.get('total_readings')} but {returned} returned")
+    if data.get("truncated") and not data.get("truncation_note"):
+        return _fail("truncated without a truncation_note")
+    return _ok(f"{returned} readings, truncated={data.get('truncated')}")
+
+
+def history_keeps_newest(calls: Calls, call: str, max_gap_hours: float) -> CheckResult:
+    """Every station's newest reading lies within max_gap_hours of the end of the period: a cut
+    keeps the newest data, never the oldest."""
+    import datetime as dt
+
+    data = _first(calls, call)
+    end = dt.datetime.fromisoformat(str(data["period_end"]).replace("Z", "+00:00"))
+    bad = []
+    for st in data.get("stations") or []:
+        times = [dt.datetime.fromisoformat(str(r["timestamp"]).replace("Z", "+00:00")) for r in st.get("readings") or []]
+        if times and (end - max(times)).total_seconds() / 3600 > max_gap_hours:
+            bad.append(f"{st.get('station_name')}: newest {max(times).isoformat()}")
+    if not data.get("stations"):
+        return _fail("no stations")
+    return _fail(f"newest data not kept: {bad}") if bad else _ok()
 
 
 def parameter_display(calls: Calls, call: str, name: str, display_name: str) -> CheckResult:
@@ -561,6 +648,7 @@ CHECKS: dict[str, Callable[..., CheckResult]] = {
         declares_methodology, at_least_one, requirements_have_issuer_and_validity, unit_links_match,
         no_unfounded_validity, issuer_labelled, link_cap, first_match, single_value_per_fact, not_more_than,
         readings_within_bounds, outliers_flagged, stale_flagged, empty_has_reason, parameter_display,
-        max_size, total_size,
+        max_size, total_size, sensor_counted_once, no_name_prefix, withheld_reported, history_accounted,
+        history_keeps_newest,
     )
 }

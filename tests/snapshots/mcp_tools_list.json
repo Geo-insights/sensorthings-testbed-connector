@@ -720,6 +720,40 @@
     },
     "outputSchema": {
       "$defs": {
+        "EmptyReason": {
+          "properties": {
+            "code": {
+              "description": "no_source_measures_parameter: no source in Geo-Insights measures it anywhere. no_station_in_radius: sources measure it, none within the radius (see sources and their status). stations_without_observations: stations exist in the radius but have sent nothing. all_withheld: every reading was outside the physically possible range (see withheld)",
+              "enum": [
+                "no_source_measures_parameter",
+                "no_station_in_radius",
+                "stations_without_observations",
+                "all_withheld"
+              ],
+              "title": "Code",
+              "type": "string"
+            },
+            "message": {
+              "description": "The reason in words, naming the sources",
+              "title": "Message",
+              "type": "string"
+            },
+            "sources": {
+              "description": "The sources that measure the parameter, with their state",
+              "items": {
+                "$ref": "#/$defs/SourceState"
+              },
+              "title": "Sources",
+              "type": "array"
+            }
+          },
+          "required": [
+            "code",
+            "message"
+          ],
+          "title": "EmptyReason",
+          "type": "object"
+        },
         "Reading": {
           "properties": {
             "parameter": {
@@ -765,6 +799,19 @@
               ],
               "default": null,
               "title": "Timestamp"
+            },
+            "age_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Age of the reading when the call was made",
+              "title": "Age Seconds"
             },
             "station_name": {
               "title": "Station Name",
@@ -814,6 +861,22 @@
               "default": null,
               "description": "Distance from the requested point",
               "title": "Distance Km"
+            },
+            "flags": {
+              "description": "Reasons to doubt or qualify this reading (stale, outlier, below_zero); empty when there are none. Mention a flag whenever you show a flagged value",
+              "items": {
+                "$ref": "#/$defs/ReadingFlag"
+              },
+              "title": "Flags",
+              "type": "array"
+            },
+            "also_published_as": {
+              "description": "The same physical sensor as published by another source (Samen Meten republishes Sensor.Community and Ohnics sensors, usually later and hourly). Merged into this reading, the newest, so the sensor is counted once",
+              "items": {
+                "$ref": "#/$defs/TwinReading"
+              },
+              "title": "Also Published As",
+              "type": "array"
             }
           },
           "required": [
@@ -824,6 +887,215 @@
             "source_attribution"
           ],
           "title": "Reading",
+          "type": "object"
+        },
+        "ReadingFlag": {
+          "properties": {
+            "code": {
+              "description": "stale: older than 24 hours, not a current value. outlier: far from the official stations (or, without one nearby, the other sensors) within the radius; it may be a real local peak, but do not present it as typical. below_zero: an official station's value just below zero, within its measurement uncertainty: report it as about zero",
+              "enum": [
+                "stale",
+                "outlier",
+                "below_zero"
+              ],
+              "title": "Code",
+              "type": "string"
+            },
+            "detail": {
+              "description": "Why, in words, with the threshold and its source",
+              "title": "Detail",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "detail"
+          ],
+          "title": "ReadingFlag",
+          "type": "object"
+        },
+        "SourceState": {
+          "properties": {
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "display_name": {
+              "title": "Display Name",
+              "type": "string"
+            },
+            "status": {
+              "description": "fresh, stale or offline as in get_data_freshness, or unknown when it could not be checked",
+              "title": "Status",
+              "type": "string"
+            },
+            "latest_observation": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Latest Observation"
+            }
+          },
+          "required": [
+            "source",
+            "display_name",
+            "status"
+          ],
+          "title": "SourceState",
+          "type": "object"
+        },
+        "TwinReading": {
+          "description": "The same physical sensor, published by another source.",
+          "properties": {
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "station_name": {
+              "title": "Station Name",
+              "type": "string"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value"
+            },
+            "timestamp": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Timestamp"
+            }
+          },
+          "required": [
+            "source",
+            "station_name"
+          ],
+          "title": "TwinReading",
+          "type": "object"
+        },
+        "WithheldExample": {
+          "properties": {
+            "station_name": {
+              "title": "Station Name",
+              "type": "string"
+            },
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value"
+            },
+            "timestamp": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Timestamp"
+            }
+          },
+          "required": [
+            "station_name",
+            "source"
+          ],
+          "title": "WithheldExample",
+          "type": "object"
+        },
+        "WithheldGroup": {
+          "description": "Readings left out of the answer because they are physically impossible.",
+          "properties": {
+            "parameter": {
+              "title": "Parameter",
+              "type": "string"
+            },
+            "reason": {
+              "const": "outside_physical_bounds",
+              "default": "outside_physical_bounds",
+              "title": "Reason",
+              "type": "string"
+            },
+            "count": {
+              "description": "Readings of this parameter left out",
+              "title": "Count",
+              "type": "integer"
+            },
+            "bounds": {
+              "description": "The range a value can physically take, in unit_display",
+              "title": "Bounds",
+              "type": "string"
+            },
+            "unit_display": {
+              "default": "",
+              "title": "Unit Display",
+              "type": "string"
+            },
+            "bounds_source": {
+              "description": "Where the bounds come from",
+              "title": "Bounds Source",
+              "type": "string"
+            },
+            "examples": {
+              "description": "Up to 5 of them",
+              "items": {
+                "$ref": "#/$defs/WithheldExample"
+              },
+              "title": "Examples",
+              "type": "array"
+            }
+          },
+          "required": [
+            "parameter",
+            "count",
+            "bounds",
+            "bounds_source"
+          ],
+          "title": "WithheldGroup",
           "type": "object"
         }
       },
@@ -883,6 +1155,32 @@
           "description": "More datastreams lie in the radius than one query can scan; results may miss some nearby stations. Narrow the radius or add a parameter.",
           "title": "Truncated",
           "type": "boolean"
+        },
+        "withheld": {
+          "description": "Readings in the radius left out because they are outside the physically possible range, per parameter with the bounds and their source. Say so when you summarise the readings; never quote them as measurements",
+          "items": {
+            "$ref": "#/$defs/WithheldGroup"
+          },
+          "title": "Withheld",
+          "type": "array"
+        },
+        "twins_merged": {
+          "default": 0,
+          "description": "Readings merged into another source's reading of the same sensor (see also_published_as)",
+          "title": "Twins Merged",
+          "type": "integer"
+        },
+        "empty_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EmptyReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set when readings is empty: why nothing was found"
         }
       },
       "required": [
@@ -1961,7 +2259,7 @@
   {
     "name": "get_readings_history",
     "title": "Get Historical Readings",
-    "description": "Get the readings of one parameter near a point over a time range (at most 30 days).\n\n    For trends and comparisons: unlike get_latest_readings, it returns every observation\n    in the window. Returns up to 100 stations, nearest first, each with distance_km and\n    its readings in time order, plus the parameter's unit and the time range covered.\n\n    Hosts that support MCP Apps show the result as an interactive chart; other clients\n    get the same structured result.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "description": "Get the readings of one parameter near a point over a time range (at most 30 days).\n\n    For trends and comparisons. Returns the nearest max_stations stations (default 5),\n    each with distance_km and its readings in time order: by default hourly means\n    (samples = observations averaged), or every observation with aggregate=\"raw\".\n    limit caps the readings per station. The answer stays under about 90 kB: when\n    something is left out, truncated is true and truncation_note says what and how to\n    narrow the request; the newest data is always kept. Values outside the physically\n    possible range are left out and counted in withheld. A sensor that two sources publish\n    is one station (the other copy in also_published_as); a station's notes say what to\n    mention with its readings.\n\n    Hosts that support MCP Apps show the result as an interactive chart; other clients\n    get the same structured result.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2042,6 +2340,28 @@
           "minimum": 1,
           "title": "Limit",
           "type": "integer"
+        },
+        "aggregate": {
+          "default": "hourly",
+          "description": "hourly: one mean per station per hour (the default, compact); raw: every observation",
+          "enum": [
+            "hourly",
+            "raw"
+          ],
+          "title": "Aggregate",
+          "type": "string"
+        },
+        "max_stations": {
+          "default": 5,
+          "description": "How many of the nearest stations to return, 1 to 25",
+          "examples": [
+            3,
+            10
+          ],
+          "maximum": 25,
+          "minimum": 1,
+          "title": "Max Stations",
+          "type": "integer"
         }
       },
       "required": [
@@ -2057,6 +2377,7 @@
         "HistoryReading": {
           "properties": {
             "timestamp": {
+              "description": "The observation time; with hourly aggregation the start of the hour (UTC)",
               "title": "Timestamp",
               "type": "string"
             },
@@ -2076,6 +2397,7 @@
                 }
               ],
               "default": null,
+              "description": "The value; with hourly aggregation the mean of the hour",
               "title": "Value"
             },
             "unit": {
@@ -2087,6 +2409,19 @@
               "description": "The unit as people write it (°C, µg/m³): use this when showing a value; unit is the formal UCUM code (Cel, ug/m3)",
               "title": "Unit Display",
               "type": "string"
+            },
+            "samples": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "With hourly aggregation: the observations averaged",
+              "title": "Samples"
             }
           },
           "required": [
@@ -2153,6 +2488,22 @@
               },
               "title": "Readings",
               "type": "array"
+            },
+            "also_published_as": {
+              "description": "The same physical sensor as published by another source (Samen Meten republishes Sensor.Community and Ohnics sensors). Left out as a station of its own, so the sensor is counted once in any average or comparison",
+              "items": {
+                "$ref": "#/$defs/TwinStation"
+              },
+              "title": "Also Published As",
+              "type": "array"
+            },
+            "notes": {
+              "description": "What to say along with these readings, e.g. official values just below zero that mean about zero",
+              "items": {
+                "type": "string"
+              },
+              "title": "Notes",
+              "type": "array"
             }
           },
           "required": [
@@ -2162,6 +2513,124 @@
             "readings"
           ],
           "title": "StationHistory",
+          "type": "object"
+        },
+        "TwinStation": {
+          "description": "The same physical sensor, published by another source.",
+          "properties": {
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "station_name": {
+              "title": "Station Name",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "station_name"
+          ],
+          "title": "TwinStation",
+          "type": "object"
+        },
+        "WithheldExample": {
+          "properties": {
+            "station_name": {
+              "title": "Station Name",
+              "type": "string"
+            },
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value"
+            },
+            "timestamp": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Timestamp"
+            }
+          },
+          "required": [
+            "station_name",
+            "source"
+          ],
+          "title": "WithheldExample",
+          "type": "object"
+        },
+        "WithheldGroup": {
+          "description": "Readings left out of the answer because they are physically impossible.",
+          "properties": {
+            "parameter": {
+              "title": "Parameter",
+              "type": "string"
+            },
+            "reason": {
+              "const": "outside_physical_bounds",
+              "default": "outside_physical_bounds",
+              "title": "Reason",
+              "type": "string"
+            },
+            "count": {
+              "description": "Readings of this parameter left out",
+              "title": "Count",
+              "type": "integer"
+            },
+            "bounds": {
+              "description": "The range a value can physically take, in unit_display",
+              "title": "Bounds",
+              "type": "string"
+            },
+            "unit_display": {
+              "default": "",
+              "title": "Unit Display",
+              "type": "string"
+            },
+            "bounds_source": {
+              "description": "Where the bounds come from",
+              "title": "Bounds Source",
+              "type": "string"
+            },
+            "examples": {
+              "description": "Up to 5 of them",
+              "items": {
+                "$ref": "#/$defs/WithheldExample"
+              },
+              "title": "Examples",
+              "type": "array"
+            }
+          },
+          "required": [
+            "parameter",
+            "count",
+            "bounds",
+            "bounds_source"
+          ],
+          "title": "WithheldGroup",
           "type": "object"
         }
       },
@@ -2186,14 +2655,52 @@
           "type": "string"
         },
         "total_readings": {
+          "description": "Readings (or hourly means) returned, over all stations",
           "title": "Total Readings",
           "type": "integer"
         },
+        "aggregation": {
+          "default": "raw",
+          "description": "hourly: one mean per station per hour; raw: every observation",
+          "enum": [
+            "hourly",
+            "raw"
+          ],
+          "title": "Aggregation",
+          "type": "string"
+        },
         "truncated": {
           "default": false,
-          "description": "Something was left out: a station had more readings in the window than limit (each station keeps its newest limit readings), or more stations lie in the radius than are returned. Raise limit, shorten the window or narrow the radius.",
+          "description": "Something was left out; truncation_note says what. The newest data is always kept.",
           "title": "Truncated",
           "type": "boolean"
+        },
+        "truncation_note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What was left out and how to narrow the request",
+          "title": "Truncation Note"
+        },
+        "withheld": {
+          "description": "Observations left out because they are outside the physically possible range",
+          "items": {
+            "$ref": "#/$defs/WithheldGroup"
+          },
+          "title": "Withheld",
+          "type": "array"
+        },
+        "twins_merged": {
+          "default": 0,
+          "description": "Stations left out because they are another source's copy of a returned station (see also_published_as)",
+          "title": "Twins Merged",
+          "type": "integer"
         }
       },
       "required": [

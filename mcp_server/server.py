@@ -129,7 +129,7 @@ logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = """Geo-Insights: Dutch environmental sensor data, and a catalog of Blue-Green Infrastructure (BGI) measures for climate adaptation. Coverage is the Netherlands only. Coordinates are WGS84 decimal degrees (Rotterdam: lat 51.92, lon 4.47); a point outside the country returns outside_coverage.
 
-Sensor data: get_parameters lists parameter names and aliases. get_latest_readings gives the newest value of each sensor near a point; get_readings_history (premium) gives a time series of up to 30 days. list_sources and get_data_freshness show which sources exist and how current they are: check get_data_freshness when readings come back empty or old.
+Sensor data: get_parameters lists parameter names and aliases. get_latest_readings gives the newest value of each sensor near a point; get_readings_history (premium) gives a time series of up to 30 days. list_sources and get_data_freshness show which sources exist and how current they are: check get_data_freshness when readings come back empty or old. Values outside the physically possible range are withheld and counted in withheld: say so, do not quote them. When a value carries flags (stale, outlier, below_zero), mention the flag with the value. A sensor published by two networks is shown once (also_published_as). An empty result explains itself in empty_reason.
 
 BGI catalog: search_bgi_measures finds measures (by goal: flood, heat, drought, biodiversity, social, economic), get_measure_detail gives one measure's full specification, compare_measures puts 2 to 5 side by side. For a place: lookup_municipality turns a name into a CBS code (GM0599 is Rotterdam), get_context_summary describes the neighbourhood at a point, rank_measures (premium) ranks the catalogue with a policy profile, get_policy_requirements (premium) lists a municipality's published rules and subsidies. Present rank_measures' tiers and caveats, and say which values are imputed, rather than a strict #1 against #2. Its order is the same for every place; give it a site (lat and lon, or buurt_code) to see per measure which protected areas apply there (feasibility, constraints) and whether it fits the buurt (urban_form_fit): information only, never a reason to drop a measure. get_policy_requirements gives each rule's issuer_level: keep the municipality's own rules (gemeente) apart from those of the province, water board or state, and filter with issuer_level.
 
@@ -458,14 +458,20 @@ async def get_latest_readings(
 ) -> ReadingsResult:
     """Get the most recent environmental reading of each sensor near a point.
 
-    Returns one reading per datastream within radius_km, nearest first, each with
-    parameter, value, unit, timestamp, station_name, lat, lon, distance_km, source and
-    source_attribution. truncated=true means more datastreams lie in the radius than one
-    query can scan: narrow the radius or name a parameter. For a time series use
+    Returns one reading per sensor and parameter within radius_km, nearest first, each with
+    parameter, value, unit, timestamp, age_seconds, station_name, lat, lon, distance_km,
+    source and source_attribution. truncated=true means more datastreams lie in the radius
+    than one query can scan: narrow the radius or name a parameter. For a time series use
     get_readings_history.
 
-    No readings usually means no sensor in the radius measures that parameter: widen the
-    radius, or check get_data_freshness for a source that is offline.
+    Quality: values outside the physically possible range are left out and counted in
+    withheld (with the bounds and their source); mention them, never quote them. Readings
+    older than 24 h, far from the official stations nearby, or an official value just below
+    zero carry flags: show the flag with the value. A sensor that two networks publish is
+    shown once, the other copy in also_published_as.
+
+    An empty result carries empty_reason: which sources measure the parameter and whether
+    they are online. Follow it: widen the radius, or pick a source that is live.
     """
     return await _run(
         "get_latest_readings", ctx,

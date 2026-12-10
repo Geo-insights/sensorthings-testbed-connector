@@ -241,7 +241,10 @@ def test_stale_flagged():
         return {"r": [Outcome(True, data, 0, "2026-12-10T12:00:00+00:00")]}
     assert not C.stale_flagged(calls(), "r", 24).passed
     assert C.stale_flagged(calls(stale=True), "r", 24).passed
-    assert C.stale_flagged(calls(age_seconds=700000), "r", 24).passed
+    assert C.stale_flagged(calls(flags=[{"code": "stale", "detail": "190 hours old"}]), "r", 24).passed
+    # An age alone, or another flag, does not say "stale".
+    assert not C.stale_flagged(calls(age_seconds=700000), "r", 24).passed
+    assert not C.stale_flagged(calls(flags=[{"code": "outlier", "detail": "far"}]), "r", 24).passed
 
 
 def test_empty_and_parameter_checks():
@@ -308,6 +311,63 @@ def test_own_rules_first():
     assert C.own_rules_first(_calls(p=policy()), "p").passed
     assert not C.own_rules_first(_calls(p=policy("provincie", "gemeente")), "p").passed
     assert not C.own_rules_first(_calls(p={"requirements": []}), "p").passed
+
+
+def test_empty_reason_names_the_source():
+    reason = {"code": "no_station_in_radius", "message": "...", "sources": [{"source": "bro_groundwater"}]}
+    data = {"readings": [], "empty_reason": reason}
+    assert C.empty_has_reason(_calls(r=data), "r", "readings", source="bro_groundwater").passed
+    assert not C.empty_has_reason(_calls(r=data), "r", "readings", source="levellog").passed
+    vague = {"readings": [], "empty_reason": {"code": "no_station_in_radius", "message": "...", "sources": []}}
+    assert not C.empty_has_reason(_calls(r=vague), "r", "readings", source="bro_groundwater").passed
+
+
+def test_sensor_counted_once():
+    one = _reading("PM2.5 concentration", 2.5, station_name="SensorCommunity 68085", source="sensor_community")
+    copy = _reading("PM2.5 concentration", 7.6, station_name="SamenMeten LTD_68085", source="samen_meten")
+    other_param = _reading("Relative humidity", 99, station_name="SamenMeten LTD_68085", source="samen_meten")
+    assert not C.sensor_counted_once(_calls(r={"readings": [one, copy]}), "r").passed
+    assert C.sensor_counted_once(_calls(r={"readings": [one, other_param]}), "r").passed
+    ohn = _reading("Air temperature", 9, station_name="GEO_Ohnics de-4034", source="ohnics")
+    ohn_copy = _reading("Air temperature", 9, station_name="SamenMeten OHN_de-4034", source="samen_meten")
+    assert not C.sensor_counted_once(_calls(r={"readings": [ohn, ohn_copy]}), "r").passed
+    # Two instruments of one station come from one source: not a copy.
+    assert C.sensor_counted_once(_calls(r={"readings": [one, dict(one, value=3.0)]}), "r").passed
+
+
+def test_no_name_prefix():
+    assert C.no_name_prefix(_calls(r={"readings": [_reading("x", 1, station_name="Luchtmeetnet A")]}), "r", "GEO_").passed
+    assert not C.no_name_prefix(_calls(r={"readings": [_reading("x", 1, station_name="GEO_Luchtmeetnet A")]}),
+                                "r", "GEO_").passed
+    assert not C.no_name_prefix(_calls(h={"stations": [{"station_name": "GEO_x", "readings": []}]}), "h", "GEO_").passed
+
+
+def test_withheld_reported():
+    group = {"parameter": "Air temperature", "count": 2, "bounds": "-35 to 45", "bounds_source": "KNMI records"}
+    assert C.withheld_reported(_calls(r={"readings": [], "withheld": [group]}), "r", ["Air temperature"]).passed
+    assert not C.withheld_reported(_calls(r={"readings": []}), "r", ["Air temperature"]).passed
+    unsourced = dict(group, bounds_source="")
+    assert not C.withheld_reported(_calls(r={"withheld": [unsourced]}), "r", ["Air temperature"]).passed
+
+
+def _history(*stations: list[str], **extra: Any) -> dict[str, Any]:
+    data = {"period_end": "2026-12-10T12:00:00Z", "truncated": False,
+            "stations": [{"station_name": f"s{i}", "readings": [{"timestamp": t} for t in ts]}
+                         for i, ts in enumerate(stations)]}
+    data["total_readings"] = sum(len(ts) for ts in stations)
+    return {**data, **extra}
+
+
+def test_history_accounted_and_keeps_newest():
+    ok = _history(["2026-12-10T10:00:00Z", "2026-12-10T11:00:00Z"])
+    assert C.history_accounted(_calls(h=ok), "h").passed
+    assert not C.history_accounted(_calls(h=dict(ok, total_readings=5)), "h").passed
+    assert not C.history_accounted(_calls(h=dict(ok, truncated=True)), "h").passed
+    assert C.history_accounted(_calls(h=dict(ok, truncated=True, truncation_note="cut")), "h").passed
+    assert C.history_keeps_newest(_calls(h=ok), "h", 2).passed
+    old = _history(["2026-12-01T10:00:00Z"])
+    assert not C.history_keeps_newest(_calls(h=old), "h", 2).passed
+    assert not C.history_keeps_newest(_calls(h=_history()), "h", 2).passed
 
 
 def test_size_checks():

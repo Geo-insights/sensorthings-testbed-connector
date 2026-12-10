@@ -10,8 +10,10 @@ on production that day, so the offline eval meets the same problems the live one
   and 150) and a grass-paver cooling of 3.9 C;
 - policy rows: Rotterdam's "EUR 10 per boom" incentive linked to blue-roof and nothing
   linked to extensive-green-roof; a provincial (prb-) Utrecht rule linked to six measures;
-- sensors near Amsterdam Centraal at -142.51 C, 656.83 hPa, PM2.5 226.7 and 5 dB(A), and a
-  "latest" PM2.5 reading eight days old; no water-level sensor within 50 km of Zwolle;
+- sensors near Amsterdam Centraal at -142.51 C, 656.83 hPa, PM2.5 226.7 and 5 dB(A), a
+  "latest" PM2.5 reading eight days old, Samen Meten's copy (LTD_68085) of Sensor.Community
+  68085, and production's internal GEO_ prefix on every Thing name; no water-level sensor
+  within 50 km of Zwolle, and BRO groundwater as the only source of water levels;
 - enough PM2.5 stations around Rotterdam to show how large a history answer can get.
 
 PostgREST's order is undefined without an ``order`` parameter. These fakes make that
@@ -171,29 +173,37 @@ def _station(sid: int, name: str, source: str, lat: float, lon: float,
     return {"id": sid, "name": name, "source": source, "lat": lat, "lon": lon, "streams": streams}
 
 
-# Around Amsterdam Centraal, values as get_latest_readings returned them on 2026-12-10.
+# Around Amsterdam Centraal, values and Thing names (with the internal GEO_ prefix) as
+# get_latest_readings returned them on 2026-12-10. LTD_68085 is Samen Meten's copy of
+# Sensor.Community 68085, a few minutes behind it.
 AMSTERDAM_STATIONS = [
-    _station(1, "SC 68085", "sensor_community", 52.3810, 4.8950,
+    _station(1, "GEO_SensorCommunity 68085", "sensor_community", 52.3714, 4.8815,
              [("Air temperature", "Cel", -142.51, 3), ("Air pressure", "hPa", 656.83, 3),
-              ("Relative humidity", "%", 81.0, 3)]),
-    _station(2, "LTD_68085", "samen_meten", 52.3810, 4.8951,
-             [("Air temperature", "Cel", -142.51, 7), ("Air pressure", "hPa", 656.83, 7)]),
-    _station(3, "SC 32999", "sensor_community", 52.3770, 4.9050, [(PM25, "ug/m3", 226.7, 4), (PM10, "ug/m3", 246.18, 4)]),
-    _station(4, "SC 11111", "sensor_community", 52.3750, 4.8900, [(PM25, "ug/m3", 12.0, 5), (PM10, "ug/m3", 18.0, 5)]),
-    _station(5, "SC 22222", "sensor_community", 52.3850, 4.9100, [(PM25, "ug/m3", 4.1, 6), (PM10, "ug/m3", 7.5, 6)]),
-    _station(6, "SC 22223", "sensor_community", 52.3700, 4.8800, [(PM25, "ug/m3", 27.9, 2), (PM10, "ug/m3", 31.0, 2)]),
-    _station(7, "Amsterdam-Vondelpark", "luchtmeetnet", 52.3597, 4.8663,
+              ("Relative humidity", "%", 81.0, 3), (PM25, "ug/m3", 2.55, 4)]),
+    _station(2, "GEO_SamenMeten LTD_68085", "samen_meten", 52.371, 4.882,
+             [("Air temperature", "Cel", -142.51, 7), ("Air pressure", "hPa", 656.83, 7),
+              ("Relative humidity", "%", 100.0, 7), (PM25, "ug/m3", 7.575, 120)]),
+    _station(3, "GEO_SensorCommunity 32999", "sensor_community", 52.3770, 4.9050,
+             [(PM25, "ug/m3", 226.7, 4), (PM10, "ug/m3", 246.18, 4)]),
+    _station(4, "GEO_SensorCommunity 11111", "sensor_community", 52.3750, 4.8900,
+             [(PM25, "ug/m3", 12.0, 5), (PM10, "ug/m3", 18.0, 5)]),
+    _station(5, "GEO_SensorCommunity 22222", "sensor_community", 52.3850, 4.9100,
+             [(PM25, "ug/m3", 4.1, 6), (PM10, "ug/m3", 7.5, 6)]),
+    _station(6, "GEO_SensorCommunity 22223", "sensor_community", 52.3700, 4.8800,
+             [(PM25, "ug/m3", 27.9, 2), (PM10, "ug/m3", 31.0, 2)]),
+    _station(7, "GEO_Luchtmeetnet Amsterdam-Vondelpark", "luchtmeetnet", 52.3597, 4.8663,
              [(PM25, "ug/m3", 8.5, 40), (PM10, "ug/m3", 14.0, 40)]),
-    _station(8, "SC 66535", "sensor_community", 52.3820, 4.9020,
+    _station(8, "GEO_SensorCommunity 66535", "sensor_community", 52.3820, 4.9020,
              [("Noise level (LAeq)", "dB", 5.0, 3), ("Noise level minimum (LAmin)", "dB", 5.0, 3),
               ("Noise level maximum (LAmax)", "dB", 5.0, 3)]),
-    _station(9, "SC 44444", "sensor_community", 52.3880, 4.8950, [(PM25, "ug/m3", 15.0, 8 * 24 * 60)]),
-    _station(10, "Amsterdam-Noord", "knmi_weather", 52.3900, 4.9100, [("Air temperature", "Cel", 6.2, 10)]),
+    _station(9, "GEO_SamenMeten GLB_12909873", "samen_meten", 52.354, 4.906, [(PM25, "ug/m3", 27.1, 8 * 24 * 60)]),
+    _station(10, "GEO_KNMI Amsterdam-Noord", "knmi_weather", 52.3900, 4.9100, [("Air temperature", "Cel", 6.2, 10)]),
 ]
 
 # A BRO groundwater well far from Zwolle (52.5168, 6.083): the nearest water level is
-# more than 50 km away, as on production.
-FAR_WELL = _station(20, "B34D0012", "bro_groundwater", 52.0100, 5.3000, [("Groundwater level", "m", 1.2, 600)])
+# more than 50 km away, as on production. BRO is the only source of "Groundwater level".
+FAR_WELL = _station(20, "GEO_BRO B34D0012", "bro_groundwater", 52.0100, 5.3000,
+                    [("Groundwater level", "m", 1.2, 600)])
 
 # PM2.5 stations on a grid around Rotterdam: 121 within ~45 km, 25 of them within 10 km.
 # The offline response sizes of q9 follow from this grid and OBS_INTERVAL_MIN, not from
@@ -443,16 +453,41 @@ def _thing(station: dict[str, Any]) -> dict[str, Any]:
             "Locations": [{"location": {"type": "Point", "coordinates": [station["lon"], station["lat"]]}}]}
 
 
+def _source_filter(flt: str) -> str | None:
+    m = re.search(r"properties/source eq '([^']*)'", flt)
+    return m.group(1) if m else None
+
+
+def _latest_of_source(source: str, flt: str) -> httpx.Response:
+    """Observations?$filter=Datastream/Thing/properties/source eq ... and phenomenonTime ge T: the newest, if any."""
+    ages = [s[3] for _, st, s in _streams() if st["source"] == source]
+    m = re.search(r"phenomenonTime ge (\S+)", flt)
+    since = dt.datetime.fromisoformat(m.group(1).replace("Z", "+00:00")) if m else None
+    if not ages:
+        return httpx.Response(200, json={"value": []})
+    newest = _now() - dt.timedelta(minutes=min(ages))
+    hit = since is None or newest >= since
+    return httpx.Response(200, json={"value": [{"phenomenonTime": _iso(newest)}] if hit else []})
+
+
 def frost_handler(request: httpx.Request) -> httpx.Response:
     url = urlparse(str(request.url))
     path = url.path.rsplit("/", 1)[-1]
     params = {k: v[0] for k, v in parse_qs(url.query).items()}
     flt = unquote_plus(params.get("$filter", ""))
     expand = params.get("$expand", "")
+    source = _source_filter(flt)
+    if path == "Observations" and source is not None:
+        return _latest_of_source(source, flt)
+    if path == "Things" and source is not None:
+        n = len({st["id"] for st in STATIONS if st["source"] == source})
+        return httpx.Response(200, json={"value": [], "@iot.count": n})
     if path != "Datastreams":
         return httpx.Response(200, json={"value": []})
 
     rows = _streams()
+    if source is not None:
+        rows = [r for r in rows if r[1]["source"] == source]
     if (m := re.search(r"POINT\(([-\d.]+) ([-\d.]+)\)'\) lt ([\d.]+)", flt)):
         lon, lat, deg = float(m.group(1)), float(m.group(2)), float(m.group(3))
         # FROST compares plain degrees (see mcp_server/tools.py)
@@ -462,6 +497,10 @@ def frost_handler(request: httpx.Request) -> httpx.Response:
     if (m := re.search(r"id in \(([\d,]+)\)", flt)):
         wanted = {int(x) for x in m.group(1).split(",")}
         rows = [r for r in rows if r[0] in wanted]
+
+    if params.get("$count") == "true":
+        # The tools only count with $top=0 (how many, not which).
+        return httpx.Response(200, json={"value": [], "@iot.count": len(rows)})
 
     now = _now()
     window = re.search(r"phenomenonTime ge (\S+) and phenomenonTime le (\S+?);", expand)
