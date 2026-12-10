@@ -6,7 +6,9 @@ without a word of warning (connector #61). This module decides, per reading:
 
 - whether it is physically possible (``BOUNDS``). An impossible value is left out of the
   answer and counted in the result's ``withheld`` summary with its reason, so a client
-  can say "N readings were left out because ..." instead of quoting a broken sensor;
+  can say "N readings were left out because ..." instead of quoting them as measurements.
+  An official station's value just below zero is the exception (``REFERENCE_TOLERANCE``):
+  it is measurement uncertainty around zero, kept and flagged, not left out;
 - whether it is far from the official reference stations nearby (``OUTLIER_RULES``). An
   outlier stays in the answer with a flag: it may be a real local peak (a barbecue, a
   bus stop), so it is the client's call, but it must not be presented as typical;
@@ -88,16 +90,80 @@ BOUNDS: dict[str, Bounds] = {
 }
 
 
-def out_of_bounds(parameter: str, value: object) -> Bounds | None:
-    """The bounds a numeric value breaks, or None (in bounds, not numeric, or unchecked)."""
+# The official networks: Luchtmeetnet (RIVM and the regional agencies, reference methods
+# under EU Directive 2008/50/EC) and KNMI's WMO-standard weather stations. Their readings
+# are what a low-cost sensor is compared with; they are never flagged against themselves.
+REFERENCE_SOURCES = frozenset({"luchtmeetnet", "knmi_weather"})
+
+
+@dataclass(frozen=True)
+class Tolerance:
+    """How far below zero an official station's value may go and still be measurement uncertainty."""
+
+    below_zero: float
+    source: str
+
+
+def _dqo(percent: int, limit: float, unit: str, limit_text: str) -> Tolerance:
+    return Tolerance(
+        percent / 100 * limit,
+        f"EU Directive 2008/50/EC, Annex I: reference measurements may be {percent}% uncertain at the "
+        f"limit value ({limit_text}), so {percent / 100 * limit:g} {unit}.")
+
+
+# Reference analysers measure a concentration near zero with some noise, and the network
+# publishes what they measure: Luchtmeetnet's real-time data carries small negative values
+# (SO2 -0.08 µg/m³ at De Zilk on 2026-12-10; PM10 -5.8 and SO2 -1.1 µg/m³ on 2026-11-26).
+# That is "about zero", not a fault, so such a value is kept with a flag. The allowance is the
+# measurement uncertainty the directive accepts for these methods at the limit value (Annex
+# I, data quality objectives; limit values in Annex XI and XIV, ozone's target value in
+# Annex VII). A value further below zero than that is still left out. A parameter without
+# an entry (no EU limit, e.g. ammonia) gets no allowance.
+REFERENCE_TOLERANCE: dict[str, Tolerance] = {
+    "Sulfur dioxide": _dqo(15, 350.0, "µg/m³", "350 µg/m³, hourly"),
+    "Nitrogen dioxide": _dqo(15, 200.0, "µg/m³", "200 µg/m³, hourly"),
+    "Carbon monoxide": _dqo(15, 10.0, "mg/m³", "10 mg/m³, 8-hour mean"),
+    "Ozone": _dqo(15, 120.0, "µg/m³", "the target value of 120 µg/m³, 8-hour mean"),
+    "Benzene": _dqo(25, 5.0, "µg/m³", "5 µg/m³, yearly"),
+    "PM10 concentration": _dqo(25, 50.0, "µg/m³", "50 µg/m³, daily"),
+    "PM2.5 concentration": _dqo(25, 25.0, "µg/m³", "25 µg/m³, yearly"),
+}
+
+
+def _below_zero_tolerated(parameter: str, value: float, source: str) -> Tolerance | None:
+    if source not in REFERENCE_SOURCES or value >= 0:
+        return None
+    tolerance = REFERENCE_TOLERANCE.get(parameter)
+    return tolerance if tolerance is not None and value >= -tolerance.below_zero else None
+
+
+def out_of_bounds(parameter: str, value: object, source: str = "") -> Bounds | None:
+    """The bounds a numeric value breaks, or None (in bounds, not numeric, or unchecked).
+
+    ``source`` is the reading's source: an official station's value just below zero is
+    measurement uncertainty (``REFERENCE_TOLERANCE``), not out of bounds.
+    """
     bounds = BOUNDS.get(parameter)
     if bounds is None or not isinstance(value, int | float) or isinstance(value, bool):
         return None
     if bounds.low is not None and value < bounds.low:
+        if bounds.low == 0.0 and _below_zero_tolerated(parameter, value, source):
+            return None
         return bounds
     if bounds.high is not None and value > bounds.high:
         return bounds
     return None
+
+
+def below_zero_detail(parameter: str, value: object, source: str) -> str | None:
+    """Why an official station's slightly negative value is kept, or None if this is not one."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    tolerance = _below_zero_tolerated(parameter, value, source)
+    if tolerance is None:
+        return None
+    return (f"{value:g} is below zero by less than the measurement uncertainty of an official station: "
+            f"read it as about zero (no measurable amount), not as a fault ({tolerance.source})")
 
 
 def bounds_text(bounds: Bounds) -> str:
@@ -107,11 +173,6 @@ def bounds_text(bounds: Bounds) -> str:
 
 
 # -- Outliers against official stations -----------------------------------------------
-
-# The official networks: Luchtmeetnet (RIVM and the regional agencies, reference methods
-# under EU Directive 2008/50/EC) and KNMI's WMO-standard weather stations. Their readings
-# are what a low-cost sensor is compared with; they are never flagged against themselves.
-REFERENCE_SOURCES = frozenset({"luchtmeetnet", "knmi_weather"})
 
 # Without a reference station of the parameter within the radius, a reading is compared
 # with the median of all readings of the parameter nearby, if there are at least this many
@@ -151,12 +212,11 @@ OUTLIER_RULES: dict[str, OutlierRule] = {
         "2014, J. Geophys. Res. Atmos. 119, 677-692, Rotterdam); more than 10 °C from the "
         "official stations nearby is beyond that.",
     ),
-    "Air pressure": OutlierRule(
-        10.0, None,
-        "Pressure drops about 1.2 hPa per 10 m of height and changes only a few hPa per 100 km "
-        "horizontally; 10 hPa from the official stations nearby means a height difference of "
-        "about 80 m, which the Dutch landscape rarely has.",
-    ),
+    # No rule for air pressure. KNMI reports pressure reduced to sea level
+    # (app/sources/knmi_weather.py, "pp"), low-cost sensors at their own height, about 1.2
+    # hPa lower per 10 m: a correct sensor at 110 m in Heerlen reads some 13 hPa below KNMI.
+    # Without each sensor's height the two cannot be compared, and neither can sensors at
+    # different heights in a 50 km radius. The physical bounds above still apply.
 }
 
 

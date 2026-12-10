@@ -30,6 +30,32 @@ def test_every_bound_and_rule_names_a_real_parameter_and_a_source() -> None:
         assert len(rule.source) > 20, name
         assert rule.max_abs_diff > 0
         assert rule.max_ratio is None or rule.max_ratio > 1
+    for name, tolerance in p.REFERENCE_TOLERANCE.items():
+        assert name in DISPLAY_NAMES, name
+        assert "2008/50/EC" in tolerance.source, name
+        assert p.BOUNDS[name].low == 0.0 and tolerance.below_zero > 0, name
+
+
+@pytest.mark.parametrize(("parameter", "value", "source", "broken"), [
+    # Luchtmeetnet De Zilk-Vogelaarsdreef, 2026-12-10: measurement noise around zero, not a fault.
+    ("Sulfur dioxide", -0.08, "luchtmeetnet", False),
+    ("PM10 concentration", -5.8, "luchtmeetnet", False),   # 2026-11-26; within 25% of 50 µg/m³
+    ("PM10 concentration", -12.5, "luchtmeetnet", False),  # the edge is inside
+    ("PM10 concentration", -12.6, "luchtmeetnet", True),
+    ("Sulfur dioxide", -0.08, "sensor_community", True),   # the allowance is for official stations only
+    ("Ammonia", -0.1, "luchtmeetnet", True),               # no EU limit value, so no allowance
+    ("Precipitation", -0.1, "knmi_weather", True),
+])
+def test_official_stations_may_read_just_below_zero(parameter: str, value: float, source: str, broken: bool) -> None:
+    assert (p.out_of_bounds(parameter, value, source) is not None) is broken
+    assert (p.below_zero_detail(parameter, value, source) is not None) is (not broken)
+
+
+def test_below_zero_detail_says_about_zero_and_cites_the_directive() -> None:
+    detail = p.below_zero_detail("Sulfur dioxide", -0.08, "luchtmeetnet")
+    assert detail is not None
+    assert "about zero" in detail and "2008/50/EC" in detail and "52.5" in detail
+    assert p.below_zero_detail("Sulfur dioxide", 3.0, "luchtmeetnet") is None
 
 
 @pytest.mark.parametrize(("parameter", "value", "broken"), [
@@ -70,11 +96,12 @@ def test_bounds_text() -> None:
     ("PM2.5 concentration", 30.0, [6.5], False),    # 4.6x: within the factor
     ("PM2.5 concentration", 3.0, [0.4], False),     # 7.5x but only 2.6 µg/m³ apart
     ("PM2.5 concentration", 0.0, [40.0], False),    # low readings are never 5x below anything
-    # Temperature and pressure: an absolute distance only.
+    # Temperature: an absolute distance only.
     ("Air temperature", 25.0, [12.0], True),
     ("Air temperature", 21.0, [12.0], False),
-    ("Air pressure", 990.0, [1012.0], True),
-    ("Air pressure", 1005.0, [1012.0], False),
+    # Pressure: no rule. KNMI reports it at sea level, sensors at their own height, so a correct
+    # sensor at 110 m (Heerlen) reads about 13 hPa below KNMI.
+    ("Air pressure", 999.0, [1012.0], False),
     ("Relative humidity", 10.0, [90.0], False),     # no rule: never an outlier
 ])
 def test_outlier_rule(parameter: str, value: float, reference: list[float], flagged: bool) -> None:
