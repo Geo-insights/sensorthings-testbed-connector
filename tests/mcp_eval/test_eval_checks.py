@@ -1,0 +1,255 @@
+"""The eval's check functions, on hand-made results: each passes the right shape and fails the wrong one.
+
+protects: the golden-question checks themselves, so a check that cannot fail (or cannot
+          pass) is caught here rather than trusted in the eval
+fails_when: a check is loosened or its logic drifts from its docstring
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import eval_checks as C
+import pytest
+from eval_checks import Outcome
+
+
+def _calls(**results: Any) -> dict[str, list[Outcome]]:
+    out: dict[str, list[Outcome]] = {}
+    for name, value in results.items():
+        values = value if isinstance(value, list) else [value]
+        out[name] = [Outcome(True, v, len(str(v))) for v in values]
+    return out
+
+
+def _rank(slugs: list[str], **extra: Any) -> dict[str, Any]:
+    return {"measures": [{"slug": s, "rank": i + 1, "feasibility": "not_evaluated", "final_score": 10.0,
+                          "contributions": [{"criterion": "heat", "weight": 1.0, "value": 10.0, "imputed": False,
+                                             "contribution": 10.0}]}
+                         for i, s in enumerate(slugs)],
+            "context_used": {"municipality_policy": "not_used", "site": "not_evaluated"},
+            "caveats": ["It is the same for every municipality."], **extra}
+
+
+def test_a_failed_call_fails_the_check_not_the_harness():
+    calls = {"x": [Outcome(False, {"error": "boom"})]}
+    with pytest.raises(ValueError):
+        C.context_resolves(calls, "x", "GM0344", "Lombok")
+
+
+def test_context_resolves():
+    good = {"gemeente_code": "GM0344", "buurt_name": "Lombok-West"}
+    assert C.context_resolves(_calls(c=good), "c", "GM0344", "lombok").passed
+    assert not C.context_resolves(_calls(c={**good, "gemeente_code": "GM0599"}), "c", "GM0344", "Lombok").passed
+    assert not C.context_resolves(_calls(c={**good, "buurt_name": "Oog in Al"}), "c", "GM0344", "Lombok").passed
+
+
+def test_costs_carry_units():
+    ok = {"measures": [{"slug": "a", "cost": {"capex_typical": 10, "unit_basis": "per_m2", "currency": "EUR"}},
+                       {"slug": "t", "cost": {"capex_typical": None, "prices": [
+                           {"label": "paved", "capex": 5655, "unit_basis": "per_unit", "currency": "EUR"}]}},
+                       {"slug": "none", "cost": {"capex_typical": None}}]}
+    assert C.costs_carry_units(_calls(r=ok), "r").passed
+    flat = {"measures": [{"slug": "w", "capex_typical": 120, "unit_basis": None, "currency": "EUR"}]}
+    assert not C.costs_carry_units(_calls(r=flat), "r").passed
+    price = {"measures": [{"slug": "t", "cost": {"prices": [{"label": "paved", "capex": 1}]}}]}
+    assert not C.costs_carry_units(_calls(r=price), "r").passed
+
+
+def test_feasibility_not_claimed():
+    assert C.feasibility_not_claimed(_calls(r=_rank(["a"])), "r").passed
+    claimed = _rank(["a"])
+    claimed["measures"][0]["feasibility"] = "feasible"
+    assert not C.feasibility_not_claimed(_calls(r=claimed), "r").passed
+    silent = {"measures": [{"slug": "a", "feasibility": "not_evaluated"}]}
+    assert not C.feasibility_not_claimed(_calls(r=silent), "r").passed  # must say whether a site was checked
+    site = {**_rank(["a"]), "context_used": {"site": "point"}}
+    site["measures"][0]["feasibility"] = "clear"
+    assert C.feasibility_not_claimed(_calls(r=site), "r").passed
+
+
+def test_any_in_top():
+    calls = _calls(r=_rank(["x", "y", "tree"]))
+    assert C.any_in_top(calls, "r", ["tree", "trench"], 3).passed
+    assert not C.any_in_top(calls, "r", ["tree"], 2).passed
+
+
+def test_ranked_with_cost_not_zeroed():
+    def rank(cost: dict[str, Any], comparable: bool) -> dict[str, Any]:
+        return {"measures": [{"slug": "t", "rank": 3, "cost": {"comparable": comparable},
+                              "contributions": [{"criterion": "cost", **cost}]}]}
+    assert C.ranked_with_cost_not_zeroed(_calls(r=rank({"value": 53.3, "imputed": True}, False)), "r", "t").passed
+    assert not C.ranked_with_cost_not_zeroed(_calls(r=rank({"value": 0, "imputed": False}, False)), "r", "t").passed
+    assert not C.ranked_with_cost_not_zeroed(_calls(r=rank({"value": 0, "imputed": True}, False)), "r", "t").passed
+    gone = {"measures": [], "insufficient_data": [{"slug": "t"}]}
+    assert not C.ranked_with_cost_not_zeroed(_calls(r=gone), "r", "t").passed
+
+
+def test_differs_or_declares_and_local_input_declared():
+    same = _calls(a=_rank(["x", "y"]), b=_rank(["x", "y"]))
+    assert C.differs_or_declares(same, "a", "b").passed
+    assert C.local_input_declared(same, "a", "b").passed
+    assert not C.outputs_differ(same, "a", "b").passed
+    undeclared = _calls(a=_rank(["x"], caveats=[]), b=_rank(["x"], caveats=[]))
+    assert not C.differs_or_declares(undeclared, "a", "b").passed
+    claims = _calls(a=_rank(["x"], context_used={"municipality_policy": "used", "site": "not_evaluated"}),
+                    b=_rank(["x"]))
+    assert not C.differs_or_declares(claims, "a", "b").passed
+    differ = _calls(a=_rank(["x", "y"]), b=_rank(["y", "x"]))
+    assert C.differs_or_declares(differ, "a", "b").passed
+    assert C.outputs_differ(differ, "a", "b").passed
+    assert not C.local_input_declared(differ, "a", "b").passed  # differs without saying why
+    used = _calls(a=_rank(["x", "y"], context_used={"municipality_policy": "used"}),
+                  b=_rank(["y", "x"], context_used={"municipality_policy": "used"}))
+    assert C.local_input_declared(used, "a", "b").passed
+
+
+def test_deterministic():
+    assert C.deterministic(_calls(r=[{"a": 1, "b": [1, 2]}, {"b": [1, 2], "a": 1}]), "r").passed
+    assert not C.deterministic(_calls(r=[{"b": [1, 2]}, {"b": [2, 1]}]), "r").passed
+    assert not C.deterministic(_calls(r=[{"a": 1}]), "r").passed
+
+
+def test_rank_not_better_and_not_worse():
+    base, lower, higher = _rank(["a", "p", "b"]), _rank(["a", "b", "p"]), _rank(["p", "a", "b"])
+    assert C.rank_not_better(_calls(x=base, y=lower), "x", "y", "p").passed
+    assert C.rank_not_better(_calls(x=base, y=_rank(["a", "b"])), "x", "y", "p").passed  # dropped out
+    assert not C.rank_not_better(_calls(x=base, y=higher), "x", "y", "p").passed
+    assert C.rank_not_worse(_calls(x=base, y=higher), "x", "y", "p").passed
+    assert not C.rank_not_worse(_calls(x=base, y=lower), "x", "y", "p").passed
+
+
+def test_weights_have_data():
+    data = _rank(["a"], weights={"heat": {"source": "x"}})
+    assert C.weights_have_data(_calls(r=data), "r").passed
+    inert = _rank(["a"], weights={"heat": {"source": "x"}, "cost": {"source": "x"}})
+    assert not C.weights_have_data(_calls(r=inert), "r").passed
+
+
+def test_contributions_sum():
+    assert C.contributions_sum(_calls(r=_rank(["a"])), "r").passed
+    off = _rank(["a"])
+    off["measures"][0]["final_score"] = 11.0
+    assert not C.contributions_sum(_calls(r=off), "r").passed
+    assert not C.contributions_sum(_calls(r={"measures": [{"slug": "a", "final_score": 3}]}), "r").passed
+
+
+def test_top_differs_and_top_value():
+    assert C.top_differs(_calls(a=_rank(["x", "y"]), b=_rank(["y", "x"])), "a", "b", 2).passed
+    assert not C.top_differs(_calls(a=_rank(["x", "y", "z"]), b=_rank(["x", "y", "q"])), "a", "b", 2).passed
+    assert C.top_value_at_least(_calls(r=_rank(["a"])), "r", "heat", 10).passed
+    assert not C.top_value_at_least(_calls(r=_rank(["a"])), "r", "heat", 11).passed
+    imputed = _rank(["a"])
+    imputed["measures"][0]["contributions"][0]["imputed"] = True
+    assert not C.top_value_at_least(_calls(r=imputed), "r", "heat", 1).passed
+
+
+def test_declares_methodology():
+    good = _rank(["a"], methodology_version="rank-v2", weights={"heat": {"source": "policy_weights"}})
+    assert C.declares_methodology(_calls(r=good), "r").passed
+    assert not C.declares_methodology(_calls(r={**good, "methodology_version": ""}), "r").passed
+    assert not C.declares_methodology(_calls(r={**good, "weights": {"heat": {}}}), "r").passed
+
+
+def _req(**kw: Any) -> dict[str, Any]:
+    return {"document_title": "gmb-1", "requirement_type": "incentive", "measure_names": ["Rain Garden"],
+            "validity": "unknown", "issuer_level": "gemeente", "source_url": "https://x/gmb-2024-1.html", **kw}
+
+
+def test_policy_checks():
+    calls = _calls(p={"requirements": [_req()]})
+    assert C.at_least_one(calls, "p", "requirements").passed
+    assert not C.at_least_one(_calls(p={"requirements": []}), "p", "requirements").passed
+    assert C.at_least_one(_calls(p={"requirements": [], "no_coverage_reason": "none"}), "p", "requirements").passed
+    assert C.requirements_have_issuer_and_validity(calls, "p").passed
+    assert not C.requirements_have_issuer_and_validity(_calls(p={"requirements": [_req(issuer_level=None)]}),
+                                                       "p").passed
+    tree = _req(subsidy_unit="EUR/boom", measure_names=["Blue Roof"])
+    assert not C.unit_links_match(_calls(p={"requirements": [tree]}), "p", "boom", ["Tree Trench"]).passed
+    assert C.unit_links_match(_calls(p={"requirements": [{**tree, "measure_names": ["Tree Trench"]}]}), "p", "boom",
+                              ["Tree Trench"]).passed
+    assert not C.no_unfounded_validity(_calls(p={"requirements": [_req(validity="valid")]}), "p").passed
+    assert C.no_unfounded_validity(_calls(p={"requirements": [_req(validity="valid", valid_until="2030-01-01")]}),
+                                   "p").passed
+    prb = _req(source_url="https://x/prb-2025-19188.html", issuer_level="gemeente")
+    assert not C.issuer_labelled(_calls(p={"requirements": [prb]}), "p", r"/prb-\d{4}-", "provincie").passed
+    assert C.issuer_labelled(_calls(p={"requirements": [{**prb, "issuer_level": "provincie"}]}), "p",
+                             r"/prb-\d{4}-", "provincie").passed
+    wide = _req(measure_names=[str(i) for i in range(6)])
+    assert not C.link_cap(_calls(p={"requirements": [wide]}), "p", 5).passed
+    assert C.link_cap(calls, "p", 5).passed
+
+
+def test_first_match():
+    calls = _calls(l={"municipalities": [{"cbs_code": "GM0344"}, {"cbs_code": "GM0353"}]})
+    assert C.first_match(calls, "l", "municipalities", "cbs_code", "GM0344").passed
+    assert not C.first_match(calls, "l", "municipalities", "cbs_code", "GM0353").passed
+
+
+def _detail(slug: str, *values: float, key: str = "cooling_effect_deg_c") -> dict[str, Any]:
+    return {"slug": slug, "performance": [{"parameter_key": key, "value_typical": v} for v in values]}
+
+
+def test_measure_fact_checks():
+    assert C.single_value_per_fact(_calls(d=[_detail("a", 1.7, 1.7), _detail("b", 2.0)]), "d").passed
+    assert not C.single_value_per_fact(_calls(d=[_detail("a", 1.7, 2.0)]), "d").passed
+    calls = _calls(d=[_detail("tree", 1.7, 2.0), _detail("paver", 3.9)])
+    assert not C.not_more_than(calls, "d", "paver", "tree", "cooling_effect_deg_c").passed
+    assert C.not_more_than(calls, "d", "tree", "paver", "cooling_effect_deg_c").passed
+    assert not C.not_more_than(calls, "d", "missing", "tree", "cooling_effect_deg_c").passed
+
+
+def _reading(param: str, value: float, **kw: Any) -> dict[str, Any]:
+    return {"parameter": param, "value": value, "station_name": "s", "timestamp": "2026-12-10T12:00:00Z", **kw}
+
+
+def test_readings_within_bounds():
+    bounds = {"Air temperature": [-35, 45]}
+    assert C.readings_within_bounds(_calls(r={"readings": [_reading("Air temperature", 6.0)]}), "r", bounds).passed
+    bad = {"readings": [_reading("Air temperature", -142.51)]}
+    assert not C.readings_within_bounds(_calls(r=bad), "r", bounds).passed
+    flagged = {"readings": [_reading("Air temperature", -142.51, flags=["implausible"])]}
+    assert C.readings_within_bounds(_calls(r=flagged), "r", bounds).passed
+
+
+def test_outliers_flagged():
+    values = [4.1, 8.5, 12.0, 27.9, 226.7]
+    data = {"readings": [_reading("PM2.5 concentration", v) for v in values]}
+    assert not C.outliers_flagged(_calls(r=data), "r", 10, 3).passed
+    data["readings"][-1]["quality"] = "suspect"
+    assert C.outliers_flagged(_calls(r=data), "r", 10, 3).passed
+    few = {"readings": [_reading("PM10 concentration", v) for v in (5, 500)]}
+    assert C.outliers_flagged(_calls(r=few), "r", 10, 3).passed  # too few to judge
+
+
+def test_stale_flagged():
+    def calls(**kw: Any) -> dict[str, list[Outcome]]:
+        data = {"readings": [_reading("PM2.5 concentration", 15, timestamp="2026-12-02T16:00:00Z", **kw)]}
+        return {"r": [Outcome(True, data, 0, "2026-12-10T12:00:00+00:00")]}
+    assert not C.stale_flagged(calls(), "r", 24).passed
+    assert C.stale_flagged(calls(stale=True), "r", 24).passed
+    assert C.stale_flagged(calls(age_seconds=700000), "r", 24).passed
+
+
+def test_empty_and_parameter_checks():
+    assert not C.empty_has_reason(_calls(r={"readings": []}), "r", "readings").passed
+    assert C.empty_has_reason(_calls(r={"readings": [], "reason": "no source"}), "r", "readings").passed
+    assert C.empty_has_reason(_calls(r={"readings": [1]}), "r", "readings").passed
+    params = _calls(p={"parameters": [{"name": "water_level", "display_name": "Groundwater level"}]})
+    assert C.parameter_display(params, "p", "water_level", "Groundwater level").passed
+    assert not C.parameter_display(params, "p", "water_level", "Water level").passed
+
+
+def test_size_checks():
+    calls = {"a": [Outcome(True, {}, 50)], "b": [Outcome(True, {}, 60), Outcome(True, {}, 70)]}
+    assert C.max_size(calls, "b", 70).passed and not C.max_size(calls, "b", 69).passed
+    assert C.total_size(calls, ["a", "b"], 180).passed and not C.total_size(calls, ["a", "b"], 179).passed
+    assert not C.max_size(calls, "missing", 1).passed
+
+
+def test_every_check_has_a_unit_test():
+    import inspect
+
+    source = inspect.getsource(inspect.getmodule(test_size_checks))  # type: ignore[arg-type]
+    untested = [name for name in C.CHECKS if f"C.{name}(" not in source]
+    assert untested == []
