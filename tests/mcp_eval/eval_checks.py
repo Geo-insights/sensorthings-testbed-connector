@@ -432,8 +432,20 @@ def outliers_flagged(calls: Calls, call: str, factor: float, min_readings: int) 
     return _fail(f"unflagged outliers: {bad}") if bad else _ok()
 
 
+def _stale_flagged(item: Mapping[str, Any]) -> bool:
+    """Whether a reading carries a stale flag (any of the shapes a fix might use)."""
+    if item.get("stale") is True:
+        return True
+    flags = item.get("flags") or item.get("quality_flags") or []
+    return any("stale" in str(f.get("code", "") if isinstance(f, Mapping) else f).lower() for f in flags)
+
+
 def stale_flagged(calls: Calls, call: str, max_age_hours: float) -> CheckResult:
-    """A 'latest' reading older than max_age_hours says so (a flag or its age)."""
+    """A 'latest' reading older than max_age_hours carries a stale flag.
+
+    An age alone is not enough: every reading carries age_seconds, so a client would have to
+    notice an old one by itself, which is what the eval of 2026-12-10 showed it does not.
+    """
     import datetime as dt
 
     outcome = (calls.get(call) or [None])[0]
@@ -447,7 +459,7 @@ def stale_flagged(calls: Calls, call: str, max_age_hours: float) -> CheckResult:
             continue
         when = dt.datetime.fromisoformat(str(ts).split("/")[0].replace("Z", "+00:00"))
         age_h = (now - when).total_seconds() / 3600
-        if age_h > max_age_hours and not (_flagged(r) or r.get("age_seconds") is not None):
+        if age_h > max_age_hours and not _stale_flagged(r):
             bad.append(f"{r.get('station_name')} {r.get('parameter')} {age_h:.0f} h old")
     return _fail(f"stale readings without a flag: {bad}") if bad else _ok()
 

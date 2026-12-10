@@ -240,7 +240,10 @@ def test_stale_flagged():
         return {"r": [Outcome(True, data, 0, "2026-12-10T12:00:00+00:00")]}
     assert not C.stale_flagged(calls(), "r", 24).passed
     assert C.stale_flagged(calls(stale=True), "r", 24).passed
-    assert C.stale_flagged(calls(age_seconds=700000), "r", 24).passed
+    assert C.stale_flagged(calls(flags=[{"code": "stale", "detail": "190 hours old"}]), "r", 24).passed
+    # An age alone, or another flag, does not say "stale".
+    assert not C.stale_flagged(calls(age_seconds=700000), "r", 24).passed
+    assert not C.stale_flagged(calls(flags=[{"code": "outlier", "detail": "far"}]), "r", 24).passed
 
 
 def test_empty_and_parameter_checks():
