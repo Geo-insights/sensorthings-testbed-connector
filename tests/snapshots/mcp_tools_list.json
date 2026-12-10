@@ -2489,8 +2489,14 @@
                 }
               ],
               "default": null,
-              "description": "Why the value is imputed",
+              "description": "Why the value is imputed, or why it is under review",
               "title": "Note"
+            },
+            "under_review": {
+              "default": false,
+              "description": "True: the measure's own score is used, but scores of this criterion are under review (see note); say so when you present it",
+              "title": "Under Review",
+              "type": "boolean"
             }
           },
           "required": [
@@ -2713,7 +2719,7 @@
                 }
               ],
               "default": null,
-              "description": "measure_costs or unit_prices",
+              "description": "measure_costs or unit_prices; under_review: the recorded prices disagree, none is shown as the price (see note)",
               "title": "Price Source"
             },
             "prices": {

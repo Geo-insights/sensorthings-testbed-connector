@@ -151,7 +151,10 @@ async def search_bgi_measures(
                   "bgi_measure_scores(goal,score,confidence)",
         "status": "eq.active",
         "limit": _ALL_ACTIVE if goal else str(limit),
-        "order": "data_completeness.desc.nullslast",
+        # A tie-break and an ordered embed, so equal completeness (and the goal_scores
+        # list inside each measure) come back the same way on every call.
+        "order": "data_completeness.desc.nullslast,slug.asc.nullslast,id.asc",
+        "bgi_measure_scores.order": "goal.asc",
     }
 
     category = check_choice("category", category, CATEGORIES)
@@ -211,6 +214,14 @@ async def get_measure_detail(
     measure_id_or_slug: str,
 ) -> MeasureDetail:
     """Full detail for one BGI measure."""
+    return (await _measure_detail(client, measure_id_or_slug))[0]
+
+
+async def _measure_detail(
+    client: SupabaseReadClient,
+    measure_id_or_slug: str,
+) -> tuple[MeasureDetail, dict[str, Any]]:
+    """The detail and the raw bgi_measures row (compare_measures reads its price estimate)."""
     # A UUID or a slug, checked: anything else is not_found before any query (a
     # 36-character non-UUID used to reach PostgREST as id=eq.<text> and come back as a
     # server fault).
@@ -219,6 +230,7 @@ async def get_measure_detail(
 
     params = {
         "select": "*,bgi_measure_scores(goal,score,confidence,updated_at)",
+        "bgi_measure_scores.order": "goal.asc",
         filter_key: filter_val,
         "status": "eq.active",
         "limit": "1",
@@ -338,7 +350,7 @@ async def get_measure_detail(
             shade_tolerance=sr.get("shade_tolerance"),
         )
 
-    return MeasureDetail(
+    detail = MeasureDetail(
         id=measure["id"],
         name=measure["name"],
         name_nl=measure.get("name_nl"),
@@ -368,6 +380,7 @@ async def get_measure_detail(
             *(c.get("updated_at") for c in cost_rows),
         ]),
     )
+    return detail, measure
 
 
 def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
@@ -560,8 +573,10 @@ _RANK_SCORING = (
     "before all weights are scaled to sum to 1. A missing score, a score under review, or a price that is not "
     "per m2 uses a fixed reference value of the methodology (imputed: true). completeness is the share of "
     "the weight on the measure's own values; a measure with less than 60% of its goal weight on real scores "
-    "is listed under insufficient_data instead of ranked. score_range = final_score +/- (5 + 30 x (1 - "
-    "completeness)), a heuristic band; measures whose range overlaps the tier's first measure share its tier."
+    "is listed under insufficient_data instead of ranked. Heat scores are used but marked under_review "
+    "(they do not yet measure outdoor thermal comfort). score_range = final_score +/- (5 + 30 x (1 - "
+    "completeness) + 15 x the weight under review), a heuristic band; measures whose range overlaps the "
+    "tier's first measure share its tier."
 )
 
 _RANK_CAVEATS = (
@@ -584,6 +599,8 @@ def _measure_input(row: dict[str, Any]) -> ranking.MeasureInput:
         scores=ranking.measure_scores(row.get("bgi_measure_scores") or []),
         costs=ranking.cost_rows(row.get("measure_costs") or []),
         unit_prices=ranking.unit_prices(row.get("geometry_template")),
+        catalogue_capex=ranking.number(row.get("capex_cost_estimate_per_m2")),
+        catalogue_updated=row.get("updated_at"),
     )
 
 
@@ -652,7 +669,7 @@ async def rank_measures(
     # included), so the same question always gets the same answer.
     measures_rows = await client.get("bgi_measures", params={
         "select": "id,name,name_nl,slug,category,scale,urban_form_suitability,maintenance_level,"
-                  "geometry_template,updated_at,"
+                  "geometry_template,capex_cost_estimate_per_m2,updated_at,"
                   "bgi_measure_scores(goal,score,updated_at),"
                   "measure_costs(cost_type,value_typical,unit_basis,currency,price_year,region,updated_at)",
         "status": "eq.active",
@@ -681,7 +698,8 @@ async def rank_measures(
             goal_completeness=round(s.goal_completeness, 3),
             contributions=[
                 Contribution(criterion=v.criterion, weight=round(v.weight, 4), value=round(v.value, 1),
-                             imputed=v.imputed, contribution=round(v.contribution, 2), note=v.note)
+                             imputed=v.imputed, contribution=round(v.contribution, 2), note=v.note,
+                             under_review=v.under_review)
                 for v in s.values
             ],
             weakest_criterion=s.weakest,
@@ -710,6 +728,13 @@ async def rank_measures(
         caveats.append(f"The goal '{goal}' has no weight in this ranking (it is not a criterion of "
                        f"{ranking.METHODOLOGY_VERSION} or the profile does not weigh it): the order is the "
                        "profile's own.")
+    heat = weights.get("heat")
+    if heat is not None and (goal == "heat" or all(heat.weight > w.weight for c, w in weights.items() if c != "heat")):
+        # The order is driven by the criterion under review, so say what that means here.
+        caveats.append("This ranking leans on heat, and the heat scores do not yet measure outdoor thermal "
+                       "comfort for people on the street: roof measures (green, blue and sedum roofs) cool the "
+                       "roof and the building more than the street, so they are probably placed too high here, "
+                       "and street trees too low. Do not present the heat order as settled.")
     if ignored:
         caveats.append(f"The profile also weighs {', '.join(ignored)}; {ranking.METHODOLOGY_VERSION} has no "
                        "criterion for that, so it is left out.")
@@ -793,6 +818,8 @@ def _compare_cost_note(cost: ranking.CostAssessment) -> str | None:
         return None
     if cost.price_source == "unit_prices":
         return "priced per unit and setting (see prices); not comparable with per-m2 prices"
+    if cost.price_source == "under_review":
+        return cost.note
     if cost.unit_basis is None:
         return "no cost on record"
     if cost.unit_basis != "per_m2":
@@ -821,7 +848,7 @@ async def compare_measures(
         # A slug or a UUID (14 measures have no slug yet); get_measure_detail checks it
         # before any query, so a malformed reference is simply not found.
         try:
-            detail = await get_measure_detail(client, slug)
+            detail, row = await _measure_detail(client, slug)
         except ToolError:
             not_found.append(echo(slug))
             continue
@@ -847,6 +874,8 @@ async def compare_measures(
         cost = ranking.assess_cost(
             ranking.cost_rows(c.model_dump() for c in detail.costs),
             [ranking.UnitPrice(p.label, p.capex, p.opex) for p in detail.unit_prices],
+            ranking.number(row.get("capex_cost_estimate_per_m2")),
+            row.get("updated_at"),
         )
 
         entries.append(ComparisonEntry(

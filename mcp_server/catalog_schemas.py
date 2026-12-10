@@ -186,7 +186,10 @@ class Contribution(BaseModel):
     imputed: bool = Field(description="True: the measure has no usable value, so a fixed reference value "
                                       "of the methodology is used. Say so when you present this measure")
     contribution: float = Field(description="weight x value; the contributions add up to final_score")
-    note: str | None = Field(default=None, description="Why the value is imputed")
+    note: str | None = Field(default=None, description="Why the value is imputed, or why it is under review")
+    under_review: bool = Field(default=False, description="True: the measure's own score is used, but scores "
+                                                          "of this criterion are under review (see note); "
+                                                          "say so when you present it")
 
 
 class RankCost(BaseModel):
@@ -201,7 +204,9 @@ class RankCost(BaseModel):
                                          "not compared (no m2 conversion is invented)")
     ten_year_cost_per_m2: float | None = Field(default=None, description="capex + 10 x yearly opex, EUR per m2, "
                                                                          "when comparable")
-    price_source: str | None = Field(default=None, description="measure_costs or unit_prices")
+    price_source: str | None = Field(default=None, description="measure_costs or unit_prices; under_review: "
+                                                                 "the recorded prices disagree, none is shown "
+                                                                 "as the price (see note)")
     prices: list[UnitPrice] = Field(default_factory=list, description="Price per unit and setting "
                                                                       "(e.g. paved, green), when the "
                                                                       "measure has them")

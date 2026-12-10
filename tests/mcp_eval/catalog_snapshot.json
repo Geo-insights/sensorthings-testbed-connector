@@ -1,6 +1,6 @@
 {
  "captured": "2026-12-10",
- "about": "Read-only copy of the active bgi_catalog measures, their heat/flood/drought/biodiversity scores, every measure_costs row and the policy_weights of the six MCP profiles, taken from production on 2026-12-10 (SELECT only). The eval fakes serve it and the rank-v2 frozen reference values are derived from it (tests/test_mcp_ranking.py checks the derivation).",
+ "about": "Read-only copy of the active bgi_catalog measures, their heat/flood/drought/biodiversity scores, every measure_costs row, bgi_measures.capex_cost_estimate_per_m2 (the catalogue's own build-cost estimate, added the same day) and the policy_weights of the six MCP profiles, taken from production on 2026-12-10 (SELECT only). The eval fakes serve it and the rank-v2 frozen reference values are derived from it (tests/test_mcp_ranking.py checks the derivation).",
  "measures": [
   {
    "slug": "allotment-garden",
@@ -12,7 +12,8 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {}
+   "scores": {},
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "bioretention-cell",
@@ -29,7 +30,8 @@
     "drought": 63,
     "flood": 66,
     "heat": 32
-   }
+   },
+   "capex_cost_estimate_per_m2": 250
   },
   {
    "slug": "bioswale-street",
@@ -46,7 +48,8 @@
     "drought": 68,
     "flood": 64,
     "heat": 30
-   }
+   },
+   "capex_cost_estimate_per_m2": 250
   },
   {
    "slug": "blue-green-corridor",
@@ -63,7 +66,8 @@
     "drought": 23,
     "flood": 36,
     "heat": 26
-   }
+   },
+   "capex_cost_estimate_per_m2": 400
   },
   {
    "slug": "blue-roof",
@@ -80,7 +84,8 @@
     "drought": 59,
     "flood": 48,
     "heat": 8
-   }
+   },
+   "capex_cost_estimate_per_m2": 400
   },
   {
    "slug": "brackish-transition-zone",
@@ -92,7 +97,8 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {}
+   "scores": {},
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "canal-ditch-restoration",
@@ -109,7 +115,8 @@
     "drought": 52,
     "flood": 71,
     "heat": 27
-   }
+   },
+   "capex_cost_estimate_per_m2": 200
   },
   {
    "slug": "climate-adaptive-street",
@@ -126,7 +133,8 @@
     "drought": 27,
     "flood": 17,
     "heat": 20
-   }
+   },
+   "capex_cost_estimate_per_m2": 400
   },
   {
    "slug": "community-garden",
@@ -143,7 +151,8 @@
     "drought": 22,
     "flood": 16,
     "heat": 33
-   }
+   },
+   "capex_cost_estimate_per_m2": 30
   },
   {
    "slug": "constructed-wetland",
@@ -160,7 +169,8 @@
     "drought": 22,
     "flood": 42,
     "heat": 28
-   }
+   },
+   "capex_cost_estimate_per_m2": 150
   },
   {
    "slug": "depaved-garden",
@@ -177,7 +187,8 @@
     "drought": 15,
     "flood": 13,
     "heat": 32
-   }
+   },
+   "capex_cost_estimate_per_m2": 60
   },
   {
    "slug": "dune-nourishment",
@@ -189,7 +200,8 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {}
+   "scores": {},
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "dynamic-dune-landscape",
@@ -203,7 +215,8 @@
    "geometry_template": null,
    "scores": {
     "biodiversity": 90
-   }
+   },
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "extensive-green-roof",
@@ -220,7 +233,8 @@
     "drought": 52,
     "flood": 45,
     "heat": 54
-   }
+   },
+   "capex_cost_estimate_per_m2": 300
   },
   {
    "slug": "fen-meadow-rewetting",
@@ -234,7 +248,8 @@
    "geometry_template": null,
    "scores": {
     "flood": 61
-   }
+   },
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "floodplain-reconnection",
@@ -246,7 +261,8 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {}
+   "scores": {},
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "grass-paver-grid",
@@ -263,7 +279,8 @@
     "drought": 33,
     "flood": 16,
     "heat": 39
-   }
+   },
+   "capex_cost_estimate_per_m2": 50
   },
   {
    "slug": "green-bus-stop",
@@ -284,7 +301,8 @@
     "drought": 36,
     "flood": 29,
     "heat": 61
-   }
+   },
+   "capex_cost_estimate_per_m2": 5000
   },
   {
    "slug": "green-wall-facade",
@@ -301,7 +319,8 @@
     "drought": 24,
     "flood": 14,
     "heat": 51
-   }
+   },
+   "capex_cost_estimate_per_m2": 700
   },
   {
    "slug": "infiltration-crate-tank",
@@ -318,7 +337,8 @@
     "drought": 25,
     "flood": 58,
     "heat": 0
-   }
+   },
+   "capex_cost_estimate_per_m2": 350
   },
   {
    "slug": "intensive-green-roof",
@@ -335,7 +355,8 @@
     "drought": 26,
     "flood": 30,
     "heat": 65
-   }
+   },
+   "capex_cost_estimate_per_m2": 600
   },
   {
    "slug": "managed-salt-marsh",
@@ -347,7 +368,8 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {}
+   "scores": {},
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "peatland-restoration",
@@ -359,7 +381,8 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {}
+   "scores": {},
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "permeable-parking",
@@ -376,7 +399,8 @@
     "drought": 25,
     "flood": 17,
     "heat": 24
-   }
+   },
+   "capex_cost_estimate_per_m2": 90
   },
   {
    "slug": "permeable-pavement",
@@ -393,7 +417,8 @@
     "drought": 33,
     "flood": 41,
     "heat": 22
-   }
+   },
+   "capex_cost_estimate_per_m2": 120
   },
   {
    "slug": "pocket-park",
@@ -410,7 +435,8 @@
     "drought": 21,
     "flood": 16,
     "heat": 29
-   }
+   },
+   "capex_cost_estimate_per_m2": 180
   },
   {
    "slug": "pollinator-meadow",
@@ -427,7 +453,8 @@
     "drought": 34,
     "flood": 15,
     "heat": 29
-   }
+   },
+   "capex_cost_estimate_per_m2": 30
   },
   {
    "slug": "rain-garden",
@@ -444,7 +471,8 @@
     "drought": 46,
     "flood": 56,
     "heat": 32
-   }
+   },
+   "capex_cost_estimate_per_m2": 150
   },
   {
    "slug": "rainwater-harvesting-tank",
@@ -465,7 +493,8 @@
     "drought": 24,
     "flood": 27,
     "heat": 0
-   }
+   },
+   "capex_cost_estimate_per_m2": 1500
   },
   {
    "slug": "retention-pond",
@@ -482,7 +511,8 @@
     "drought": 38,
     "flood": 75,
     "heat": 27
-   }
+   },
+   "capex_cost_estimate_per_m2": 100
   },
   {
    "slug": "riparian-buffer-wetland",
@@ -496,7 +526,8 @@
    "geometry_template": null,
    "scores": {
     "biodiversity": 57
-   }
+   },
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "rooftop-agriculture",
@@ -512,7 +543,8 @@
     "biodiversity": 72,
     "flood": 62,
     "heat": 52
-   }
+   },
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "sedum-moss-roof-lightweight",
@@ -529,7 +561,8 @@
     "drought": 75,
     "flood": 64,
     "heat": 65
-   }
+   },
+   "capex_cost_estimate_per_m2": 50
   },
   {
    "slug": "side-channel-restoration",
@@ -541,7 +574,8 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {}
+   "scores": {},
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "stormwater-planter",
@@ -561,7 +595,8 @@
     "drought": 38,
     "flood": 46,
     "heat": 29
-   }
+   },
+   "capex_cost_estimate_per_m2": 1000
   },
   {
    "slug": "street-trees-large-canopy",
@@ -593,7 +628,8 @@
     "drought": 18,
     "flood": 57,
     "heat": 36
-   }
+   },
+   "capex_cost_estimate_per_m2": 5655
   },
   {
    "slug": "terraced-retention-landscape",
@@ -605,7 +641,8 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {}
+   "scores": {},
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "tree-trench",
@@ -627,7 +664,8 @@
     "drought": 68,
     "flood": 42,
     "heat": 35
-   }
+   },
+   "capex_cost_estimate_per_m2": 5945
   },
   {
    "slug": "underground-water-storage",
@@ -644,7 +682,8 @@
     "drought": 32,
     "flood": 64,
     "heat": 0
-   }
+   },
+   "capex_cost_estimate_per_m2": 700
   },
   {
    "slug": "urban-food-forest",
@@ -661,7 +700,8 @@
     "drought": 38,
     "flood": 16,
     "heat": 41
-   }
+   },
+   "capex_cost_estimate_per_m2": 40
   },
   {
    "slug": "vegetated-slope-stabilisation",
@@ -673,7 +713,8 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {}
+   "scores": {},
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "wadi-infiltration-swale",
@@ -690,7 +731,8 @@
     "drought": 41,
     "flood": 47,
     "heat": 30
-   }
+   },
+   "capex_cost_estimate_per_m2": 120
   },
   {
    "slug": "water-meadow",
@@ -702,7 +744,8 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {}
+   "scores": {},
+   "capex_cost_estimate_per_m2": null
   },
   {
    "slug": "water-square",
@@ -719,7 +762,8 @@
     "drought": 34,
     "flood": 59,
     "heat": 25
-   }
+   },
+   "capex_cost_estimate_per_m2": 500
   }
  ],
  "costs": [

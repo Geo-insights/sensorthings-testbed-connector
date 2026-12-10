@@ -13,7 +13,7 @@ weakest_criterion. V3's Q is left out on purpose: it is renormalised over the ac
 so adding a measure can reorder the others, and it cannot be split into contributions.
 V3's uncertainty band, 0.30 * (1 - completeness) (ranking_engine.py:403-418), is kept
 with a floor, because a band of 0 for a fully scored measure claims a precision the
-catalogue does not have.
+catalogue does not have, and widened for weight on a criterion under review (heat).
 
 Frozen values. Imputation uses REFERENCE_VALUES, fixed per methodology version and
 derived once from the catalogue as it was on REFERENCE_SNAPSHOT (the derivation is
@@ -61,6 +61,11 @@ COST_ANCHOR_HIGH = 2000.0
 # weight that rests on reference values instead of the measure's own data.
 BAND_FLOOR = 5.0
 BAND_PER_MISSING = 30.0
+# A third term widens the band by BAND_PER_UNDER_REVIEW x the weight that rests on a
+# criterion under review (UNDER_REVIEW_CRITERIA). Also a heuristic: a score whose
+# definition is about to change is counted as half as uncertain as no score at all, so
+# a ranking that leans on such a criterion cannot single out one measure as clearly best.
+BAND_PER_UNDER_REVIEW = 15.0
 
 # Reference values (0-100) used when a criterion has no usable value: the median of the
 # real values in the catalogue snapshot of REFERENCE_SNAPSHOT (goal scores without the
@@ -86,6 +91,27 @@ UNVERIFIABLE_SCORES: dict[tuple[str, str], str] = {
     ("dynamic-dune-landscape", "biodiversity"): "fewer than 2 biodiversity parameters on record",
     ("wadi-infiltration-swale", "drought"): "fewer than 2 drought parameters on record",
 }
+
+# Criteria whose every score is under review, with the note shown on each of them. The
+# values are used as they are (owner decision 2026-12-10: the MCP flags scores it cannot
+# trust, it does not fix them), so they count towards completeness, but every
+# contribution says so and the score_range widens (BAND_PER_UNDER_REVIEW). Heat today
+# measures roof and building cooling as much as cooling where people walk; it is being
+# redefined as outdoor thermal comfort and recomputed (Geo-insights/measure_miner#37).
+UNDER_REVIEW_LIST_VERSION = "owner-decision-2026-12-10"
+UNDER_REVIEW_CRITERIA: dict[str, str] = {
+    "heat": "heat score under review: it does not yet measure outdoor thermal comfort (cooling where people "
+            "walk) and is being recomputed; roof measures are probably placed too high by it",
+}
+
+# A per-unit or per-metre measure_costs row is checked against the catalogue's own
+# estimate (bgi_measures.capex_cost_estimate_per_m2). Despite the column's name, for
+# every measure priced per unit or per metre on 2026-12-10 it holds that unit's price and
+# equals the measure_costs row, except where the owner has since set a new price
+# (tree-trench: 5,945 against a 2025 row of 1,500). A disagreement means the row may be
+# stale, so neither number is shown as the price.
+_ESTIMATE_CHECKED_BASES = ("per_unit", "per_linear_m")
+_ESTIMATE_REL_TOLERANCE = 0.01
 
 # Which priced row to show when no per-m2 price exists: a unit price says more than a
 # project total, so lump sums come last.
@@ -123,6 +149,10 @@ class MeasureInput:
     scores: Mapping[str, float]
     costs: Sequence[CostRow] = ()
     unit_prices: Sequence[UnitPrice] = ()
+    # bgi_measures.capex_cost_estimate_per_m2 and the date of the measure's record: only
+    # used to spot a per-unit measure_costs row that the catalogue has since repriced.
+    catalogue_capex: float | None = None
+    catalogue_updated: str | None = None
 
     @property
     def key(self) -> str:
@@ -220,7 +250,7 @@ class CostAssessment:
     price_year: int | None
     region: str | None
     ten_year_cost_per_m2: float | None
-    price_source: str | None  # "measure_costs" | "unit_prices" | None
+    price_source: str | None  # "measure_costs" | "unit_prices" | "under_review" | None
     prices: tuple[UnitPrice, ...] = ()
     note: str | None = None
 
@@ -239,7 +269,8 @@ def display_row(rows: Sequence[CostRow], cost_type: str) -> CostRow | None:
     return None
 
 
-def assess_cost(costs: Sequence[CostRow], unit_prices: Sequence[UnitPrice] = ()) -> CostAssessment:
+def assess_cost(costs: Sequence[CostRow], unit_prices: Sequence[UnitPrice] = (),
+                catalogue_capex: float | None = None, catalogue_updated: str | None = None) -> CostAssessment:
     """The cost criterion of one measure, and the price to show with it."""
     capex = pick_row(costs, "capex", "per_m2")
     opex = pick_row(costs, "opex_annual", "per_m2")
@@ -277,6 +308,20 @@ def assess_cost(costs: Sequence[CostRow], unit_prices: Sequence[UnitPrice] = ())
     if shown is None:
         return CostAssessment(reference, True, False, None, None, None, None, None, None, None, None, (),
                               "no cost on record; the cost criterion uses the fixed reference value")
+    if (shown.unit_basis in _ESTIMATE_CHECKED_BASES and catalogue_capex is not None and catalogue_capex > 0
+            and not math.isclose(catalogue_capex, shown.value_typical, rel_tol=_ESTIMATE_REL_TOLERANCE)):
+        # Showing the older row would put a price on the table that the catalogue itself
+        # no longer holds; showing the estimate would assume its unit. Say both instead.
+        year = f"price year {shown.price_year}" if shown.price_year else "no price year"
+        updated = f", record updated {catalogue_updated[:10]}" if catalogue_updated else ""
+        return CostAssessment(
+            reference, True, False, None, None, shown.unit_basis, shown.currency, None, None, None,
+            "under_review", (),
+            f"price under review, do not use it for budgeting: the measure_costs price "
+            f"({shown.value_typical:,.0f} {shown.currency or 'EUR'} {shown.unit_basis}, {year}) disagrees with the "
+            f"catalogue's newer estimate ({catalogue_capex:,.0f}{updated}); the cost criterion uses the fixed "
+            "reference value",
+        )
     shown_opex = pick_row(costs, "opex_annual", shown.unit_basis)
     return CostAssessment(
         reference, True, False, shown.value_typical, shown_opex.value_typical if shown_opex else None,
@@ -296,6 +341,7 @@ class CriterionValue:
     value: float
     imputed: bool
     note: str | None = None
+    under_review: bool = False  # the measure's own value, from a criterion in UNDER_REVIEW_CRITERIA
 
     @property
     def contribution(self) -> float:
@@ -341,13 +387,13 @@ def _goal_value(measure: MeasureInput, goal: str) -> tuple[float, bool, str | No
     raw = measure.scores.get(goal)
     if raw is None:
         return reference, True, "no score on record; fixed reference value used"
-    return float(raw), False, None
+    return float(raw), False, UNDER_REVIEW_CRITERIA.get(goal)
 
 
 def score_measure(measure: MeasureInput, weights: Mapping[str, Weight]) -> Scored | Insufficient:
     """One measure's score, or the reason it cannot be ranked. Depends on nothing else."""
     values: list[CriterionValue] = []
-    cost = assess_cost(measure.costs, measure.unit_prices)
+    cost = assess_cost(measure.costs, measure.unit_prices, measure.catalogue_capex, measure.catalogue_updated)
     for criterion in CRITERIA:
         w = weights.get(criterion)
         if w is None:
@@ -357,7 +403,8 @@ def score_measure(measure: MeasureInput, weights: Mapping[str, Weight]) -> Score
                                          cost.note if cost.imputed else None))
         else:
             value, imputed, note = _goal_value(measure, criterion)
-            values.append(CriterionValue(criterion, w.weight, value, imputed, note))
+            values.append(CriterionValue(criterion, w.weight, value, imputed, note,
+                                         under_review=not imputed and criterion in UNDER_REVIEW_CRITERIA))
 
     goal_values = [v for v in values if v.criterion in GOAL_CRITERIA]
     goal_weight = sum(v.weight for v in goal_values)
@@ -369,7 +416,8 @@ def score_measure(measure: MeasureInput, weights: Mapping[str, Weight]) -> Score
 
     final = sum(v.contribution for v in values)
     completeness = sum(v.weight for v in values if not v.imputed)
-    band = BAND_FLOOR + BAND_PER_MISSING * (1.0 - completeness)
+    under_review = sum(v.weight for v in values if v.under_review)
+    band = BAND_FLOOR + BAND_PER_MISSING * (1.0 - completeness) + BAND_PER_UNDER_REVIEW * under_review
     # V3's R: the criterion with the largest weighted regret; ties go to CRITERIA order.
     weakest = max(values, key=lambda v: v.weight * (100.0 - v.value)).criterion
     goal_score = (sum(v.contribution for v in goal_values) / goal_weight) if goal_weight else 0.0
@@ -408,7 +456,8 @@ def rank(measures: Iterable[MeasureInput], weights: Mapping[str, Weight]) -> Ran
 # -- Reading PostgREST rows ------------------------------------------------------------
 
 
-def _number(value: Any) -> float | None:
+def number(value: Any) -> float | None:
+    """A float from a PostgREST value (numeric columns may arrive as strings), or None."""
     try:
         return None if value is None else float(value)
     except (TypeError, ValueError):
@@ -418,7 +467,7 @@ def _number(value: Any) -> float | None:
 def cost_rows(rows: Iterable[Mapping[str, Any]]) -> list[CostRow]:
     out: list[CostRow] = []
     for r in rows:
-        value = _number(r.get("value_typical"))
+        value = number(r.get("value_typical"))
         if value is None or not r.get("cost_type"):
             continue
         year = r.get("price_year")
@@ -437,7 +486,7 @@ def unit_prices(template: Any) -> list[UnitPrice]:
     out = []
     for label, entry in prices.items():
         if isinstance(entry, Mapping):
-            out.append(UnitPrice(str(label), _number(entry.get("capex")), _number(entry.get("opex"))))
+            out.append(UnitPrice(str(label), number(entry.get("capex")), number(entry.get("opex"))))
     return sorted(out, key=lambda p: p.label)
 
 
@@ -445,7 +494,7 @@ def measure_scores(rows: Iterable[Mapping[str, Any]]) -> dict[str, float]:
     """Goal -> score. Should a goal ever appear twice, the lower score counts (cautious)."""
     out: dict[str, float] = {}
     for r in rows:
-        goal, score = r.get("goal"), _number(r.get("score"))
+        goal, score = r.get("goal"), number(r.get("score"))
         if goal is None or score is None:
             continue
         out[goal] = min(score, out.get(goal, score))

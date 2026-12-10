@@ -31,7 +31,7 @@ def _catalog() -> list[R.MeasureInput]:
     return [
         R.MeasureInput(m["slug"], m["slug"], m["scores"],
                        R.cost_rows(c for c in SNAPSHOT["costs"] if c["slug"] == m["slug"]),
-                       R.unit_prices(m["geometry_template"]))
+                       R.unit_prices(m["geometry_template"]), m.get("capex_cost_estimate_per_m2"))
         for m in SNAPSHOT["measures"]
     ]
 
@@ -156,6 +156,36 @@ def test_unit_prices_win_over_an_older_per_unit_row():
     assert not cost.comparable and cost.value == R.REFERENCE_VALUES["cost"]
 
 
+def test_a_per_unit_row_the_catalogue_has_repriced_is_not_shown_as_the_price():
+    # tree-trench on 2026-12-10: a 2025 row of 1,500 per unit, the owner's 5,945 since 12-06.
+    rows = [_row("capex", 1500, "per_unit"), _row("opex_annual", 40, "per_unit")]
+    cost = R.assess_cost(rows, (), 5945, "2026-12-06T10:00:00+00:00")
+    assert (cost.capex, cost.opex, cost.price_source, cost.comparable) == (None, None, "under_review", False)
+    assert cost.imputed and cost.value == R.REFERENCE_VALUES["cost"]
+    assert "1,500" in (cost.note or "") and "5,945" in (cost.note or "") and "2026-12-06" in (cost.note or "")
+    assert "budgeting" in (cost.note or "")
+
+
+def test_a_per_unit_row_that_matches_the_catalogue_is_shown():
+    rows = [_row("capex", 1000, "per_unit"), _row("opex_annual", 200, "per_unit")]
+    assert R.assess_cost(rows, (), 1000).capex == 1000  # stormwater-planter
+    assert R.assess_cost(rows, (), None).capex == 1000
+
+
+def test_the_catalogue_estimate_is_only_checked_against_unit_and_metre_prices():
+    # A per-m2 estimate says nothing about a lump sum or a per-m2 row (blue-roof: 400 per m2, 6,552 lump sum).
+    lump = R.assess_cost([_row("capex", 6552, "lump_sum")], (), 400)
+    assert lump.capex == 6552 and lump.price_source == "measure_costs"
+    per_m2 = R.assess_cost([_row("capex", 120), _row("opex_annual", 5)], (), 300)
+    assert per_m2.comparable and per_m2.capex == 120
+
+
+def test_on_the_snapshot_only_tree_trench_has_a_repriced_unit_row():
+    repriced = {m.key for m in _catalog()
+                if R.assess_cost(m.costs, m.unit_prices, m.catalogue_capex).price_source == "under_review"}
+    assert repriced == {"tree-trench"}
+
+
 def test_missing_opex_does_not_make_a_measure_cheap():
     cheap_build = R.assess_cost([_row("capex", 3.3, year=2011)])
     assert cheap_build.imputed and not cheap_build.comparable
@@ -235,11 +265,41 @@ def test_a_missing_cost_alone_never_removes_a_measure(profile: str):
 
 
 def test_the_band_has_a_floor_and_widens_with_imputed_weight():
-    full = R.score_measure(_measure("full"), _weights())
-    partial = R.score_measure(_measure("partial", {"heat": 50, "flood": 50, "biodiversity": 50}), _weights())
+    weights = _weights()
+    no_heat = {"flood": 50, "drought": 50, "biodiversity": 50}
+    full = R.score_measure(_measure("full", {**no_heat, "heat": 50}), weights)
+    partial = R.score_measure(_measure("partial", {"heat": 50, "flood": 50, "biodiversity": 50}), weights)
     assert isinstance(full, R.Scored) and isinstance(partial, R.Scored)
-    assert full.high - full.final == pytest.approx(R.BAND_FLOOR)
-    assert partial.high - partial.final == pytest.approx(R.BAND_FLOOR + R.BAND_PER_MISSING * 0.2)
+    heat = weights["heat"].weight
+    assert full.high - full.final == pytest.approx(R.BAND_FLOOR + R.BAND_PER_UNDER_REVIEW * heat)
+    assert partial.high - partial.final == pytest.approx(
+        R.BAND_FLOOR + R.BAND_PER_MISSING * weights["drought"].weight + R.BAND_PER_UNDER_REVIEW * heat)
+
+
+def test_heat_scores_are_used_but_flagged_under_review():
+    # Owner decision 2026-12-10: the MCP flags the heat scores, it does not change them.
+    scored = R.score_measure(_measure("roof", {"heat": 65, "flood": 50, "drought": 50, "biodiversity": 50}),
+                             _weights("Heat-focused", "heat"))
+    assert isinstance(scored, R.Scored)
+    heat = next(v for v in scored.values if v.criterion == "heat")
+    assert (heat.value, heat.imputed, heat.under_review) == (65, False, True)
+    assert "outdoor thermal comfort" in (heat.note or "")
+    assert scored.completeness == pytest.approx(1.0)
+    assert not any(v.under_review for v in scored.values if v.criterion != "heat")
+
+
+def test_an_imputed_heat_value_is_imputed_not_under_review():
+    scored = R.score_measure(_measure("x", {"flood": 50, "drought": 50, "biodiversity": 50}), _weights())
+    assert isinstance(scored, R.Scored)
+    heat = next(v for v in scored.values if v.criterion == "heat")
+    assert heat.imputed and not heat.under_review
+
+
+def test_a_heat_led_ranking_does_not_single_out_one_measure():
+    # With heat under review, the first tier of a heat-focused ranking holds more than one
+    # measure: the band reflects that the heat order is not settled.
+    outcome = R.rank(_catalog(), _weights("Heat-focused", "heat"))
+    assert sum(1 for s in outcome.ranked if s.tier == 1) > 1
 
 
 def test_the_weakest_criterion_is_the_largest_weighted_regret():
