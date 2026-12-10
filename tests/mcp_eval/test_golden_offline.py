@@ -2,7 +2,8 @@
 
 protects: the ten client questions of 2026-12-10 (questions.yaml) keep getting answers
           with units, declared limits, deterministic order and explainable scores; the
-          known failures stay visible as strict xfails linked to their issue
+          known failures stay visible as strict xfails linked to their issue; domain
+          anchors that hold today fail the run when they stop holding
 fails_when: a tool loses a unit, a caveat or its determinism, or a known failure is fixed
             without removing its xfail marker (XPASS)
 no_claim: that production's data is right (test_golden_live.py runs the same checks there)
@@ -85,4 +86,7 @@ def test_questions_file_is_well_formed() -> None:
             for reason in (check.get("known_bad") or {}).values():
                 assert reason and ("issues/" in reason or reason.startswith("connector follow-up")), check["id"]
             if check.get("anchor"):
-                assert "source to be agreed" in check["known_bad"]["offline"], check["id"]
+                # An anchor names its pending source; when it fails today, its xfail says the same.
+                assert "source to be agreed" in check["anchor"], check["id"]
+                for reason in (check.get("known_bad") or {}).values():
+                    assert reason == check["anchor"], check["id"]

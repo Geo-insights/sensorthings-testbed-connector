@@ -175,6 +175,8 @@ AMSTERDAM_STATIONS = [
 FAR_WELL = _station(20, "B34D0012", "bro_groundwater", 52.0100, 5.3000, [("Groundwater level", "m", 1.2, 600)])
 
 # PM2.5 stations on a grid around Rotterdam: 121 within ~45 km, 25 of them within 10 km.
+# The offline response sizes of q9 follow from this grid and OBS_INTERVAL_MIN, not from
+# production: quote production sizes only from a live run (response_bytes in the report).
 _ROTTERDAM = (51.9225, 4.47917)
 ROTTERDAM_STATIONS = [
     _station(100 + i * 11 + j, f"SC R{i:02d}{j:02d}", "sensor_community",

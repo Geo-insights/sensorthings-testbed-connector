@@ -134,6 +134,18 @@ def test_contributions_sum():
     assert not C.contributions_sum(_calls(r={"measures": [{"slug": "a", "final_score": 3}]}), "r").passed
 
 
+def test_criterion_under_review():
+    unflagged = _rank(["a"], caveats=["heat scores are under review"])
+    assert not C.criterion_under_review(_calls(r=unflagged), "r", "heat").passed
+    flagged = _rank(["a"], caveats=["heat scores are under review"])
+    flagged["measures"][0]["contributions"][0].update(under_review=True, note="under review")
+    assert C.criterion_under_review(_calls(r=flagged), "r", "heat").passed
+    no_caveat = _rank(["a"])
+    no_caveat["measures"][0]["contributions"][0].update(under_review=True, note="under review")
+    assert not C.criterion_under_review(_calls(r=no_caveat), "r", "heat").passed
+    assert not C.criterion_under_review(_calls(r=_rank([])), "r", "heat").passed
+
+
 def test_top_differs_and_top_value():
     assert C.top_differs(_calls(a=_rank(["x", "y"]), b=_rank(["y", "x"])), "a", "b", 2).passed
     assert not C.top_differs(_calls(a=_rank(["x", "y", "z"]), b=_rank(["x", "y", "q"])), "a", "b", 2).passed

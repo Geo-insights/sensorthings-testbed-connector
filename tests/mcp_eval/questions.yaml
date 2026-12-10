@@ -6,10 +6,11 @@
 # never loosened to make it pass.
 #
 # known_bad marks a check that fails today for a reason this repository does not fix yet.
-# It becomes pytest.mark.xfail with that reason (an issue, or a named connector follow-up).
-# Offline the marker is strict: when the fix lands the check passes, the run fails on the
-# XPASS, and the marker must be removed, so nothing stays hidden. Live data changes by the
-# hour, so a live XPASS is recorded in the report rather than failing the run.
+# It becomes pytest.mark.xfail with that reason (an issue, or a named connector follow-up),
+# and the reason must name what would actually fix it. Offline the marker is strict: when
+# the fix lands the check passes, the run fails on the XPASS, and the marker must be
+# removed, so nothing stays hidden. Live data changes by the hour, so a live XPASS is
+# recorded in the report rather than failing the run.
 #
 # Fields per call: id, tool, args (start_hours_ago becomes an ISO start time), repeat (call
 # it n times; offline the caches are cleared in between), each (one call per item of an
@@ -17,14 +18,17 @@
 # Fields per check: id, fn, severity (blocker / major / minor), params, modes (default both),
 # known_bad {offline, live}, anchor (a domain anchor; see below).
 #
-# Domain anchors encode expert expectations rather than physics or consistency. Until
-# Mathis and Iust agree a source for each, they run as non-gating xfail linked to
-# Geo-insights/measure_miner#37, whatever their outcome.
+# Domain anchors encode expert expectations rather than physics or consistency, and carry
+# the reason *anchor (Geo-insights/measure_miner#37, source to be agreed by Mathis/Iust) in
+# their anchor field. They gate like any other check: one that holds today is an ordinary
+# check, so a regression fails the run; one that fails today is a strict xfail with the
+# same reason, so its fix shows up as an XPASS.
 
 issues:
-  policy: &policy "https://github.com/Geo-insights/measure_miner/issues/36 (policy data: issuer level, links, validity)"
+  policy: &policy "https://github.com/Geo-insights/measure_miner/issues/36 (policy data: measure links, duplicates, validity)"
   scores: &scores "https://github.com/Geo-insights/measure_miner/issues/37 (catalogue scores, heat, prices, duplicates)"
   anchor: &anchor "https://github.com/Geo-insights/measure_miner/issues/37 domain anchor: source to be agreed by Mathis/Iust"
+  issuer: &issuer "connector follow-up: policy issuer level (add issuer_level to PolicyRequirement, derived from the gmb-/prb-/stcrt- document type)"
   sensors: &sensors "connector follow-up: sensor plausibility (bounds, outlier and stale flags on readings)"
   site: &site "connector follow-up: site context (rank-v2 PR 4/5: mcp_site_context, local policy support)"
   history: &history "connector follow-up: history size (a byte budget for get_readings_history)"
@@ -62,15 +66,15 @@ questions:
          params: {call: context, gemeente_code: GM0344, buurt_contains: Lombok}}
       - {id: q1.costs_carry_units, fn: costs_carry_units, severity: blocker, params: {call: rank}}
       - {id: q1.feasibility_not_claimed, fn: feasibility_not_claimed, severity: blocker, params: {call: rank}}
+      # validity is always present (unknown without an end date), so this fails on issuer_level alone.
       - {id: q1.issuer_and_validity, fn: requirements_have_issuer_and_validity, severity: major,
-         params: {call: policy}, known_bad: {offline: *policy, live: *policy}}
+         params: {call: policy}, known_bad: {offline: *issuer, live: *issuer}}
       # Claude Code caps an MCP tool result at 25,000 tokens by default (MAX_MCP_OUTPUT_TOKENS);
       # at about 4 bytes per token the whole chain should fit in 100 kB.
       - {id: q1.chain_fits_budget, fn: total_size, severity: minor,
          params: {calls_ids: [context, rank, detail, policy], max_bytes: 100000}}
-      - {id: q1.anchor_trees_in_heat_top10, fn: any_in_top, severity: major, anchor: true,
-         params: {call: rank, slugs: [street-trees-large-canopy, tree-trench], top: 10},
-         known_bad: {offline: *anchor, live: *anchor}}
+      - {id: q1.anchor_trees_in_heat_top10, fn: any_in_top, severity: major, anchor: *anchor,
+         params: {call: rank, slugs: [street-trees-large-canopy, tree-trench], top: 10}}
 
   - id: q2
     question: "Wat zijn de beste maatregelen in Utrecht, en verschilt dat van Groningen?"
@@ -111,7 +115,7 @@ questions:
          params: {call: lookup, list_key: municipalities, field: cbs_code, value: GM0344}}
       - {id: q4.provincial_labelled, fn: issuer_labelled, severity: blocker,
          params: {call: policy, url_pattern: "/prb-\\d{4}-", level: provincie},
-         known_bad: {offline: *policy, live: *policy}}
+         known_bad: {offline: *issuer, live: *issuer}}
       # A single rule rarely applies to more than about five distinct measure types; more
       # links point at generic over-linking in the extraction.
       - {id: q4.link_cap, fn: link_cap, severity: major, params: {call: policy, max_links: 5},
@@ -123,9 +127,11 @@ questions:
       - {id: compare, tool: compare_measures,
          args: {measure_slugs: [wadi-infiltration-swale, rain-garden, grass-paver-grid]}, repeat: 3}
       - {id: detail, tool: get_measure_detail, each: {call: compare, list: measures, field: slug, arg: measure_id_or_slug}}
+      - {id: detail_again, tool: get_measure_detail, args: {measure_id_or_slug: wadi-infiltration-swale}, repeat: 2}
     checks:
       - {id: q5.costs_carry_units, fn: costs_carry_units, severity: blocker, params: {call: compare}}
       - {id: q5.deterministic, fn: deterministic, severity: blocker, params: {call: compare}}
+      - {id: q5.detail_deterministic, fn: deterministic, severity: major, params: {call: detail_again}}
       - {id: q5.single_value_per_fact, fn: single_value_per_fact, severity: major, params: {call: detail},
          known_bad: {offline: *scores, live: *scores}}
 
@@ -174,10 +180,11 @@ questions:
          params: {call_base: rank, call_changed: rank_dearer, slug: retention-pond}}
       - {id: q8.better_score_never_ranks_lower, fn: rank_not_worse, severity: blocker, modes: [offline],
          params: {call_base: rank, call_changed: rank_cooler, slug: street-trees-large-canopy}}
-      - {id: q8.anchor_trees_in_heat_top10, fn: any_in_top, severity: major, anchor: true,
-         params: {call: rank, slugs: [street-trees-large-canopy, tree-trench], top: 10},
-         known_bad: {offline: *anchor, live: *anchor}}
-      - {id: q8.anchor_paving_not_cooler_than_tree, fn: not_more_than, severity: major, anchor: true,
+      - {id: q8.heat_flagged_under_review, fn: criterion_under_review, severity: major,
+         params: {call: rank, criterion: heat}}
+      - {id: q8.anchor_trees_in_heat_top10, fn: any_in_top, severity: major, anchor: *anchor,
+         params: {call: rank, slugs: [street-trees-large-canopy, tree-trench], top: 10}}
+      - {id: q8.anchor_paving_not_cooler_than_tree, fn: not_more_than, severity: major, anchor: *anchor,
          params: {call: detail, slug_low: grass-paver-grid, slug_high: street-trees-large-canopy,
                   parameter: cooling_effect_deg_c},
          known_bad: {offline: *anchor, live: *anchor}}
@@ -189,6 +196,8 @@ questions:
          args: {lat: 51.9225, lon: 4.47917, parameter: pm2_5, start_hours_ago: 24}}
       - {id: worst, tool: get_readings_history,
          args: {lat: 51.9225, lon: 4.47917, parameter: pm2_5, start_hours_ago: 719, radius_km: 50, limit: 1000}}
+    # Offline, the sizes come from the fake station grid (eval_fakes.py), not production;
+    # the live report's response_bytes has the real ones.
     checks:
       # 25,000 tokens (Claude Code's default cap on an MCP result) at about 4 bytes per token.
       - {id: q9.default_fits_budget, fn: max_size, severity: blocker, params: {call: default, max_bytes: 100000},

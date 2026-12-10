@@ -235,6 +235,26 @@ def weights_have_data(calls: Calls, call: str) -> CheckResult:
     return _fail(f"weights without any real value: {inert}") if inert else _ok()
 
 
+def criterion_under_review(calls: Calls, call: str, criterion: str) -> CheckResult:
+    """Every ranked measure's own value for a criterion under review says so (owner decision
+    2026-12-10: scores the server cannot trust are flagged per measure, not only in a caveat)."""
+    data = _first(calls, call)
+    seen, bad = 0, []
+    for m in data.get("measures") or []:
+        for c in m.get("contributions") or []:
+            if c.get("criterion") == criterion and not c.get("imputed"):
+                seen += 1
+                if not c.get("under_review") or not c.get("note"):
+                    bad.append(m.get("slug"))
+    if not seen:
+        return _fail(f"no ranked measure has its own {criterion} value")
+    if bad:
+        return _fail(f"{criterion} not flagged under review for {bad[:5]}")
+    if not any(criterion in str(c) for c in data.get("caveats") or []):
+        return _fail(f"no caveat mentions {criterion}")
+    return _ok(f"{seen} {criterion} values flagged")
+
+
 def contributions_sum(calls: Calls, call: str, tolerance: float = 0.5) -> CheckResult:
     data = _first(calls, call)
     bad = []
@@ -462,7 +482,7 @@ CHECKS: dict[str, Callable[..., CheckResult]] = {
     fn.__name__: fn for fn in (
         context_resolves, costs_carry_units, feasibility_not_claimed, any_in_top, ranked_with_cost_not_zeroed,
         differs_or_declares, local_input_declared, outputs_differ, deterministic, rank_not_better,
-        rank_not_worse, weights_have_data, contributions_sum, top_differs, top_value_at_least,
+        rank_not_worse, weights_have_data, criterion_under_review, contributions_sum, top_differs, top_value_at_least,
         declares_methodology, at_least_one, requirements_have_issuer_and_validity, unit_links_match,
         no_unfounded_validity, issuer_labelled, link_cap, first_match, single_value_per_fact, not_more_than,
         readings_within_bounds, outliers_flagged, stale_flagged, empty_has_reason, parameter_display,

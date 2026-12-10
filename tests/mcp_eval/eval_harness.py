@@ -85,10 +85,9 @@ def check_params(mode: str) -> list[Any]:
             marks = []
             reason = (check.get("known_bad") or {}).get(mode)
             if reason:
-                # Domain anchors have no agreed source yet and live data drifts: neither
-                # may fail the run on an unexpected pass (see questions.yaml).
-                strict = mode == "offline" and not check.get("anchor")
-                marks.append(pytest.mark.xfail(strict=strict, reason=reason))
+                # Offline an unexpected pass fails the run, so a fixed issue cannot hide
+                # behind its marker; live data drifts, so there it is only reported.
+                marks.append(pytest.mark.xfail(strict=mode == "offline", reason=reason))
             out.append(pytest.param(question["id"], check, id=check["id"], marks=marks))
     return out
 

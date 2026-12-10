@@ -1,6 +1,6 @@
 """Golden questions, live: the same checks against a real server and its real data.
 
-Skipped unless MCP_EVAL_URL is set, e.g.
+Skipped unless both MCP_EVAL_URL and MCP_EVAL_PREMIUM_TOKEN are set, e.g.
     MCP_EVAL_URL=https://mcp-staging.geo-insights.nl/mcp MCP_EVAL_PREMIUM_TOKEN=... \\
         python -m pytest tests/mcp_eval/test_golden_live.py -q
 MCP_EVAL_PREMIUM_TOKEN must be a premium login (rank_measures, get_policy_requirements and
@@ -29,7 +29,10 @@ LIVE_URL = os.environ.get("MCP_EVAL_URL", "").strip()
 PREMIUM_TOKEN = os.environ.get("MCP_EVAL_PREMIUM_TOKEN", "").strip()
 REPORT_DIR = Path(__file__).resolve().parents[2] / "reports" / "mcp_eval"
 
-pytestmark = pytest.mark.skipif(not LIVE_URL, reason="live eval: set MCP_EVAL_URL and MCP_EVAL_PREMIUM_TOKEN")
+# Both are required: without a premium token every premium call answers premium_required,
+# and the report would read like a regression of half the checks.
+pytestmark = pytest.mark.skipif(not (LIVE_URL and PREMIUM_TOKEN),
+                                reason="live eval: set MCP_EVAL_URL and MCP_EVAL_PREMIUM_TOKEN")
 
 
 @pytest.fixture(scope="module")
@@ -39,8 +42,7 @@ def live_results() -> Iterator[dict[str, dict[str, CheckResult]]]:
     from mcp.client.streamable_http import streamable_http_client
 
     async def run_all() -> dict[str, dict[str, list[Outcome]]]:
-        headers = {"Authorization": f"Bearer {PREMIUM_TOKEN}"} if PREMIUM_TOKEN else {}
-        http = httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(60.0, read=120.0))
+        http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {PREMIUM_TOKEN}"}, timeout=httpx2.Timeout(60.0, read=120.0))
         results: dict[str, dict[str, list[Outcome]]] = {}
         async with Client(streamable_http_client(LIVE_URL, http_client=http)) as client:
             async def call(tool: str, args: dict[str, Any], mutate: dict[str, Any] | None) -> Outcome:
@@ -62,7 +64,7 @@ def live_results() -> Iterator[dict[str, dict[str, CheckResult]]]:
             result = evaluate(check, outcomes[question["id"]])
             evaluated[question["id"]][check["id"]] = result
             report.append({"id": check["id"], "question": question["question"], "severity": check["severity"],
-                           "anchor": bool(check.get("anchor")), "passed": result.passed, "detail": result.detail,
+                           "anchor": check.get("anchor"), "passed": result.passed, "detail": result.detail,
                            "known_bad": (check.get("known_bad") or {}).get("live")})
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now(dt.UTC)
