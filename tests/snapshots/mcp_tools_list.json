@@ -723,7 +723,7 @@
         "EmptyReason": {
           "properties": {
             "code": {
-              "description": "no_source_measures_parameter: no source in Geo-Insights measures it anywhere. no_station_in_radius: sources measure it, none within the radius (see sources and their status). stations_without_observations: stations exist in the radius but have sent nothing. all_withheld: every reading was physically impossible (see withheld)",
+              "description": "no_source_measures_parameter: no source in Geo-Insights measures it anywhere. no_station_in_radius: sources measure it, none within the radius (see sources and their status). stations_without_observations: stations exist in the radius but have sent nothing. all_withheld: every reading was outside the physically possible range (see withheld)",
               "enum": [
                 "no_source_measures_parameter",
                 "no_station_in_radius",
@@ -863,7 +863,7 @@
               "title": "Distance Km"
             },
             "flags": {
-              "description": "Reasons to doubt this reading (stale, outlier); empty when there are none. Mention a flag whenever you show a flagged value",
+              "description": "Reasons to doubt or qualify this reading (stale, outlier, below_zero); empty when there are none. Mention a flag whenever you show a flagged value",
               "items": {
                 "$ref": "#/$defs/ReadingFlag"
               },
@@ -892,10 +892,11 @@
         "ReadingFlag": {
           "properties": {
             "code": {
-              "description": "stale: older than 24 hours, not a current value. outlier: far from the official stations (or, without one nearby, the other sensors) within the radius; it may be a real local peak, but do not present it as typical",
+              "description": "stale: older than 24 hours, not a current value. outlier: far from the official stations (or, without one nearby, the other sensors) within the radius; it may be a real local peak, but do not present it as typical. below_zero: an official station's value just below zero, within its measurement uncertainty: report it as about zero",
               "enum": [
                 "stale",
-                "outlier"
+                "outlier",
+                "below_zero"
               ],
               "title": "Code",
               "type": "string"
@@ -1156,7 +1157,7 @@
           "type": "boolean"
         },
         "withheld": {
-          "description": "Readings in the radius left out because they are physically impossible (a broken sensor), per parameter with the bounds and their source. Say so when you summarise the readings; never quote them as measurements",
+          "description": "Readings in the radius left out because they are outside the physically possible range, per parameter with the bounds and their source. Say so when you summarise the readings; never quote them as measurements",
           "items": {
             "$ref": "#/$defs/WithheldGroup"
           },
@@ -2195,7 +2196,7 @@
   {
     "name": "get_readings_history",
     "title": "Get Historical Readings",
-    "description": "Get the readings of one parameter near a point over a time range (at most 30 days).\n\n    For trends and comparisons. Returns the nearest max_stations stations (default 5),\n    each with distance_km and its readings in time order: by default hourly means\n    (samples = observations averaged), or every observation with aggregate=\"raw\".\n    limit caps the readings per station. The answer stays under about 90 kB: when\n    something is left out, truncated is true and truncation_note says what and how to\n    narrow the request; the newest data is always kept. Physically impossible values are\n    left out and counted in withheld.\n\n    Hosts that support MCP Apps show the result as an interactive chart; other clients\n    get the same structured result.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "description": "Get the readings of one parameter near a point over a time range (at most 30 days).\n\n    For trends and comparisons. Returns the nearest max_stations stations (default 5),\n    each with distance_km and its readings in time order: by default hourly means\n    (samples = observations averaged), or every observation with aggregate=\"raw\".\n    limit caps the readings per station. The answer stays under about 90 kB: when\n    something is left out, truncated is true and truncation_note says what and how to\n    narrow the request; the newest data is always kept. Values outside the physically\n    possible range are left out and counted in withheld. A sensor that two sources publish\n    is one station (the other copy in also_published_as); a station's notes say what to\n    mention with its readings.\n\n    Hosts that support MCP Apps show the result as an interactive chart; other clients\n    get the same structured result.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2424,6 +2425,22 @@
               },
               "title": "Readings",
               "type": "array"
+            },
+            "also_published_as": {
+              "description": "The same physical sensor as published by another source (Samen Meten republishes Sensor.Community and Ohnics sensors). Left out as a station of its own, so the sensor is counted once in any average or comparison",
+              "items": {
+                "$ref": "#/$defs/TwinStation"
+              },
+              "title": "Also Published As",
+              "type": "array"
+            },
+            "notes": {
+              "description": "What to say along with these readings, e.g. official values just below zero that mean about zero",
+              "items": {
+                "type": "string"
+              },
+              "title": "Notes",
+              "type": "array"
             }
           },
           "required": [
@@ -2433,6 +2450,25 @@
             "readings"
           ],
           "title": "StationHistory",
+          "type": "object"
+        },
+        "TwinStation": {
+          "description": "The same physical sensor, published by another source.",
+          "properties": {
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "station_name": {
+              "title": "Station Name",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "station_name"
+          ],
+          "title": "TwinStation",
           "type": "object"
         },
         "WithheldExample": {
@@ -2590,12 +2626,18 @@
           "title": "Truncation Note"
         },
         "withheld": {
-          "description": "Observations left out because they are physically impossible (a broken sensor)",
+          "description": "Observations left out because they are outside the physically possible range",
           "items": {
             "$ref": "#/$defs/WithheldGroup"
           },
           "title": "Withheld",
           "type": "array"
+        },
+        "twins_merged": {
+          "default": 0,
+          "description": "Stations left out because they are another source's copy of a returned station (see also_published_as)",
+          "title": "Twins Merged",
+          "type": "integer"
         }
       },
       "required": [
