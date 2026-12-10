@@ -29,10 +29,7 @@ issues:
   scores: &scores "https://github.com/Geo-insights/measure_miner/issues/37 (catalogue scores, heat, prices, duplicates)"
   anchor: &anchor "https://github.com/Geo-insights/measure_miner/issues/37 domain anchor: source to be agreed by Mathis/Iust"
   issuer: &issuer "connector follow-up: policy issuer level (add issuer_level to PolicyRequirement, derived from the gmb-/prb-/stcrt- document type)"
-  sensors: &sensors "connector follow-up: sensor plausibility (bounds, outlier and stale flags on readings)"
   site: &site "connector follow-up: site context (rank-v2 PR 4/5: mcp_site_context, local policy support)"
-  history: &history "connector follow-up: history size (a byte budget for get_readings_history)"
-  empty: &empty "connector follow-up: empty-result reason (say why a reading search found nothing)"
 
 bounds:
   # Physical bounds for readings near Amsterdam Centraal (Q6), with their sources.
@@ -139,16 +136,24 @@ questions:
     question: "Hoe is de luchtkwaliteit rond Amsterdam Centraal?"
     calls:
       - {id: readings, tool: get_latest_readings, args: {lat: 52.3791, lon: 4.9003, radius_km: 5, limit: 500}}
+    # Fixed by connector #61 (mcp_server/plausibility.py).
     checks:
       - {id: q6.physical_bounds, fn: readings_within_bounds, severity: blocker,
-         params: {call: readings, bounds: *reading_bounds}, known_bad: {offline: *sensors, live: *sensors}}
+         params: {call: readings, bounds: *reading_bounds}}
+      # Left out is not enough: the answer must say what it left out and why. Offline only:
+      # the fakes seed these impossible values; production may have none on a given day.
+      - {id: q6.withheld_reported, fn: withheld_reported, severity: major, modes: [offline],
+         params: {call: readings, parameters: [Air temperature, Air pressure, Noise level (LAeq)]}}
       # Ten times the median of the same parameter within the radius: far beyond the
       # spread between neighbouring low-cost sensors.
       - {id: q6.outliers_flagged, fn: outliers_flagged, severity: major,
-         params: {call: readings, factor: 10, min_readings: 3}, known_bad: {offline: *sensors, live: *sensors}}
+         params: {call: readings, factor: 10, min_readings: 3}}
       # "Latest" means within a day: get_data_freshness calls a source offline after 24 h.
       - {id: q6.stale_flagged, fn: stale_flagged, severity: major,
-         params: {call: readings, max_age_hours: 24}, known_bad: {offline: *sensors, live: *sensors}}
+         params: {call: readings, max_age_hours: 24}}
+      # Samen Meten republishes Sensor.Community 68085 as LTD_68085 (seen 2026-12-10): one sensor.
+      - {id: q6.sensor_counted_once, fn: sensor_counted_once, severity: minor, params: {call: readings}}
+      - {id: q6.no_internal_names, fn: no_name_prefix, severity: minor, params: {call: readings, prefix: GEO_}}
 
   - id: q7
     question: "Wat is de waterstand bij Zwolle?"
@@ -159,8 +164,10 @@ questions:
     checks:
       - {id: q7.parameter_says_groundwater, fn: parameter_display, severity: major,
          params: {call: parameters, name: water_level, display_name: Groundwater level}}
+      # Fixed by connector #62. BRO groundwater is the only source of water_level
+      # (app/sta/canonical.py), so a reason that answers "why" names it.
       - {id: q7.empty_has_reason, fn: empty_has_reason, severity: major,
-         params: {call: readings, list_key: readings}, known_bad: {offline: *empty, live: *empty}}
+         params: {call: readings, list_key: readings, source: bro_groundwater}}
 
   - id: q8
     question: "Zijn straatbomen een goede maatregel tegen hitte?"
@@ -197,14 +204,18 @@ questions:
       - {id: worst, tool: get_readings_history,
          args: {lat: 51.9225, lon: 4.47917, parameter: pm2_5, start_hours_ago: 719, radius_km: 50, limit: 1000}}
     # Offline, the sizes come from the fake station grid (eval_fakes.py), not production;
-    # the live report's response_bytes has the real ones.
+    # the live report's response_bytes has the real ones. Fixed by connector #63.
     checks:
       # 25,000 tokens (Claude Code's default cap on an MCP result) at about 4 bytes per token.
-      - {id: q9.default_fits_budget, fn: max_size, severity: blocker, params: {call: default, max_bytes: 100000},
-         known_bad: {offline: *history, live: *history}}
+      - {id: q9.default_fits_budget, fn: max_size, severity: blocker, params: {call: default, max_bytes: 100000}}
       # The largest answer the tool may give, whatever the arguments.
-      - {id: q9.worst_case_capped, fn: max_size, severity: blocker, params: {call: worst, max_bytes: 1000000},
-         known_bad: {offline: *history, live: *history}}
+      - {id: q9.worst_case_capped, fn: max_size, severity: blocker, params: {call: worst, max_bytes: 1000000}}
+      - {id: q9.default_accounted, fn: history_accounted, severity: major, params: {call: default}}
+      - {id: q9.worst_accounted, fn: history_accounted, severity: major, params: {call: worst}}
+      # A cut keeps the newest data (Iust, 2026-12-09: the old cut kept the oldest). Offline
+      # only: every fake station reports until now; on production a station may have stopped.
+      - {id: q9.worst_keeps_newest, fn: history_keeps_newest, severity: major, modes: [offline],
+         params: {call: worst, max_gap_hours: 2}}
 
   - id: q10
     question: "Rangschik maatregelen voor Utrecht met biodiversiteit voorop, en leg uit waarom."
