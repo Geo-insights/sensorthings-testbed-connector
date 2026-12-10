@@ -1,0 +1,1554 @@
+{
+ "captured": "2026-12-10",
+ "about": "Read-only copy of the active bgi_catalog measures, their heat/flood/drought/biodiversity scores, every measure_costs row and the policy_weights of the six MCP profiles, taken from production on 2026-12-10 (SELECT only). The eval fakes serve it and the rank-v2 frozen reference values are derived from it (tests/test_mcp_ranking.py checks the derivation).",
+ "measures": [
+  {
+   "slug": "allotment-garden",
+   "name": "Allotment Garden (Volkstuin)",
+   "name_nl": "Volkstuin",
+   "category": "biodiversity",
+   "scale": "district",
+   "maintenance_level": "medium",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {}
+  },
+  {
+   "slug": "bioretention-cell",
+   "name": "Bioretention Cell",
+   "name_nl": "Bioretentievoorziening",
+   "category": "water_retention",
+   "scale": "site",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "{urban,suburban}",
+   "typical_lifespan_years": 25,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 65,
+    "drought": 63,
+    "flood": 66,
+    "heat": 32
+   }
+  },
+  {
+   "slug": "bioswale-street",
+   "name": "Bioswale (Street)",
+   "name_nl": "Wadi / Bioswale (Straat)",
+   "category": "water_retention",
+   "scale": "street",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "open_street",
+   "typical_lifespan_years": 25,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 61,
+    "drought": 68,
+    "flood": 64,
+    "heat": 30
+   }
+  },
+  {
+   "slug": "blue-green-corridor",
+   "name": "Blue-Green Corridor",
+   "name_nl": "Blauw-Groene Corridor",
+   "category": "biodiversity",
+   "scale": "district",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "{urban,suburban,new_development}",
+   "typical_lifespan_years": 50,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 63,
+    "drought": 23,
+    "flood": 36,
+    "heat": 26
+   }
+  },
+  {
+   "slug": "blue-roof",
+   "name": "Blue Roof",
+   "name_nl": "Blauw Dak",
+   "category": "water_retention",
+   "scale": "building",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "flat_roof",
+   "typical_lifespan_years": 30,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 0,
+    "drought": 59,
+    "flood": 48,
+    "heat": 8
+   }
+  },
+  {
+   "slug": "brackish-transition-zone",
+   "name": "Brackish Transition Zone",
+   "name_nl": "Zoet-Zoutovergang",
+   "category": "biodiversity",
+   "scale": "district",
+   "maintenance_level": "medium",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {}
+  },
+  {
+   "slug": "canal-ditch-restoration",
+   "name": "Canal/Ditch Restoration",
+   "name_nl": "Sloot/Gracht Herstel",
+   "category": "water_retention",
+   "scale": "district",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "{urban,inner_city,suburban}",
+   "typical_lifespan_years": 100,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 62,
+    "drought": 52,
+    "flood": 71,
+    "heat": 27
+   }
+  },
+  {
+   "slug": "climate-adaptive-street",
+   "name": "Climate-Adaptive Street",
+   "name_nl": "Klimaatadaptieve Straat",
+   "category": "heat_mitigation",
+   "scale": "street",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "{urban,suburban,new_development}",
+   "typical_lifespan_years": 30,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 51,
+    "drought": 27,
+    "flood": 17,
+    "heat": 20
+   }
+  },
+  {
+   "slug": "community-garden",
+   "name": "Community Garden",
+   "name_nl": "Gemeenschappelijke Tuin",
+   "category": "biodiversity",
+   "scale": "site",
+   "maintenance_level": "high",
+   "urban_form_suitability": "{urban,suburban}",
+   "typical_lifespan_years": 20,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 66,
+    "drought": 22,
+    "flood": 16,
+    "heat": 33
+   }
+  },
+  {
+   "slug": "constructed-wetland",
+   "name": "Constructed Wetland",
+   "name_nl": "Aangelegd Rietmoeras",
+   "category": "water_retention",
+   "scale": "district",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "{suburban,rural,park}",
+   "typical_lifespan_years": 40,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 61,
+    "drought": 22,
+    "flood": 42,
+    "heat": 28
+   }
+  },
+  {
+   "slug": "depaved-garden",
+   "name": "Depaved Garden (Tegels Eruit)",
+   "name_nl": "Ontstening / Geveltuintje",
+   "category": "surface_water",
+   "scale": "building",
+   "maintenance_level": "low",
+   "urban_form_suitability": "{urban,inner_city,suburban}",
+   "typical_lifespan_years": 20,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 63,
+    "drought": 15,
+    "flood": 13,
+    "heat": 32
+   }
+  },
+  {
+   "slug": "dune-nourishment",
+   "name": "Dune Nourishment (Zandsuppletie)",
+   "name_nl": "Zandsuppletie",
+   "category": "water_retention",
+   "scale": "basin",
+   "maintenance_level": "low",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {}
+  },
+  {
+   "slug": "dynamic-dune-landscape",
+   "name": "Dynamic Dune Landscape (Zandmotor)",
+   "name_nl": "Zandmotor (Megasuppletie)",
+   "category": "biodiversity",
+   "scale": "basin",
+   "maintenance_level": "low",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 90
+   }
+  },
+  {
+   "slug": "extensive-green-roof",
+   "name": "Extensive Green Roof",
+   "name_nl": "Extensief Groen Dak",
+   "category": "heat_mitigation",
+   "scale": "building",
+   "maintenance_level": "low",
+   "urban_form_suitability": "flat_roof",
+   "typical_lifespan_years": 40,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 30,
+    "drought": 52,
+    "flood": 45,
+    "heat": 54
+   }
+  },
+  {
+   "slug": "fen-meadow-rewetting",
+   "name": "Fen Meadow Rewetting",
+   "name_nl": "Herstel Natte Schraallanden",
+   "category": "biodiversity",
+   "scale": "district",
+   "maintenance_level": "medium",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {
+    "flood": 61
+   }
+  },
+  {
+   "slug": "floodplain-reconnection",
+   "name": "Floodplain Reconnection",
+   "name_nl": "Ontpoldering / Dijkverlegging",
+   "category": "water_retention",
+   "scale": "basin",
+   "maintenance_level": "low",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {}
+  },
+  {
+   "slug": "grass-paver-grid",
+   "name": "Grass Paver Grid",
+   "name_nl": "Grasbetontegel",
+   "category": "surface_water",
+   "scale": "street",
+   "maintenance_level": "low",
+   "urban_form_suitability": "{suburban,rural}",
+   "typical_lifespan_years": 20,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 34,
+    "drought": 33,
+    "flood": 16,
+    "heat": 39
+   }
+  },
+  {
+   "slug": "green-bus-stop",
+   "name": "Green Bus Stop / Shelter",
+   "name_nl": "Groene Bushalte",
+   "category": "heat_mitigation",
+   "scale": "street",
+   "maintenance_level": "low",
+   "urban_form_suitability": "{urban,suburban}",
+   "typical_lifespan_years": 15,
+   "geometry_template": {
+    "anchor": "furniture",
+    "per_unit": true,
+    "furniture": "abri"
+   },
+   "scores": {
+    "biodiversity": 37,
+    "drought": 36,
+    "flood": 29,
+    "heat": 61
+   }
+  },
+  {
+   "slug": "green-wall-facade",
+   "name": "Green Wall / Living Facade",
+   "name_nl": "Groene Gevel",
+   "category": "heat_mitigation",
+   "scale": "building",
+   "maintenance_level": "high",
+   "urban_form_suitability": "{urban,inner_city}",
+   "typical_lifespan_years": 20,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 63,
+    "drought": 24,
+    "flood": 14,
+    "heat": 51
+   }
+  },
+  {
+   "slug": "infiltration-crate-tank",
+   "name": "Infiltration Crate / Tank",
+   "name_nl": "Infiltratiekrat / -tank",
+   "category": "water_retention",
+   "scale": "site",
+   "maintenance_level": "low",
+   "urban_form_suitability": "{urban,suburban,industrial}",
+   "typical_lifespan_years": 50,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 0,
+    "drought": 25,
+    "flood": 58,
+    "heat": 0
+   }
+  },
+  {
+   "slug": "intensive-green-roof",
+   "name": "Intensive Green Roof",
+   "name_nl": "Intensief Groen Dak",
+   "category": "heat_mitigation",
+   "scale": "building",
+   "maintenance_level": "high",
+   "urban_form_suitability": "flat_roof",
+   "typical_lifespan_years": 40,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 53,
+    "drought": 26,
+    "flood": 30,
+    "heat": 65
+   }
+  },
+  {
+   "slug": "managed-salt-marsh",
+   "name": "Managed Salt Marsh",
+   "name_nl": "Kwelderontwikkeling / -herstel",
+   "category": "biodiversity",
+   "scale": "basin",
+   "maintenance_level": "low",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {}
+  },
+  {
+   "slug": "peatland-restoration",
+   "name": "Peatland Restoration",
+   "name_nl": "Veenherstel / Vernatting Veenweiden",
+   "category": "biodiversity",
+   "scale": "basin",
+   "maintenance_level": "low",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {}
+  },
+  {
+   "slug": "permeable-parking",
+   "name": "Permeable Parking",
+   "name_nl": "Doorlatend Parkeerterrein",
+   "category": "surface_water",
+   "scale": "site",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "{suburban,commercial,industrial}",
+   "typical_lifespan_years": 25,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 25,
+    "drought": 25,
+    "flood": 17,
+    "heat": 24
+   }
+  },
+  {
+   "slug": "permeable-pavement",
+   "name": "Permeable Pavement",
+   "name_nl": "Doorlatende Verharding",
+   "category": "surface_water",
+   "scale": "street",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "paved_surface",
+   "typical_lifespan_years": 30,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 11,
+    "drought": 33,
+    "flood": 41,
+    "heat": 22
+   }
+  },
+  {
+   "slug": "pocket-park",
+   "name": "Pocket Park",
+   "name_nl": "Pocketpark (Minipark)",
+   "category": "biodiversity",
+   "scale": "site",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "open_ground",
+   "typical_lifespan_years": 30,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 47,
+    "drought": 21,
+    "flood": 16,
+    "heat": 29
+   }
+  },
+  {
+   "slug": "pollinator-meadow",
+   "name": "Pollinator Meadow",
+   "name_nl": "Bloemenweide / Insectenweide",
+   "category": "biodiversity",
+   "scale": "site",
+   "maintenance_level": "low",
+   "urban_form_suitability": "open_ground",
+   "typical_lifespan_years": 20,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 53,
+    "drought": 34,
+    "flood": 15,
+    "heat": 29
+   }
+  },
+  {
+   "slug": "rain-garden",
+   "name": "Rain Garden",
+   "name_nl": "Regentuin",
+   "category": "water_retention",
+   "scale": "site",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "open_ground",
+   "typical_lifespan_years": 25,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 64,
+    "drought": 46,
+    "flood": 56,
+    "heat": 32
+   }
+  },
+  {
+   "slug": "rainwater-harvesting-tank",
+   "name": "Rainwater Harvesting Tank",
+   "name_nl": "Regenwateropvang (Tank)",
+   "category": "water_retention",
+   "scale": "building",
+   "maintenance_level": "low",
+   "urban_form_suitability": "{urban,suburban,rural}",
+   "typical_lifespan_years": 30,
+   "geometry_template": {
+    "anchor": "building",
+    "per_unit": true,
+    "max_per_ha": 5
+   },
+   "scores": {
+    "biodiversity": 0,
+    "drought": 24,
+    "flood": 27,
+    "heat": 0
+   }
+  },
+  {
+   "slug": "retention-pond",
+   "name": "Retention Pond",
+   "name_nl": "Retentievijver",
+   "category": "water_retention",
+   "scale": "district",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "{suburban,park,new_development}",
+   "typical_lifespan_years": 50,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 61,
+    "drought": 38,
+    "flood": 75,
+    "heat": 27
+   }
+  },
+  {
+   "slug": "riparian-buffer-wetland",
+   "name": "Riparian Buffer Wetland",
+   "name_nl": "Natte Bufferstrook / Moerasbufferstrook",
+   "category": "surface_water",
+   "scale": "district",
+   "maintenance_level": "low",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 57
+   }
+  },
+  {
+   "slug": "rooftop-agriculture",
+   "name": "Rooftop Agriculture",
+   "name_nl": "Dakmoestuin",
+   "category": "biodiversity",
+   "scale": "building",
+   "maintenance_level": "high",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 72,
+    "flood": 62,
+    "heat": 52
+   }
+  },
+  {
+   "slug": "sedum-moss-roof-lightweight",
+   "name": "Sedum/Moss Roof (Lightweight)",
+   "name_nl": "Sedum-/Mosdak (Lichtgewicht)",
+   "category": "heat_mitigation",
+   "scale": "building",
+   "maintenance_level": "low",
+   "urban_form_suitability": "{urban,suburban,industrial}",
+   "typical_lifespan_years": 15,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 30,
+    "drought": 75,
+    "flood": 64,
+    "heat": 65
+   }
+  },
+  {
+   "slug": "side-channel-restoration",
+   "name": "Side Channel Restoration",
+   "name_nl": "Nevengeul",
+   "category": "surface_water",
+   "scale": "basin",
+   "maintenance_level": "medium",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {}
+  },
+  {
+   "slug": "stormwater-planter",
+   "name": "Stormwater Planter",
+   "name_nl": "Regenwaterbak / Plantenbak",
+   "category": "water_retention",
+   "scale": "street",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "{urban,inner_city,suburban}",
+   "typical_lifespan_years": 20,
+   "geometry_template": {
+    "anchor": "street",
+    "per_unit": true
+   },
+   "scores": {
+    "biodiversity": 61,
+    "drought": 38,
+    "flood": 46,
+    "heat": 29
+   }
+  },
+  {
+   "slug": "street-trees-large-canopy",
+   "name": "Street Trees (Large Canopy)",
+   "name_nl": "Straatbomen (Grote Kroon)",
+   "category": "heat_mitigation",
+   "scale": "street",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "street_verge",
+   "typical_lifespan_years": 60,
+   "geometry_template": {
+    "type": "point_series",
+    "anchor": "street",
+    "per_unit": true,
+    "spacing_m": 20,
+    "unit_prices": {
+     "green": {
+      "opex": 50,
+      "capex": 900
+     },
+     "paved": {
+      "opex": 50,
+      "capex": 5655
+     }
+    }
+   },
+   "scores": {
+    "biodiversity": 80,
+    "drought": 18,
+    "flood": 57,
+    "heat": 36
+   }
+  },
+  {
+   "slug": "terraced-retention-landscape",
+   "name": "Terraced Retention Landscape",
+   "name_nl": "Graften (Hellingterrassen)",
+   "category": "water_retention",
+   "scale": "basin",
+   "maintenance_level": "low",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {}
+  },
+  {
+   "slug": "tree-trench",
+   "name": "Tree Trench",
+   "name_nl": "Waterbergende Boomgroeiplaats",
+   "category": "heat_mitigation",
+   "scale": "street",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "street_verge",
+   "typical_lifespan_years": 40,
+   "geometry_template": {
+    "type": "point_series",
+    "anchor": "street",
+    "per_unit": true,
+    "spacing_m": 25
+   },
+   "scores": {
+    "biodiversity": 59,
+    "drought": 68,
+    "flood": 42,
+    "heat": 35
+   }
+  },
+  {
+   "slug": "underground-water-storage",
+   "name": "Underground Water Storage",
+   "name_nl": "Ondergrondse Waterberging",
+   "category": "water_retention",
+   "scale": "site",
+   "maintenance_level": "low",
+   "urban_form_suitability": "{urban,inner_city,industrial}",
+   "typical_lifespan_years": 60,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 0,
+    "drought": 32,
+    "flood": 64,
+    "heat": 0
+   }
+  },
+  {
+   "slug": "urban-food-forest",
+   "name": "Urban Food Forest",
+   "name_nl": "Voedselbos",
+   "category": "biodiversity",
+   "scale": "site",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "{suburban,park,new_development}",
+   "typical_lifespan_years": 100,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 46,
+    "drought": 38,
+    "flood": 16,
+    "heat": 41
+   }
+  },
+  {
+   "slug": "vegetated-slope-stabilisation",
+   "name": "Vegetated Slope Stabilisation",
+   "name_nl": "Groene Taludversteviging",
+   "category": "biodiversity",
+   "scale": "district",
+   "maintenance_level": "low",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {}
+  },
+  {
+   "slug": "wadi-infiltration-swale",
+   "name": "Wadi (Infiltration Swale)",
+   "name_nl": "Wadi (Infiltratiegreppel)",
+   "category": "water_retention",
+   "scale": "site",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "{suburban,park,campus}",
+   "typical_lifespan_years": 30,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 60,
+    "drought": 41,
+    "flood": 47,
+    "heat": 30
+   }
+  },
+  {
+   "slug": "water-meadow",
+   "name": "Water Meadow (Waterberging)",
+   "name_nl": "Waterbergingsgebied",
+   "category": "water_retention",
+   "scale": "basin",
+   "maintenance_level": "low",
+   "urban_form_suitability": null,
+   "typical_lifespan_years": null,
+   "geometry_template": null,
+   "scores": {}
+  },
+  {
+   "slug": "water-square",
+   "name": "Water Square (Waterplein)",
+   "name_nl": "Waterplein",
+   "category": "water_retention",
+   "scale": "site",
+   "maintenance_level": "medium",
+   "urban_form_suitability": "{urban,inner_city,new_development}",
+   "typical_lifespan_years": 50,
+   "geometry_template": null,
+   "scores": {
+    "biodiversity": 41,
+    "drought": 34,
+    "flood": 59,
+    "heat": 25
+   }
+  }
+ ],
+ "costs": [
+  {
+   "slug": "bioretention-cell",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 250.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "bioretention-cell",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 15.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "bioswale-street",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 250.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "bioswale-street",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 90.0,
+   "currency": "EUR",
+   "price_year": null,
+   "region": "NL"
+  },
+  {
+   "slug": "bioswale-street",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 15.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "blue-green-corridor",
+   "cost_type": "capex",
+   "unit_basis": "per_linear_m",
+   "value_typical": 400.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "blue-green-corridor",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_linear_m",
+   "value_typical": 25.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "blue-roof",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 6552.0,
+   "currency": "EUR",
+   "price_year": null,
+   "region": "DE"
+  },
+  {
+   "slug": "blue-roof",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 400.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "blue-roof",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 20.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "canal-ditch-restoration",
+   "cost_type": "capex",
+   "unit_basis": "per_linear_m",
+   "value_typical": 200.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "canal-ditch-restoration",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_linear_m",
+   "value_typical": 15.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "climate-adaptive-street",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 400.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "climate-adaptive-street",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 20.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "community-garden",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 30.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "community-garden",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 10.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "constructed-wetland",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 150.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "constructed-wetland",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 10.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "depaved-garden",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 60.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "depaved-garden",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 161.0,
+   "currency": "EUR",
+   "price_year": 2018,
+   "region": "US"
+  },
+  {
+   "slug": "depaved-garden",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 430.0,
+   "currency": "EUR",
+   "price_year": 2018,
+   "region": "US"
+  },
+  {
+   "slug": "depaved-garden",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 430.0,
+   "currency": "EUR",
+   "price_year": 2018,
+   "region": "US"
+  },
+  {
+   "slug": "depaved-garden",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 5.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "depaved-garden",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 12.11,
+   "currency": "EUR",
+   "price_year": 2018,
+   "region": "US"
+  },
+  {
+   "slug": "dune-nourishment",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 3.3,
+   "currency": "EUR",
+   "price_year": 2011,
+   "region": "NL"
+  },
+  {
+   "slug": "extensive-green-roof",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 300.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "extensive-green-roof",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 5.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "grass-paver-grid",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 50.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "grass-paver-grid",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 45.0,
+   "currency": "EUR",
+   "price_year": null,
+   "region": "US"
+  },
+  {
+   "slug": "grass-paver-grid",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 4.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "green-bus-stop",
+   "cost_type": "capex",
+   "unit_basis": "per_unit",
+   "value_typical": 5000.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "green-bus-stop",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_unit",
+   "value_typical": 400.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "green-wall-facade",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 700.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "green-wall-facade",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 50.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "infiltration-crate-tank",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 350.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "infiltration-crate-tank",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 5.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "intensive-green-roof",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 600.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "intensive-green-roof",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 60.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "permeable-parking",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 90.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "permeable-parking",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 7.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "permeable-pavement",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 120.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "permeable-pavement",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 75.0,
+   "currency": "EUR",
+   "price_year": null,
+   "region": "NL"
+  },
+  {
+   "slug": "permeable-pavement",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 15.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 372500.0,
+   "currency": "EUR",
+   "price_year": 2017,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 32550.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 46500.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 930000.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 93000.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 46500.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 41850.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 372000.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 744000.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 27900.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 37200.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 69750.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 465000.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 180.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 10.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "pollinator-meadow",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 30.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "pollinator-meadow",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 5.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "rain-garden",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 150.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "rain-garden",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 160.0,
+   "currency": "EUR",
+   "price_year": 2021,
+   "region": "US"
+  },
+  {
+   "slug": "rain-garden",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 20.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "rainwater-harvesting-tank",
+   "cost_type": "capex",
+   "unit_basis": "per_unit",
+   "value_typical": 1500.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "rainwater-harvesting-tank",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_unit",
+   "value_typical": 100.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "retention-pond",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 100.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "retention-pond",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 45.0,
+   "currency": "EUR",
+   "price_year": null,
+   "region": "US"
+  },
+  {
+   "slug": "retention-pond",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 6.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "retention-pond",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 16.13,
+   "currency": "EUR",
+   "price_year": 2011,
+   "region": "US"
+  },
+  {
+   "slug": "sedum-moss-roof-lightweight",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 50.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "sedum-moss-roof-lightweight",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 3.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "stormwater-planter",
+   "cost_type": "capex",
+   "unit_basis": "per_unit",
+   "value_typical": 1000.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "stormwater-planter",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_unit",
+   "value_typical": 200.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "street-trees-large-canopy",
+   "cost_type": "capex",
+   "unit_basis": "per_unit",
+   "value_typical": 500.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "street-trees-large-canopy",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_unit",
+   "value_typical": 50.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "tree-trench",
+   "cost_type": "capex",
+   "unit_basis": "per_unit",
+   "value_typical": 1500.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "tree-trench",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_unit",
+   "value_typical": 40.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "underground-water-storage",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 700.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "underground-water-storage",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 10.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "urban-food-forest",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 40.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "urban-food-forest",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 8.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "wadi-infiltration-swale",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 120.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "wadi-infiltration-swale",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 8.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "water-square",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 66.19,
+   "currency": "EUR",
+   "price_year": 2013,
+   "region": "NL"
+  },
+  {
+   "slug": "water-square",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 500.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "water-square",
+   "cost_type": "opex_annual",
+   "unit_basis": "lump_sum",
+   "value_typical": 75000.0,
+   "currency": "EUR",
+   "price_year": 2018,
+   "region": "NL"
+  },
+  {
+   "slug": "water-square",
+   "cost_type": "opex_annual",
+   "unit_basis": "per_m2",
+   "value_typical": 20.0,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  }
+ ],
+ "policy_profiles": {
+  "Balanced": {
+   "flood": 1,
+   "heat": 1,
+   "drought": 1,
+   "biodiversity": 1,
+   "cost": 1
+  },
+  "Biodiversity-first": {
+   "drought": 2,
+   "cost": 1,
+   "heat": 1,
+   "flood": 1,
+   "biodiversity": 3
+  },
+  "Cost-efficient": {
+   "biodiversity": 1,
+   "cost": 3,
+   "flood": 1,
+   "heat": 1,
+   "drought": 1
+  },
+  "Drought-focused": {
+   "drought": 3,
+   "biodiversity": 2,
+   "flood": 1,
+   "heat": 1,
+   "cost": 1
+  },
+  "Flood-focused": {
+   "biodiversity": 1,
+   "cost": 1,
+   "drought": 1,
+   "heat": 1,
+   "flood": 3
+  },
+  "Heat-focused": {
+   "cost": 1,
+   "flood": 1,
+   "heat": 3,
+   "drought": 1,
+   "biodiversity": 1
+  }
+ }
+}
