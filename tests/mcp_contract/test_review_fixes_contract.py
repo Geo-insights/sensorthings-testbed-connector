@@ -40,11 +40,12 @@ async def test_rank_measures_without_a_goal(fakes: Target) -> None:
 
 
 async def test_goal_without_a_profile_weight_is_not_boosted(fakes: Target) -> None:
-    """The fake Balanced profile weighs flood and heat only."""
-    data = await _structured(fakes, "rank_measures", {"gemeente_code": "GM0599", "goal": "biodiversity"},
+    """No profile weighs social, and rank-v2 has no social criterion: the order is the profile's own."""
+    data = await _structured(fakes, "rank_measures", {"gemeente_code": "GM0599", "goal": "social"},
                              premium=True)
-    assert data["goal"] == "biodiversity"
+    assert data["goal"] == "social"
     assert data["goal_boosted"] is False
+    assert any("'social' has no weight" in c for c in data["caveats"])
 
 
 async def test_latest_readings_carry_a_display_unit(fakes: Target) -> None:

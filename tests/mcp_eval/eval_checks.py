@@ -1,0 +1,491 @@
+"""Pure checks for the golden-question eval.
+
+Each check reads the structured results of the tool calls of one question and returns a
+CheckResult. No check calls anything, so each has its own unit tests
+(test_eval_checks.py) and the same check runs offline (fakes) and live (a real server).
+
+The checks test properties a correct answer must have whatever the data: physical
+bounds (with their source in questions.yaml), consistency (one value per fact, a unit
+with every price), determinism (the same call gives the same answer), and metamorphic
+properties (making a measure dearer never raises its rank). None of them asserts an
+exact score.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import statistics
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """One tool call: its structured result (or the error body) and its size."""
+
+    ok: bool
+    data: Any
+    size: int = 0
+    called_at: str | None = None
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    passed: bool
+    detail: str = ""
+
+
+Calls = Mapping[str, Sequence[Outcome]]
+
+
+def _first(calls: Calls, call: str) -> Any:
+    outcomes = calls.get(call) or []
+    if not outcomes:
+        raise KeyError(f"call {call!r} did not run")
+    outcome = outcomes[0]
+    if not outcome.ok:
+        raise ValueError(f"call {call!r} failed: {json.dumps(outcome.data)[:300]}")
+    return outcome.data
+
+
+def _all(calls: Calls, call: str) -> list[Any]:
+    out = []
+    for outcome in calls.get(call) or []:
+        if not outcome.ok:
+            raise ValueError(f"call {call!r} failed: {json.dumps(outcome.data)[:300]}")
+        out.append(outcome.data)
+    return out
+
+
+def _ok(detail: str = "") -> CheckResult:
+    return CheckResult(True, detail)
+
+
+def _fail(detail: str) -> CheckResult:
+    return CheckResult(False, detail)
+
+
+def _ranked_slugs(data: Mapping[str, Any]) -> list[str]:
+    return [str(m.get("slug") or m.get("measure_id")) for m in data.get("measures") or []]
+
+
+def _flagged(item: Mapping[str, Any]) -> bool:
+    """Whether a reading says it is doubtful (any of the shapes a fix might use)."""
+    flags = item.get("flags") or item.get("quality_flags")
+    if flags:
+        return True
+    if item.get("plausible") is False or item.get("stale") is True:
+        return True
+    quality = item.get("quality")
+    return isinstance(quality, str) and quality not in ("", "ok", "good")
+
+
+# -- Context and ranking ---------------------------------------------------------------
+
+
+def context_resolves(calls: Calls, call: str, gemeente_code: str, buurt_contains: str) -> CheckResult:
+    data = _first(calls, call)
+    if data.get("gemeente_code") != gemeente_code:
+        return _fail(f"gemeente_code {data.get('gemeente_code')!r}, expected {gemeente_code}")
+    if buurt_contains.casefold() not in str(data.get("buurt_name") or "").casefold():
+        return _fail(f"buurt_name {data.get('buurt_name')!r} does not contain {buurt_contains!r}")
+    return _ok()
+
+
+def _priced(item: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+    """(label, mapping that must carry unit_basis and currency) for every price shown."""
+    out: list[tuple[str, Mapping[str, Any]]] = []
+    cost = item.get("cost") if isinstance(item.get("cost"), Mapping) else item
+    if cost.get("capex_typical") is not None or cost.get("opex_typical") is not None:
+        out.append(("cost", cost))
+    for price in cost.get("prices") or []:
+        out.append((f"price {price.get('label')}", price))
+    return out
+
+
+def costs_carry_units(calls: Calls, call: str, list_key: str = "measures") -> CheckResult:
+    """Every price shown carries a unit_basis and a currency."""
+    data = _first(calls, call)
+    bad = []
+    for item in data.get(list_key) or []:
+        for label, priced in _priced(item):
+            if not priced.get("unit_basis") or not priced.get("currency"):
+                bad.append(f"{item.get('slug') or item.get('name')}: {label}")
+    return _fail("price without unit_basis or currency: " + ", ".join(bad)) if bad else _ok()
+
+
+def feasibility_not_claimed(calls: Calls, call: str) -> CheckResult:
+    """Without a site check, no measure may be called feasible."""
+    data = _first(calls, call)
+    site = (data.get("context_used") or {}).get("site")
+    if site not in (None, "not_evaluated"):
+        return _ok(f"site evaluated ({site})")
+    claimed = [m.get("slug") for m in data.get("measures") or [] if m.get("feasibility") != "not_evaluated"]
+    if claimed:
+        return _fail(f"feasibility given without a site check for {claimed}")
+    if site is None:
+        return _fail("the response does not say whether a site was evaluated (context_used.site)")
+    return _ok()
+
+
+def any_in_top(calls: Calls, call: str, slugs: Sequence[str], top: int) -> CheckResult:
+    ranked = _ranked_slugs(_first(calls, call))[:top]
+    hits = [s for s in slugs if s in ranked]
+    return _ok(f"{hits} in the top {top}") if hits else _fail(f"none of {list(slugs)} in the top {top}: {ranked}")
+
+
+def ranked_with_cost_not_zeroed(calls: Calls, call: str, slug: str) -> CheckResult:
+    """The measure is ranked, and a price it cannot compare does not count as 'most expensive'."""
+    data = _first(calls, call)
+    measure = next((m for m in data.get("measures") or [] if m.get("slug") == slug), None)
+    if measure is None:
+        dropped = [i.get("slug") for i in data.get("insufficient_data") or []]
+        return _fail(f"{slug} is not ranked (insufficient_data: {slug in dropped})")
+    cost = next((c for c in measure.get("contributions") or [] if c.get("criterion") == "cost"), None)
+    if cost is None:
+        return _ok("no cost criterion in this profile")
+    comparable = (measure.get("cost") or {}).get("comparable")
+    if not comparable and not cost.get("imputed"):
+        return _fail(f"{slug}: cost is not comparable but counted as the measure's own value ({cost.get('value')})")
+    if not comparable and cost.get("value", 0) <= 0:
+        return _fail(f"{slug}: an incomparable cost scored 0")
+    return _ok(f"rank {measure.get('rank')}, cost value {cost.get('value')} (imputed={cost.get('imputed')})")
+
+
+def differs_or_declares(calls: Calls, call_a: str, call_b: str) -> CheckResult:
+    """Two places get different rankings, or the response says plainly that no place input was used."""
+    a, b = _first(calls, call_a), _first(calls, call_b)
+    if _ranked_slugs(a) != _ranked_slugs(b):
+        return _ok("the rankings differ")
+    for data in (a, b):
+        used = data.get("context_used") or {}
+        if used.get("municipality_policy") != "not_used" or used.get("site") != "not_evaluated":
+            return _fail(f"identical rankings but context_used claims local input: {used}")
+        caveats = " ".join(data.get("caveats") or []).casefold()
+        if "same for every municipality" not in caveats:
+            return _fail("identical rankings without a caveat that the ranking is the same for every municipality")
+    return _ok("identical, and declared as not place-specific")
+
+
+def local_input_declared(calls: Calls, call_a: str, call_b: str) -> CheckResult:
+    """If two places rank differently, the response must say which local input made the difference."""
+    a, b = _first(calls, call_a), _first(calls, call_b)
+    if _ranked_slugs(a) == _ranked_slugs(b):
+        return _ok("identical rankings")
+    for data in (a, b):
+        used = data.get("context_used") or {}
+        if used.get("municipality_policy") in (None, "not_used") and used.get("site") in (None, "not_evaluated"):
+            return _fail(f"the rankings differ but context_used declares no local input: {used}")
+    return _ok()
+
+
+def outputs_differ(calls: Calls, call_a: str, call_b: str) -> CheckResult:
+    a, b = _ranked_slugs(_first(calls, call_a)), _ranked_slugs(_first(calls, call_b))
+    return _ok() if a != b else _fail(f"identical rankings: {a}")
+
+
+def deterministic(calls: Calls, call: str) -> CheckResult:
+    """Every repeat of the call gave the same answer, byte for byte."""
+    results = _all(calls, call)
+    if len(results) < 2:
+        return _fail("the call needs repeat >= 2")
+    first = json.dumps(results[0], sort_keys=True)
+    for i, other in enumerate(results[1:], start=2):
+        if json.dumps(other, sort_keys=True) != first:
+            return _fail(f"call {i} differs from call 1")
+    return _ok(f"{len(results)} identical answers")
+
+
+def rank_not_better(calls: Calls, call_base: str, call_changed: str, slug: str) -> CheckResult:
+    """Metamorphic: after the change the measure ranks the same or lower."""
+    base, changed = _rank_of(_first(calls, call_base), slug), _rank_of(_first(calls, call_changed), slug)
+    if base is None:
+        return _fail(f"{slug} not ranked in {call_base}")
+    if changed is not None and changed < base:
+        return _fail(f"{slug} moved up from {base} to {changed}")
+    return _ok(f"{base} -> {changed}")
+
+
+def rank_not_worse(calls: Calls, call_base: str, call_changed: str, slug: str) -> CheckResult:
+    """Metamorphic: after the change the measure ranks the same or higher."""
+    base, changed = _rank_of(_first(calls, call_base), slug), _rank_of(_first(calls, call_changed), slug)
+    if changed is None:
+        return _fail(f"{slug} not ranked in {call_changed}")
+    if base is not None and changed > base:
+        return _fail(f"{slug} moved down from {base} to {changed}")
+    return _ok(f"{base} -> {changed}")
+
+
+def _rank_of(data: Mapping[str, Any], slug: str) -> int | None:
+    return next((int(m["rank"]) for m in data.get("measures") or [] if m.get("slug") == slug), None)
+
+
+def weights_have_data(calls: Calls, call: str) -> CheckResult:
+    """No inert weight: every weighted criterion has a real (not imputed) value for some ranked measure."""
+    data = _first(calls, call)
+    weights = data.get("weights") or data.get("goal_weights") or {}
+    real: set[str] = set()
+    for m in data.get("measures") or []:
+        for c in m.get("contributions") or []:
+            if not c.get("imputed"):
+                real.add(str(c.get("criterion")))
+    inert = [w for w in weights if w not in real]
+    return _fail(f"weights without any real value: {inert}") if inert else _ok()
+
+
+def criterion_under_review(calls: Calls, call: str, criterion: str) -> CheckResult:
+    """Every ranked measure's own value for a criterion under review says so (owner decision
+    2026-12-10: scores the server cannot trust are flagged per measure, not only in a caveat)."""
+    data = _first(calls, call)
+    seen, bad = 0, []
+    for m in data.get("measures") or []:
+        for c in m.get("contributions") or []:
+            if c.get("criterion") == criterion and not c.get("imputed"):
+                seen += 1
+                if not c.get("under_review") or not c.get("note"):
+                    bad.append(m.get("slug"))
+    if not seen:
+        return _fail(f"no ranked measure has its own {criterion} value")
+    if bad:
+        return _fail(f"{criterion} not flagged under review for {bad[:5]}")
+    if not any(criterion in str(c) for c in data.get("caveats") or []):
+        return _fail(f"no caveat mentions {criterion}")
+    return _ok(f"{seen} {criterion} values flagged")
+
+
+def contributions_sum(calls: Calls, call: str, tolerance: float = 0.5) -> CheckResult:
+    data = _first(calls, call)
+    bad = []
+    for m in data.get("measures") or []:
+        parts = m.get("contributions")
+        if parts is None:
+            return _fail(f"{m.get('slug')}: no contributions")
+        total = sum(float(c.get("contribution", 0)) for c in parts)
+        if abs(total - float(m.get("final_score", 0))) > tolerance:
+            bad.append(f"{m.get('slug')}: {total:.2f} vs {m.get('final_score')}")
+    return _fail("; ".join(bad)) if bad else _ok()
+
+
+def top_differs(calls: Calls, call_a: str, call_b: str, top: int) -> CheckResult:
+    a, b = _ranked_slugs(_first(calls, call_a))[:top], _ranked_slugs(_first(calls, call_b))[:top]
+    return _ok() if a != b else _fail(f"the top {top} is the same: {a}")
+
+
+def top_value_at_least(calls: Calls, call: str, criterion: str, minimum: float) -> CheckResult:
+    """The best-ranked measure has a real value for the criterion at or above ``minimum``."""
+    data = _first(calls, call)
+    measures = data.get("measures") or []
+    if not measures:
+        return _fail("nothing ranked")
+    top = measures[0]
+    part = next((c for c in top.get("contributions") or [] if c.get("criterion") == criterion), None)
+    if part is None:
+        return _fail(f"{top.get('slug')} has no {criterion} contribution")
+    if part.get("imputed"):
+        return _fail(f"{top.get('slug')}: {criterion} is imputed")
+    value = float(part.get("value", 0))
+    return _ok(f"{top.get('slug')}: {value}") if value >= minimum else _fail(f"{top.get('slug')}: {value} < {minimum}")
+
+
+def declares_methodology(calls: Calls, call: str) -> CheckResult:
+    data = _first(calls, call)
+    if not data.get("methodology_version"):
+        return _fail("no methodology_version")
+    weights = data.get("weights") or {}
+    if not weights or any(not (w or {}).get("source") for w in weights.values()):
+        return _fail("weights without a source")
+    if not data.get("caveats"):
+        return _fail("no caveats")
+    return _ok()
+
+
+# -- Policy --------------------------------------------------------------------------
+
+
+def at_least_one(calls: Calls, call: str, list_key: str, or_reason_key: str = "no_coverage_reason") -> CheckResult:
+    data = _first(calls, call)
+    items = data.get(list_key) or []
+    if items:
+        return _ok(f"{len(items)} found")
+    if data.get(or_reason_key):
+        return _ok(f"none, reason given: {data.get(or_reason_key)}")
+    return _fail(f"no {list_key} and no {or_reason_key}")
+
+
+def requirements_have_issuer_and_validity(calls: Calls, call: str) -> CheckResult:
+    data = _first(calls, call)
+    bad = [r.get("document_title") for r in data.get("requirements") or []
+           if not r.get("issuer_level") or not r.get("validity")]
+    return _fail(f"{len(bad)} requirement(s) without issuer_level or validity, e.g. {bad[:3]}") if bad else _ok()
+
+
+def unit_links_match(calls: Calls, call: str, unit_pattern: str, allowed_measures: Sequence[str]) -> CheckResult:
+    """A subsidy whose unit names a thing (EUR per tree) is linked only to measures of that thing."""
+    data = _first(calls, call)
+    pattern = re.compile(unit_pattern, re.IGNORECASE)
+    bad = []
+    for r in data.get("requirements") or []:
+        if pattern.search(str(r.get("subsidy_unit") or "")):
+            wrong = [n for n in r.get("measure_names") or [] if n not in allowed_measures]
+            if wrong:
+                bad.append(f"{r.get('subsidy_unit')} linked to {wrong}")
+    return _fail("; ".join(bad)) if bad else _ok()
+
+
+def no_unfounded_validity(calls: Calls, call: str) -> CheckResult:
+    """'valid' needs an end date; without one the answer must say unknown."""
+    data = _first(calls, call)
+    bad = [r.get("document_title") for r in data.get("requirements") or []
+           if r.get("validity") == "valid" and not r.get("valid_until")]
+    return _fail(f"valid without valid_until: {bad}") if bad else _ok()
+
+
+def issuer_labelled(calls: Calls, call: str, url_pattern: str, level: str) -> CheckResult:
+    data = _first(calls, call)
+    pattern = re.compile(url_pattern)
+    matching = [r for r in data.get("requirements") or [] if pattern.search(str(r.get("source_url") or ""))]
+    if not matching:
+        return _ok("no requirement from such a document")
+    bad = [r.get("document_title") for r in matching if r.get("issuer_level") != level]
+    return _fail(f"{len(bad)} requirement(s) not labelled {level}: {bad[:3]}") if bad else _ok()
+
+
+def link_cap(calls: Calls, call: str, max_links: int) -> CheckResult:
+    data = _first(calls, call)
+    bad = [(r.get("document_title"), len(r.get("measure_names") or [])) for r in data.get("requirements") or []
+           if len(r.get("measure_names") or []) > max_links]
+    return _fail(f"rules linked to more than {max_links} measures: {bad}") if bad else _ok()
+
+
+def first_match(calls: Calls, call: str, list_key: str, field: str, value: str) -> CheckResult:
+    items = _first(calls, call).get(list_key) or []
+    if not items:
+        return _fail("no match")
+    got = items[0].get(field)
+    return _ok() if got == value else _fail(f"first {field} is {got!r}, expected {value!r}")
+
+
+# -- Measure facts -------------------------------------------------------------------
+
+
+def single_value_per_fact(calls: Calls, call: str) -> CheckResult:
+    """No performance parameter appears twice with different typical values."""
+    bad = []
+    for detail in _all(calls, call):
+        seen: dict[str, set[float]] = {}
+        for p in detail.get("performance") or []:
+            if p.get("value_typical") is not None:
+                seen.setdefault(p["parameter_key"], set()).add(float(p["value_typical"]))
+        bad += [f"{detail.get('slug')}.{k}: {sorted(v)}" for k, v in seen.items() if len(v) > 1]
+    return _fail("; ".join(bad)) if bad else _ok()
+
+
+def _param_values(detail: Mapping[str, Any], key: str) -> list[float]:
+    return [float(p["value_typical"]) for p in detail.get("performance") or []
+            if p.get("parameter_key") == key and p.get("value_typical") is not None]
+
+
+def not_more_than(calls: Calls, call: str, slug_low: str, slug_high: str, parameter: str) -> CheckResult:
+    """slug_low's largest value of the parameter does not exceed slug_high's largest."""
+    details = {d.get("slug"): d for d in _all(calls, call)}
+    low, high = _param_values(details.get(slug_low) or {}, parameter), _param_values(details.get(slug_high) or {}, parameter)
+    if not low or not high:
+        return _fail(f"{parameter} missing for {slug_low if not low else slug_high}")
+    return _ok() if max(low) <= max(high) else _fail(f"{slug_low} {max(low)} > {slug_high} {max(high)}")
+
+
+# -- Sensor readings -----------------------------------------------------------------
+
+
+def readings_within_bounds(calls: Calls, call: str, bounds: Mapping[str, Sequence[float]]) -> CheckResult:
+    """No reading outside its physical bounds is returned without a flag."""
+    data = _first(calls, call)
+    bad = []
+    for r in data.get("readings") or []:
+        limits = bounds.get(str(r.get("parameter")))
+        value = r.get("value")
+        if limits is None or not isinstance(value, int | float):
+            continue
+        if not (limits[0] <= value <= limits[1]) and not _flagged(r):
+            bad.append(f"{r.get('station_name')} {r.get('parameter')} = {value}")
+    return _fail(f"{len(bad)} impossible value(s) unflagged: {bad}") if bad else _ok()
+
+
+def outliers_flagged(calls: Calls, call: str, factor: float, min_readings: int) -> CheckResult:
+    """A reading more than ``factor`` times the median of its parameter nearby carries a flag."""
+    data = _first(calls, call)
+    by_param: dict[str, list[dict[str, Any]]] = {}
+    for r in data.get("readings") or []:
+        if isinstance(r.get("value"), int | float):
+            by_param.setdefault(str(r.get("parameter")), []).append(r)
+    bad = []
+    for param, readings in by_param.items():
+        if len(readings) < min_readings:
+            continue
+        med = statistics.median(abs(float(r["value"])) for r in readings)
+        if med <= 0:
+            continue
+        bad += [f"{r.get('station_name')} {param} = {r['value']} (median {med})" for r in readings
+                if abs(float(r["value"])) > factor * med and not _flagged(r)]
+    return _fail(f"unflagged outliers: {bad}") if bad else _ok()
+
+
+def stale_flagged(calls: Calls, call: str, max_age_hours: float) -> CheckResult:
+    """A 'latest' reading older than max_age_hours says so (a flag or its age)."""
+    import datetime as dt
+
+    outcome = (calls.get(call) or [None])[0]
+    if outcome is None or not outcome.ok:
+        raise ValueError(f"call {call!r} failed")
+    now = dt.datetime.fromisoformat(outcome.called_at) if outcome.called_at else dt.datetime.now(dt.UTC)
+    bad = []
+    for r in outcome.data.get("readings") or []:
+        ts = r.get("timestamp")
+        if not ts:
+            continue
+        when = dt.datetime.fromisoformat(str(ts).split("/")[0].replace("Z", "+00:00"))
+        age_h = (now - when).total_seconds() / 3600
+        if age_h > max_age_hours and not (_flagged(r) or r.get("age_seconds") is not None):
+            bad.append(f"{r.get('station_name')} {r.get('parameter')} {age_h:.0f} h old")
+    return _fail(f"stale readings without a flag: {bad}") if bad else _ok()
+
+
+def empty_has_reason(calls: Calls, call: str, list_key: str) -> CheckResult:
+    data = _first(calls, call)
+    if data.get(list_key):
+        return _ok("not empty")
+    reason = data.get("reason") or data.get("empty_reason") or data.get("no_data_reason")
+    return _ok(f"empty: {reason}") if reason else _fail(f"no {list_key} and no reason given")
+
+
+def parameter_display(calls: Calls, call: str, name: str, display_name: str) -> CheckResult:
+    params = {p.get("name"): p for p in _first(calls, call).get("parameters") or []}
+    got = (params.get(name) or {}).get("display_name")
+    return _ok() if got == display_name else _fail(f"{name} is shown as {got!r}, expected {display_name!r}")
+
+
+def max_size(calls: Calls, call: str, max_bytes: int) -> CheckResult:
+    sizes = [o.size for o in calls.get(call) or []]
+    if not sizes:
+        return _fail(f"call {call!r} did not run")
+    return _ok(f"{max(sizes)} bytes") if max(sizes) <= max_bytes else _fail(f"{max(sizes)} bytes > {max_bytes}")
+
+
+def total_size(calls: Calls, calls_ids: Sequence[str], max_bytes: int) -> CheckResult:
+    total = sum(o.size for c in calls_ids for o in calls.get(c) or [])
+    return _ok(f"{total} bytes") if total <= max_bytes else _fail(f"{total} bytes > {max_bytes}")
+
+
+CHECKS: dict[str, Callable[..., CheckResult]] = {
+    fn.__name__: fn for fn in (
+        context_resolves, costs_carry_units, feasibility_not_claimed, any_in_top, ranked_with_cost_not_zeroed,
+        differs_or_declares, local_input_declared, outputs_differ, deterministic, rank_not_better,
+        rank_not_worse, weights_have_data, criterion_under_review, contributions_sum, top_differs, top_value_at_least,
+        declares_methodology, at_least_one, requirements_have_issuer_and_validity, unit_links_match,
+        no_unfounded_validity, issuer_labelled, link_cap, first_match, single_value_per_fact, not_more_than,
+        readings_within_bounds, outliers_flagged, stale_flagged, empty_has_reason, parameter_display,
+        max_size, total_size,
+    )
+}

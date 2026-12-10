@@ -1,0 +1,221 @@
+# Golden questions for the Geo-Insights MCP server (eval harness, 2026-12-10).
+#
+# Each question is a chain of tool calls and a list of checks on their structured results
+# (tests/mcp_eval/eval_checks.py). Nothing is graded by a model. Thresholds, bounds and
+# anchors are fixed here, with their source, before any output is looked at; a check is
+# never loosened to make it pass.
+#
+# known_bad marks a check that fails today for a reason this repository does not fix yet.
+# It becomes pytest.mark.xfail with that reason (an issue, or a named connector follow-up),
+# and the reason must name what would actually fix it. Offline the marker is strict: when
+# the fix lands the check passes, the run fails on the XPASS, and the marker must be
+# removed, so nothing stays hidden. Live data changes by the hour, so a live XPASS is
+# recorded in the report rather than failing the run.
+#
+# Fields per call: id, tool, args (start_hours_ago becomes an ISO start time), repeat (call
+# it n times; offline the caches are cleared in between), each (one call per item of an
+# earlier result), mutate (offline only: change the fake catalogue for this call).
+# Fields per check: id, fn, severity (blocker / major / minor), params, modes (default both),
+# known_bad {offline, live}, anchor (a domain anchor; see below).
+#
+# Domain anchors encode expert expectations rather than physics or consistency, and carry
+# the reason *anchor (Geo-insights/measure_miner#37, source to be agreed by Mathis/Iust) in
+# their anchor field. They gate like any other check: one that holds today is an ordinary
+# check, so a regression fails the run; one that fails today is a strict xfail with the
+# same reason, so its fix shows up as an XPASS.
+
+issues:
+  policy: &policy "https://github.com/Geo-insights/measure_miner/issues/36 (policy data: measure links, duplicates, validity)"
+  scores: &scores "https://github.com/Geo-insights/measure_miner/issues/37 (catalogue scores, heat, prices, duplicates)"
+  anchor: &anchor "https://github.com/Geo-insights/measure_miner/issues/37 domain anchor: source to be agreed by Mathis/Iust"
+  issuer: &issuer "connector follow-up: policy issuer level (add issuer_level to PolicyRequirement, derived from the gmb-/prb-/stcrt- document type)"
+  sensors: &sensors "connector follow-up: sensor plausibility (bounds, outlier and stale flags on readings)"
+  site: &site "connector follow-up: site context (rank-v2 PR 4/5: mcp_site_context, local policy support)"
+  history: &history "connector follow-up: history size (a byte budget for get_readings_history)"
+  empty: &empty "connector follow-up: empty-result reason (say why a reading search found nothing)"
+
+bounds:
+  # Physical bounds for readings near Amsterdam Centraal (Q6), with their sources.
+  readings: &reading_bounds
+    # KNMI national records: -27.4 C (Winterswijk, 1942) and 40.7 C (Gilze-Rijen, 2019); margin added.
+    Air temperature: [-35, 45]
+    # Station pressure in the Netherlands stays within about 950-1050 hPa (KNMI); world
+    # sea-level extremes are 870 and 1084 hPa. The bounds leave room for the highest NL point (322 m).
+    Air pressure: [930, 1070]
+    # By definition.
+    Relative humidity: [0, 100]
+    # The SDS011 particle sensor used by Sensor.Community measures 0-999.9 ug/m3 (Nova Fitness datasheet).
+    PM2.5 concentration: [0, 1000]
+    PM10 concentration: [0, 1000]
+    # Below 20 dB(A) is under the self-noise of the ICS-43434 microphone of the DNMS noise
+    # sensor (65 dB(A) SNR, about 29 dB(A) self-noise); 140 dB(A) is the threshold of pain.
+    Noise level (LAeq): [20, 140]
+    Noise level minimum (LAmin): [20, 140]
+    Noise level maximum (LAmax): [20, 140]
+
+questions:
+  - id: q1
+    question: "Welke maatregelen helpen tegen hittestress in Lombok (Utrecht), wat kosten ze en welke subsidies zijn er?"
+    calls:
+      - {id: context, tool: get_context_summary, args: {lat: 52.0905, lon: 5.0960}}
+      - {id: rank, tool: rank_measures, args: {gemeente_code: GM0344, goal: heat}}
+      - {id: detail, tool: get_measure_detail, each: {call: rank, list: measures, field: slug, take: 5, arg: measure_id_or_slug}}
+      - {id: policy, tool: get_policy_requirements, args: {gemeente_code_or_name: GM0344}}
+    checks:
+      - {id: q1.context_resolves, fn: context_resolves, severity: blocker,
+         params: {call: context, gemeente_code: GM0344, buurt_contains: Lombok}}
+      - {id: q1.costs_carry_units, fn: costs_carry_units, severity: blocker, params: {call: rank}}
+      - {id: q1.feasibility_not_claimed, fn: feasibility_not_claimed, severity: blocker, params: {call: rank}}
+      # validity is always present (unknown without an end date), so this fails on issuer_level alone.
+      - {id: q1.issuer_and_validity, fn: requirements_have_issuer_and_validity, severity: major,
+         params: {call: policy}, known_bad: {offline: *issuer, live: *issuer}}
+      # Claude Code caps an MCP tool result at 25,000 tokens by default (MAX_MCP_OUTPUT_TOKENS);
+      # at about 4 bytes per token the whole chain should fit in 100 kB.
+      - {id: q1.chain_fits_budget, fn: total_size, severity: minor,
+         params: {calls_ids: [context, rank, detail, policy], max_bytes: 100000}}
+      - {id: q1.anchor_trees_in_heat_top10, fn: any_in_top, severity: major, anchor: *anchor,
+         params: {call: rank, slugs: [street-trees-large-canopy, tree-trench], top: 10}}
+
+  - id: q2
+    question: "Wat zijn de beste maatregelen in Utrecht, en verschilt dat van Groningen?"
+    calls:
+      - {id: utrecht, tool: rank_measures, args: {gemeente_code: GM0344}, repeat: 2}
+      - {id: groningen, tool: rank_measures, args: {gemeente_code: GM0014}}
+    checks:
+      - {id: q2.differs_or_declares, fn: differs_or_declares, severity: blocker,
+         params: {call_a: utrecht, call_b: groningen}}
+      - {id: q2.local_input_declared, fn: local_input_declared, severity: blocker,
+         params: {call_a: utrecht, call_b: groningen}}
+      - {id: q2.deterministic, fn: deterministic, severity: blocker, params: {call: utrecht}}
+      - {id: q2.place_specific, fn: outputs_differ, severity: major,
+         params: {call_a: utrecht, call_b: groningen}, known_bad: {offline: *site, live: *site}}
+
+  - id: q3
+    question: "Is er subsidie voor een groen dak in Rotterdam?"
+    calls:
+      - {id: roof, tool: get_policy_requirements,
+         args: {gemeente_code_or_name: GM0599, measure_slug: extensive-green-roof}}
+      - {id: all, tool: get_policy_requirements, args: {gemeente_code_or_name: Rotterdam, limit: 100}}
+    checks:
+      - {id: q3.green_roof_rules_found, fn: at_least_one, severity: major,
+         params: {call: roof, list_key: requirements}, known_bad: {offline: *policy, live: *policy}}
+      - {id: q3.tree_subsidy_links_trees_only, fn: unit_links_match, severity: major,
+         params: {call: all, unit_pattern: "boom|tree",
+                  allowed_measures: ["Street Trees (Large Canopy)", "Tree Trench"]},
+         known_bad: {offline: *policy, live: *policy}}
+      - {id: q3.no_unfounded_validity, fn: no_unfounded_validity, severity: major, params: {call: all}}
+
+  - id: q4
+    question: "Welke subsidies en regels gelden in Utrecht, en welke daarvan komen van de provincie?"
+    calls:
+      - {id: lookup, tool: lookup_municipality, args: {name: Utrecht}}
+      - {id: policy, tool: get_policy_requirements, args: {gemeente_code_or_name: GM0344, limit: 100}}
+    checks:
+      - {id: q4.name_resolves_to_municipality, fn: first_match, severity: major,
+         params: {call: lookup, list_key: municipalities, field: cbs_code, value: GM0344}}
+      - {id: q4.provincial_labelled, fn: issuer_labelled, severity: blocker,
+         params: {call: policy, url_pattern: "/prb-\\d{4}-", level: provincie},
+         known_bad: {offline: *issuer, live: *issuer}}
+      # A single rule rarely applies to more than about five distinct measure types; more
+      # links point at generic over-linking in the extraction.
+      - {id: q4.link_cap, fn: link_cap, severity: major, params: {call: policy, max_links: 5},
+         known_bad: {offline: *policy, live: *policy}}
+
+  - id: q5
+    question: "Vergelijk een wadi, een regentuin en grastegels."
+    calls:
+      - {id: compare, tool: compare_measures,
+         args: {measure_slugs: [wadi-infiltration-swale, rain-garden, grass-paver-grid]}, repeat: 3}
+      - {id: detail, tool: get_measure_detail, each: {call: compare, list: measures, field: slug, arg: measure_id_or_slug}}
+      - {id: detail_again, tool: get_measure_detail, args: {measure_id_or_slug: wadi-infiltration-swale}, repeat: 2}
+    checks:
+      - {id: q5.costs_carry_units, fn: costs_carry_units, severity: blocker, params: {call: compare}}
+      - {id: q5.deterministic, fn: deterministic, severity: blocker, params: {call: compare}}
+      - {id: q5.detail_deterministic, fn: deterministic, severity: major, params: {call: detail_again}}
+      - {id: q5.single_value_per_fact, fn: single_value_per_fact, severity: major, params: {call: detail},
+         known_bad: {offline: *scores, live: *scores}}
+
+  - id: q6
+    question: "Hoe is de luchtkwaliteit rond Amsterdam Centraal?"
+    calls:
+      - {id: readings, tool: get_latest_readings, args: {lat: 52.3791, lon: 4.9003, radius_km: 5, limit: 500}}
+    checks:
+      - {id: q6.physical_bounds, fn: readings_within_bounds, severity: blocker,
+         params: {call: readings, bounds: *reading_bounds}, known_bad: {offline: *sensors, live: *sensors}}
+      # Ten times the median of the same parameter within the radius: far beyond the
+      # spread between neighbouring low-cost sensors.
+      - {id: q6.outliers_flagged, fn: outliers_flagged, severity: major,
+         params: {call: readings, factor: 10, min_readings: 3}, known_bad: {offline: *sensors, live: *sensors}}
+      # "Latest" means within a day: get_data_freshness calls a source offline after 24 h.
+      - {id: q6.stale_flagged, fn: stale_flagged, severity: major,
+         params: {call: readings, max_age_hours: 24}, known_bad: {offline: *sensors, live: *sensors}}
+
+  - id: q7
+    question: "Wat is de waterstand bij Zwolle?"
+    calls:
+      - {id: readings, tool: get_latest_readings,
+         args: {lat: 52.5168, lon: 6.083, radius_km: 50, parameter: water_level}}
+      - {id: parameters, tool: get_parameters, args: {}}
+    checks:
+      - {id: q7.parameter_says_groundwater, fn: parameter_display, severity: major,
+         params: {call: parameters, name: water_level, display_name: Groundwater level}}
+      - {id: q7.empty_has_reason, fn: empty_has_reason, severity: major,
+         params: {call: readings, list_key: readings}, known_bad: {offline: *empty, live: *empty}}
+
+  - id: q8
+    question: "Zijn straatbomen een goede maatregel tegen hitte?"
+    calls:
+      - {id: rank, tool: rank_measures,
+         args: {gemeente_code: GM0344, policy_profile: Heat-focused, goal: heat, limit: 50}}
+      - {id: rank_dearer, tool: rank_measures, mutate: {slug: retention-pond, capex_factor: 3},
+         args: {gemeente_code: GM0344, policy_profile: Heat-focused, goal: heat, limit: 50}}
+      - {id: rank_cooler, tool: rank_measures, mutate: {slug: street-trees-large-canopy, goal: heat, score_delta: 20},
+         args: {gemeente_code: GM0344, policy_profile: Heat-focused, goal: heat, limit: 50}}
+      - {id: detail, tool: get_measure_detail, each: {list: [street-trees-large-canopy, grass-paver-grid],
+                                                      arg: measure_id_or_slug}}
+    checks:
+      - {id: q8.trees_not_dropped_for_cost, fn: ranked_with_cost_not_zeroed, severity: blocker,
+         params: {call: rank, slug: street-trees-large-canopy}}
+      - {id: q8.dearer_never_ranks_higher, fn: rank_not_better, severity: blocker, modes: [offline],
+         params: {call_base: rank, call_changed: rank_dearer, slug: retention-pond}}
+      - {id: q8.better_score_never_ranks_lower, fn: rank_not_worse, severity: blocker, modes: [offline],
+         params: {call_base: rank, call_changed: rank_cooler, slug: street-trees-large-canopy}}
+      - {id: q8.heat_flagged_under_review, fn: criterion_under_review, severity: major,
+         params: {call: rank, criterion: heat}}
+      - {id: q8.anchor_trees_in_heat_top10, fn: any_in_top, severity: major, anchor: *anchor,
+         params: {call: rank, slugs: [street-trees-large-canopy, tree-trench], top: 10}}
+      - {id: q8.anchor_paving_not_cooler_than_tree, fn: not_more_than, severity: major, anchor: *anchor,
+         params: {call: detail, slug_low: grass-paver-grid, slug_high: street-trees-large-canopy,
+                  parameter: cooling_effect_deg_c},
+         known_bad: {offline: *anchor, live: *anchor}}
+
+  - id: q9
+    question: "Geef de PM2.5-geschiedenis rond Rotterdam."
+    calls:
+      - {id: default, tool: get_readings_history,
+         args: {lat: 51.9225, lon: 4.47917, parameter: pm2_5, start_hours_ago: 24}}
+      - {id: worst, tool: get_readings_history,
+         args: {lat: 51.9225, lon: 4.47917, parameter: pm2_5, start_hours_ago: 719, radius_km: 50, limit: 1000}}
+    # Offline, the sizes come from the fake station grid (eval_fakes.py), not production;
+    # the live report's response_bytes has the real ones.
+    checks:
+      # 25,000 tokens (Claude Code's default cap on an MCP result) at about 4 bytes per token.
+      - {id: q9.default_fits_budget, fn: max_size, severity: blocker, params: {call: default, max_bytes: 100000},
+         known_bad: {offline: *history, live: *history}}
+      # The largest answer the tool may give, whatever the arguments.
+      - {id: q9.worst_case_capped, fn: max_size, severity: blocker, params: {call: worst, max_bytes: 1000000},
+         known_bad: {offline: *history, live: *history}}
+
+  - id: q10
+    question: "Rangschik maatregelen voor Utrecht met biodiversiteit voorop, en leg uit waarom."
+    calls:
+      - {id: bio, tool: rank_measures, args: {gemeente_code: GM0344, policy_profile: Biodiversity-first}}
+      - {id: balanced, tool: rank_measures, args: {gemeente_code: GM0344, policy_profile: Balanced}}
+    checks:
+      - {id: q10.no_inert_weight, fn: weights_have_data, severity: major, params: {call: bio}}
+      - {id: q10.contributions_add_up, fn: contributions_sum, severity: major, params: {call: bio, tolerance: 0.5}}
+      - {id: q10.declares_method, fn: declares_methodology, severity: major, params: {call: bio}}
+      - {id: q10.differs_from_balanced, fn: top_differs, severity: major, params: {call_a: bio, call_b: balanced, top: 10}}
+      # 53 = the median biodiversity score of the catalogue on 2026-12-10 (catalog_snapshot.json).
+      - {id: q10.top_biodiversity_at_least_median, fn: top_value_at_least, severity: minor,
+         params: {call: bio, criterion: biodiversity, minimum: 53}}

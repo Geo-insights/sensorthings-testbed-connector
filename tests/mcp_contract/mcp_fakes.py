@@ -2,7 +2,7 @@
 
 They answer at the HTTP level (httpx.MockTransport), so the server's real clients,
 query building, breakers and error classification all run; only the network is fake.
-The data is small and fixed: two measures, one municipality, three sensor sources.
+The data is small and fixed: three measures, two municipalities, three sensor sources.
 
 ``FakeUpstream.fail`` makes every request to that upstream fail in a chosen way, for
 the outage tests.
@@ -160,7 +160,14 @@ MEASURES = [
             {"goal": "flood", "score": 60, "confidence": "medium"},
             {"goal": "heat", "score": 50, "confidence": "medium"},
         ],
-        "measure_costs": [{"cost_type": "capex", "value_typical": 60.0}],
+        "urban_form_suitability": "flat_roof",
+        "geometry_template": None,
+        "measure_costs": [
+            {"cost_type": "capex", "value_typical": 60.0, "unit_basis": "per_m2", "currency": "EUR",
+             "price_year": 2025, "region": "NL"},
+            {"cost_type": "opex_annual", "value_typical": 5.0, "unit_basis": "per_m2", "currency": "EUR",
+             "price_year": 2025, "region": "NL"},
+        ],
     },
     {
         "id": "22222222-2222-4222-8222-222222222222",
@@ -178,7 +185,40 @@ MEASURES = [
             {"goal": "flood", "score": 80, "confidence": "high"},
             {"goal": "heat", "score": 30, "confidence": "low"},
         ],
-        "measure_costs": [{"cost_type": "capex", "value_typical": 120.0}],
+        "urban_form_suitability": "open_street",
+        "geometry_template": None,
+        "measure_costs": [
+            {"cost_type": "capex", "value_typical": 120.0, "unit_basis": "per_m2", "currency": "EUR",
+             "price_year": 2025, "region": "NL"},
+            {"cost_type": "opex_annual", "value_typical": 15.0, "unit_basis": "per_m2", "currency": "EUR",
+             "price_year": 2025, "region": "NL"},
+        ],
+    },
+    {
+        # Priced per tree, with the owner's prices per setting (geometry_template.unit_prices).
+        "id": "33333333-3333-4333-8333-333333333333",
+        "name": "Street Trees (Large Canopy)",
+        "name_nl": "Straatbomen (Grote Kroon)",
+        "slug": "street-trees-large-canopy",
+        "category": "heat_mitigation",
+        "scale": "street",
+        "maintenance_level": "medium",
+        "data_completeness": 80.0,
+        "updated_at": "2026-12-06T00:00:00+00:00",
+        "description": "Large-canopy street trees",
+        "status": "active",
+        "bgi_measure_scores": [
+            {"goal": "flood", "score": 57, "confidence": "computed"},
+            {"goal": "heat", "score": 36, "confidence": "computed"},
+        ],
+        "urban_form_suitability": "street_verge",
+        "geometry_template": {"per_unit": True, "spacing_m": 20,
+                              "unit_prices": {"green": {"capex": 900, "opex": 50},
+                                              "paved": {"capex": 5655, "opex": 50}}},
+        "measure_costs": [
+            {"cost_type": "capex", "value_typical": 500.0, "unit_basis": "per_unit", "currency": "EUR",
+             "price_year": 2025, "region": "NL"},
+        ],
     },
 ]
 
@@ -186,6 +226,16 @@ MUNICIPALITIES = [
     {"cbs_code": "GM0599", "name": "Rotterdam", "province": "Zuid-Holland", "population": 664311, "area_km2": 324.1},
     {"cbs_code": "GM0344", "name": "Utrecht", "province": "Utrecht", "population": 374238, "area_km2": 99.2},
 ]
+
+# The six profiles the server accepts, with production's policy_weights (2026-12-10).
+POLICY_PROFILES = {
+    "Balanced": {"biodiversity": 1, "cost": 1, "drought": 1, "flood": 1, "heat": 1},
+    "Biodiversity-first": {"biodiversity": 3, "cost": 1, "drought": 2, "flood": 1, "heat": 1},
+    "Cost-efficient": {"biodiversity": 1, "cost": 3, "drought": 1, "flood": 1, "heat": 1},
+    "Drought-focused": {"biodiversity": 2, "cost": 1, "drought": 3, "flood": 1, "heat": 1},
+    "Flood-focused": {"biodiversity": 1, "cost": 1, "drought": 1, "flood": 3, "heat": 1},
+    "Heat-focused": {"biodiversity": 1, "cost": 1, "drought": 1, "flood": 1, "heat": 3},
+}
 
 POLICY_ROWS = [
     {
@@ -363,14 +413,18 @@ def _supabase_handler(request: httpx.Request) -> httpx.Response:
         rows = POLICY_ROWS
         if (code := _eq(params, "gemeente_code")) is not None:
             rows = [r for r in rows if r["gemeente_code"] == code]
+        # get_policy_requirements(measure_slug=...) embeds bgi_measures!inner and filters on
+        # its slug; PostgREST then returns only the linked rules.
+        if (slug := _eq(params, "bgi_measures.slug")) is not None:
+            rows = [r for r in rows if (r.get("bgi_measures") or {}).get("slug") == slug]
         return httpx.Response(200, json=rows)
     if path == "policy_profiles":
         name = _eq(params, "name")
-        if name not in ("Balanced", "Heat-focused"):
+        if name not in POLICY_PROFILES:
             return httpx.Response(200, json=[])
         return httpx.Response(200, json=[{
             "id": 1, "name": name,
-            "policy_weights": [{"goal": "flood", "weight": 1.0}, {"goal": "heat", "weight": 2.0 if name == "Heat-focused" else 1.0}],
+            "policy_weights": [{"goal": g, "weight": float(w)} for g, w in sorted(POLICY_PROFILES[name].items())],
         }])
     if path in ("measure_performance", "measure_costs", "measure_co_benefits",
                 "measure_constraints", "measure_site_requirements", "measure_evidence"):

@@ -165,6 +165,49 @@ async def test_compare_with_no_known_slug_is_an_error():
         await catalog_tools.compare_measures(_detail_client(set()), ["green-roof", "bioswale"])
 
 
+@pytest.mark.asyncio
+async def test_compare_shows_costs_with_their_unit_by_the_ranking_rule():
+    """Iust/eval 2026-12-10: a per-tree price sat next to per-m2 prices without a unit, and
+    the first of several capex rows won (water-square 66.19 from 2013 against 500 from 2025)."""
+    costs = {
+        "water-square": [
+            {"cost_type": "capex", "value_typical": 66.19, "unit_basis": "per_m2", "currency": "EUR",
+             "price_year": 2013, "region": "NL"},
+            {"cost_type": "capex", "value_typical": 500, "unit_basis": "per_m2", "currency": "EUR",
+             "price_year": 2025, "region": "NL"},
+            {"cost_type": "opex_annual", "value_typical": 75000, "unit_basis": "lump_sum", "currency": "EUR",
+             "price_year": 2018, "region": "NL"},
+            {"cost_type": "opex_annual", "value_typical": 20, "unit_basis": "per_m2", "currency": "EUR",
+             "price_year": 2025, "region": "NL"},
+        ],
+        "tree-trench": [
+            {"cost_type": "capex", "value_typical": 1500, "unit_basis": "per_unit", "currency": "EUR",
+             "price_year": 2025, "region": "NL"},
+            {"cost_type": "opex_annual", "value_typical": 40, "unit_basis": "per_unit", "currency": "EUR",
+             "price_year": 2025, "region": "NL"},
+        ],
+    }
+
+    async def get(table, *, schema="bgi_catalog", params=None):
+        if table == "bgi_measures":
+            slug = params.get("slug", "").removeprefix("eq.")
+            return [{"id": f"id-{slug}", "name": slug, "slug": slug, "category": "biodiversity",
+                     "bgi_measure_scores": []}]
+        if table == "measure_costs":
+            assert "price_year" in params["select"] and "order" in params
+            return costs[params["measure_id"].removeprefix("eq.id-")]
+        return []
+
+    client = AsyncMock()
+    client.get.side_effect = get
+    result = await catalog_tools.compare_measures(client, ["water-square", "tree-trench"])
+    square, trench = result.measures
+    assert (square.capex_typical, square.opex_typical, square.unit_basis, square.price_year) == (500, 20, "per_m2", 2025)
+    assert square.cost_note is None
+    assert (trench.capex_typical, trench.opex_typical, trench.unit_basis) == (1500, 40, "per_unit")
+    assert "per_unit" in (trench.cost_note or "")
+
+
 # -- get_policy_requirements --------------------------------------------------
 
 
@@ -348,7 +391,10 @@ async def test_rank_measures_shows_its_weights_and_formula():
     client.get.side_effect = get
     result = await catalog_tools.rank_measures(client, "GM0599", goal="heat")
     assert result.goal_weights == {"heat": 0.6, "flood": 0.4}  # 1.5 : 1 after the boost
-    assert "0.7 * goal_score + 0.3 * cost_score" in result.scoring
+    assert result.weights["heat"].boosted and not result.weights["flood"].boosted
+    assert result.weights["heat"].weight == pytest.approx(0.6)
+    assert result.methodology_version == "rank-v2"
+    assert "weight x value" in result.scoring
 
 
 @pytest.mark.asyncio
@@ -490,3 +536,93 @@ async def test_policy_requirements_are_dated_by_extraction():
     ]
     result = await catalog_tools.get_policy_requirements(client, "GM0599")
     assert result.last_updated == "2026-11-13T08:00:00+00:00"
+
+
+# -- rank-v2 wiring (mcp_server/ranking.py does the arithmetic; tests/test_mcp_ranking.py) ----
+
+
+def _rank_client(measures: list[dict], weights: dict[str, float] | None = None) -> AsyncMock:
+    client = AsyncMock()
+    client.rpc.return_value = [{"cbs_code": "GM0344", "name": "Utrecht"}]
+    profile = weights or {"heat": 1, "flood": 1, "drought": 1, "biodiversity": 1, "cost": 1}
+
+    async def get(table: str, **kwargs):  # type: ignore[no-untyped-def]
+        if table == "policy_profiles":
+            return [{"id": 1, "name": "Balanced",
+                     "policy_weights": [{"goal": g, "weight": w} for g, w in profile.items()]}]
+        if table == "bgi_measures":
+            return measures
+        return []
+
+    client.get.side_effect = get
+    return client
+
+
+def _full_scores(value: int = 50) -> list[dict]:
+    return [{"goal": g, "score": value} for g in ("heat", "flood", "drought", "biodiversity")]
+
+
+def _m2_costs(capex: float, opex: float) -> list[dict]:
+    return [
+        {"cost_type": "capex", "value_typical": capex, "unit_basis": "per_m2", "currency": "EUR",
+         "price_year": 2025, "region": "NL"},
+        {"cost_type": "opex_annual", "value_typical": opex, "unit_basis": "per_m2", "currency": "EUR",
+         "price_year": 2025, "region": "NL"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rank_measures_orders_every_read_and_selects_the_cost_columns():
+    """fails_when=PostgREST's undefined row order decides which of two capex rows wins."""
+    client = _rank_client([])
+    await catalog_tools.rank_measures(client, "GM0344")
+    params = next(c.kwargs["params"] for c in client.get.call_args_list if c.args[0] == "bgi_measures")
+    assert params["order"].startswith("slug.asc")
+    assert params["measure_costs.order"].startswith("cost_type.asc,unit_basis.asc,price_year.desc.nullslast")
+    assert params["bgi_measure_scores.order"].startswith("goal.asc")
+    for column in ("unit_basis", "currency", "price_year", "region"):
+        assert column in params["select"]
+    assert "geometry_template" in params["select"]
+
+
+@pytest.mark.asyncio
+async def test_rank_measures_explains_each_score_and_declares_its_limits():
+    client = _rank_client([
+        {"id": "a", "name": "A", "slug": "a", "category": "biodiversity",
+         "bgi_measure_scores": _full_scores(60), "measure_costs": _m2_costs(100, 6)},
+        {"id": "b", "name": "B", "slug": "b", "category": "biodiversity",
+         "bgi_measure_scores": [{"goal": "heat", "score": 90}], "measure_costs": []},
+    ])
+    result = await catalog_tools.rank_measures(client, "GM0344")
+    assert [m.slug for m in result.measures] == ["a"]
+    assert [i.slug for i in result.insufficient_data] == ["b"]
+    a = result.measures[0]
+    assert abs(sum(c.contribution for c in a.contributions) - a.final_score) <= 0.5
+    assert a.feasibility == "not_evaluated"
+    assert a.cost.comparable and a.cost.unit_basis == "per_m2" and a.cost.ten_year_cost_per_m2 == 160
+    assert a.score_range[0] < a.final_score < a.score_range[1]
+    assert result.context_used.municipality_policy == "not_used"
+    assert result.context_used.site == "not_evaluated"
+    assert any("same for every municipality" in c for c in result.caveats)
+    assert result.weights["cost"].weight == pytest.approx(0.2)
+
+
+@pytest.mark.asyncio
+async def test_a_tree_shows_the_owners_prices_per_setting_and_stays_ranked():
+    """Owner decision 2026-12-10: the 12-06 tree prices (5,655 paved / 900 green), not the
+    stale EUR 500 measure_costs row; no invented m2 conversion; still ranked."""
+    client = _rank_client([
+        {"id": "t", "name": "Street Trees", "slug": "street-trees-large-canopy", "category": "heat_mitigation",
+         "geometry_template": {"per_unit": True, "unit_prices": {"paved": {"capex": 5655, "opex": 50},
+                                                                 "green": {"capex": 900, "opex": 50}}},
+         "bgi_measure_scores": _full_scores(40),
+         "measure_costs": [{"cost_type": "capex", "value_typical": 500, "unit_basis": "per_unit",
+                            "currency": "EUR", "price_year": 2025, "region": "NL"}]},
+    ])
+    result = await catalog_tools.rank_measures(client, "GM0344")
+    tree = result.measures[0]
+    assert tree.cost.comparable is False and tree.cost.price_source == "unit_prices"
+    assert tree.cost.capex_typical is None  # the EUR 500 per_unit row is not shown as the price
+    assert {(p.label, p.capex, p.opex) for p in tree.cost.prices} == {("paved", 5655, 50), ("green", 900, 50)}
+    cost = next(c for c in tree.contributions if c.criterion == "cost")
+    assert cost.imputed and cost.value > 0

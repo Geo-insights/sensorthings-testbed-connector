@@ -93,6 +93,7 @@
                 }
               ],
               "default": null,
+              "description": "Build cost, in unit_basis",
               "title": "Capex Typical"
             },
             "opex_typical": {
@@ -105,7 +106,65 @@
                 }
               ],
               "default": null,
+              "description": "Yearly maintenance cost, in unit_basis",
               "title": "Opex Typical"
+            },
+            "unit_basis": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Of capex_typical and opex_typical: per_m2, per_unit, per_linear_m or lump_sum. Compare costs only between measures with the same unit_basis",
+              "title": "Unit Basis"
+            },
+            "currency": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Currency"
+            },
+            "price_year": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Price Year"
+            },
+            "prices": {
+              "description": "Price per unit and setting, for measures priced that way",
+              "items": {
+                "$ref": "#/$defs/UnitPrice"
+              },
+              "title": "Prices",
+              "type": "array"
+            },
+            "cost_note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cost Note"
             },
             "retention_mm": {
               "anyOf": [
@@ -162,6 +221,56 @@
             "category"
           ],
           "title": "ComparisonEntry",
+          "type": "object"
+        },
+        "UnitPrice": {
+          "properties": {
+            "label": {
+              "description": "The setting the price applies to, e.g. paved or green",
+              "title": "Label",
+              "type": "string"
+            },
+            "capex": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Build cost per unit",
+              "title": "Capex"
+            },
+            "opex": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Yearly maintenance cost per unit",
+              "title": "Opex"
+            },
+            "unit_basis": {
+              "default": "per_unit",
+              "title": "Unit Basis",
+              "type": "string"
+            },
+            "currency": {
+              "default": "EUR",
+              "title": "Currency",
+              "type": "string"
+            }
+          },
+          "required": [
+            "label"
+          ],
+          "title": "UnitPrice",
           "type": "object"
         }
       },
@@ -932,6 +1041,7 @@
             },
             "unit_basis": {
               "default": "per_m2",
+              "description": "per_m2, per_unit, per_linear_m or lump_sum: compare values only within one unit_basis",
               "title": "Unit Basis",
               "type": "string"
             },
@@ -939,6 +1049,32 @@
               "default": "EUR",
               "title": "Currency",
               "type": "string"
+            },
+            "price_year": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The year the price applies to, when known",
+              "title": "Price Year"
+            },
+            "region": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Where the price comes from (NL, US, ...)",
+              "title": "Region"
             },
             "confidence": {
               "anyOf": [
@@ -1159,6 +1295,56 @@
           },
           "title": "SiteRequirements",
           "type": "object"
+        },
+        "UnitPrice": {
+          "properties": {
+            "label": {
+              "description": "The setting the price applies to, e.g. paved or green",
+              "title": "Label",
+              "type": "string"
+            },
+            "capex": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Build cost per unit",
+              "title": "Capex"
+            },
+            "opex": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Yearly maintenance cost per unit",
+              "title": "Opex"
+            },
+            "unit_basis": {
+              "default": "per_unit",
+              "title": "Unit Basis",
+              "type": "string"
+            },
+            "currency": {
+              "default": "EUR",
+              "title": "Currency",
+              "type": "string"
+            }
+          },
+          "required": [
+            "label"
+          ],
+          "title": "UnitPrice",
+          "type": "object"
         }
       },
       "properties": {
@@ -1340,6 +1526,14 @@
             }
           ],
           "default": null
+        },
+        "unit_prices": {
+          "description": "Current price per unit and setting, for measures priced per unit (e.g. a street tree in paving or in green). Where present, use these rather than an older per_unit row in costs",
+          "items": {
+            "$ref": "#/$defs/UnitPrice"
+          },
+          "title": "Unit Prices",
+          "type": "array"
         },
         "evidence_count": {
           "default": 0,
@@ -2194,7 +2388,7 @@
   {
     "name": "rank_measures",
     "title": "Rank BGI Measures for Municipality",
-    "description": "Rank BGI measures for a municipality with policy-weighted scoring.\n\n    Combines goal alignment, cost-effectiveness and maintenance into one score per\n    measure, best first. Run it with different policy profiles to see how priorities\n    change the ranking.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "description": "Rank the BGI catalogue with a policy profile, best first, and explain each score.\n\n    final_score is the weighted sum of heat, flood, drought, biodiversity and cost (per m2),\n    with the weights of the policy profile; each measure lists its contributions, tier,\n    score_range, completeness and cost with its unit. Not place-specific yet: no site or\n    local policy is used, so every municipality gets the same order (see caveats).\n    Measures with too few real scores are listed under insufficient_data. Run it with\n    different policy profiles to see how priorities change the ranking.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2259,10 +2453,311 @@
     },
     "outputSchema": {
       "$defs": {
+        "Contribution": {
+          "properties": {
+            "criterion": {
+              "description": "heat, flood, drought, biodiversity or cost",
+              "title": "Criterion",
+              "type": "string"
+            },
+            "weight": {
+              "title": "Weight",
+              "type": "number"
+            },
+            "value": {
+              "description": "The measure's value for this criterion, 0-100 (higher is better; for cost: cheaper)",
+              "title": "Value",
+              "type": "number"
+            },
+            "imputed": {
+              "description": "True: the measure has no usable value, so a fixed reference value of the methodology is used. Say so when you present this measure",
+              "title": "Imputed",
+              "type": "boolean"
+            },
+            "contribution": {
+              "description": "weight x value; the contributions add up to final_score",
+              "title": "Contribution",
+              "type": "number"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Why the value is imputed, or why it is under review",
+              "title": "Note"
+            },
+            "under_review": {
+              "default": false,
+              "description": "True: the measure's own score is used, but scores of this criterion are under review (see note); say so when you present it",
+              "title": "Under Review",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "criterion",
+            "weight",
+            "value",
+            "imputed",
+            "contribution"
+          ],
+          "title": "Contribution",
+          "type": "object"
+        },
+        "CriterionWeight": {
+          "properties": {
+            "weight": {
+              "description": "Share of final_score, after the goal boost; all weights sum to 1",
+              "title": "Weight",
+              "type": "number"
+            },
+            "profile_weight": {
+              "description": "The raw weight in the policy profile (policy_weights)",
+              "title": "Profile Weight",
+              "type": "number"
+            },
+            "boosted": {
+              "default": false,
+              "description": "True when the goal argument raised this weight 1.5x",
+              "title": "Boosted",
+              "type": "boolean"
+            },
+            "source": {
+              "description": "Where the weight comes from",
+              "title": "Source",
+              "type": "string"
+            }
+          },
+          "required": [
+            "weight",
+            "profile_weight",
+            "source"
+          ],
+          "title": "CriterionWeight",
+          "type": "object"
+        },
+        "InsufficientMeasure": {
+          "properties": {
+            "measure_id": {
+              "title": "Measure Id",
+              "type": "string"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "slug": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Slug"
+            },
+            "goal_completeness": {
+              "description": "Share of the goal weight on real scores (below 0.6)",
+              "title": "Goal Completeness",
+              "type": "number"
+            },
+            "missing": {
+              "description": "Goal criteria without a usable score",
+              "items": {
+                "type": "string"
+              },
+              "title": "Missing",
+              "type": "array"
+            },
+            "reasons": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Reasons",
+              "type": "array"
+            }
+          },
+          "required": [
+            "measure_id",
+            "name",
+            "goal_completeness",
+            "missing",
+            "reasons"
+          ],
+          "title": "InsufficientMeasure",
+          "type": "object"
+        },
+        "RankContext": {
+          "properties": {
+            "municipality_policy": {
+              "const": "not_used",
+              "default": "not_used",
+              "description": "Municipal policy and subsidies are not part of the score",
+              "title": "Municipality Policy",
+              "type": "string"
+            },
+            "site": {
+              "const": "not_evaluated",
+              "default": "not_evaluated",
+              "description": "No site or neighbourhood was checked",
+              "title": "Site",
+              "type": "string"
+            }
+          },
+          "title": "RankContext",
+          "type": "object"
+        },
+        "RankCost": {
+          "properties": {
+            "capex_typical": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Build cost, in unit_basis",
+              "title": "Capex Typical"
+            },
+            "opex_typical": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Yearly maintenance cost, in unit_basis",
+              "title": "Opex Typical"
+            },
+            "unit_basis": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "per_m2, per_unit, per_linear_m or lump_sum",
+              "title": "Unit Basis"
+            },
+            "currency": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Currency"
+            },
+            "price_year": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Price Year"
+            },
+            "region": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Region"
+            },
+            "comparable": {
+              "description": "True when a per-m2 build and maintenance cost exist, so the cost criterion is this measure's own. False: the price is shown but not compared (no m2 conversion is invented)",
+              "title": "Comparable",
+              "type": "boolean"
+            },
+            "ten_year_cost_per_m2": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "capex + 10 x yearly opex, EUR per m2, when comparable",
+              "title": "Ten Year Cost Per M2"
+            },
+            "price_source": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "measure_costs or unit_prices; under_review: the recorded prices disagree, none is shown as the price (see note)",
+              "title": "Price Source"
+            },
+            "prices": {
+              "description": "Price per unit and setting (e.g. paved, green), when the measure has them",
+              "items": {
+                "$ref": "#/$defs/UnitPrice"
+              },
+              "title": "Prices",
+              "type": "array"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Note"
+            }
+          },
+          "required": [
+            "comparable"
+          ],
+          "title": "RankCost",
+          "type": "object"
+        },
         "RankedMeasure": {
           "properties": {
             "rank": {
               "title": "Rank",
+              "type": "integer"
+            },
+            "tier": {
+              "description": "Measures whose score_range overlaps that of the tier's first measure share a tier: present measures within a tier as equally good, not as #1 vs #2",
+              "title": "Tier",
               "type": "integer"
             },
             "measure_id": {
@@ -2302,16 +2797,75 @@
               "type": "string"
             },
             "final_score": {
+              "description": "Sum of the contributions, 0-100",
               "title": "Final Score",
               "type": "number"
             },
-            "goal_score": {
-              "title": "Goal Score",
+            "score_range": {
+              "description": "[low, high]: final_score +/- (5 + 30 x (1 - completeness)), a heuristic band, not a confidence interval",
+              "items": {
+                "type": "number"
+              },
+              "title": "Score Range",
+              "type": "array"
+            },
+            "completeness": {
+              "description": "Share of the weight that rests on the measure's own values (0-1)",
+              "title": "Completeness",
               "type": "number"
             },
-            "cost_score": {
-              "title": "Cost Score",
+            "goal_completeness": {
+              "description": "The same share over the goal criteria only; below 0.6 a measure is listed under insufficient_data instead",
+              "title": "Goal Completeness",
               "type": "number"
+            },
+            "contributions": {
+              "items": {
+                "$ref": "#/$defs/Contribution"
+              },
+              "title": "Contributions",
+              "type": "array"
+            },
+            "weakest_criterion": {
+              "description": "The criterion that costs this measure the most points (largest weight x (100 - value))",
+              "title": "Weakest Criterion",
+              "type": "string"
+            },
+            "cost": {
+              "$ref": "#/$defs/RankCost"
+            },
+            "feasibility": {
+              "const": "not_evaluated",
+              "default": "not_evaluated",
+              "description": "Whether the measure fits a site. not_evaluated: no site was checked (constraints such as monuments, Natura 2000 or cables are not part of this ranking)",
+              "title": "Feasibility",
+              "type": "string"
+            },
+            "scale": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Information only: the scale the measure works at",
+              "title": "Scale"
+            },
+            "urban_form_suitability": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Information only, not used in the score",
+              "title": "Urban Form Suitability"
             },
             "maintenance_level": {
               "anyOf": [
@@ -2325,29 +2879,84 @@
               "default": null,
               "title": "Maintenance Level"
             },
-            "feasibility": {
+            "goal_score": {
+              "description": "Deprecated, will be removed in the next release: the weighted mean of the goal criteria (use contributions)",
+              "title": "Goal Score",
+              "type": "number"
+            },
+            "cost_score": {
+              "description": "Deprecated, will be removed in the next release: the cost criterion's value (use contributions)",
+              "title": "Cost Score",
+              "type": "number"
+            }
+          },
+          "required": [
+            "rank",
+            "tier",
+            "measure_id",
+            "name",
+            "category",
+            "final_score",
+            "score_range",
+            "completeness",
+            "goal_completeness",
+            "contributions",
+            "weakest_criterion",
+            "cost",
+            "goal_score",
+            "cost_score"
+          ],
+          "title": "RankedMeasure",
+          "type": "object"
+        },
+        "UnitPrice": {
+          "properties": {
+            "label": {
+              "description": "The setting the price applies to, e.g. paved or green",
+              "title": "Label",
+              "type": "string"
+            },
+            "capex": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "number"
                 },
                 {
                   "type": "null"
                 }
               ],
               "default": null,
-              "title": "Feasibility"
+              "description": "Build cost per unit",
+              "title": "Capex"
+            },
+            "opex": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Yearly maintenance cost per unit",
+              "title": "Opex"
+            },
+            "unit_basis": {
+              "default": "per_unit",
+              "title": "Unit Basis",
+              "type": "string"
+            },
+            "currency": {
+              "default": "EUR",
+              "title": "Currency",
+              "type": "string"
             }
           },
           "required": [
-            "rank",
-            "measure_id",
-            "name",
-            "category",
-            "final_score",
-            "goal_score",
-            "cost_score"
+            "label"
           ],
-          "title": "RankedMeasure",
+          "title": "UnitPrice",
           "type": "object"
         }
       },
@@ -2383,17 +2992,42 @@
           "title": "Goal Boosted",
           "type": "boolean"
         },
+        "methodology_version": {
+          "description": "The ranking method; scores of different versions do not compare",
+          "title": "Methodology Version",
+          "type": "string"
+        },
+        "weights": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CriterionWeight"
+          },
+          "description": "Weight per criterion",
+          "title": "Weights",
+          "type": "object"
+        },
         "goal_weights": {
           "additionalProperties": {
             "type": "number"
           },
-          "description": "The weight of each goal in goal_score, after the profile and the goal boost; sums to 1",
+          "description": "Deprecated, will be removed in the next release: the same weights as `weights`, as numbers",
           "title": "Goal Weights",
           "type": "object"
         },
+        "context_used": {
+          "$ref": "#/$defs/RankContext",
+          "description": "Which local inputs the ranking used"
+        },
+        "caveats": {
+          "description": "Limits of this ranking: tell the user",
+          "items": {
+            "type": "string"
+          },
+          "title": "Caveats",
+          "type": "array"
+        },
         "scoring": {
           "default": "",
-          "description": "How final_score, goal_score and cost_score are computed",
+          "description": "How final_score is computed",
           "title": "Scoring",
           "type": "string"
         },
@@ -2407,6 +3041,14 @@
         "count": {
           "title": "Count",
           "type": "integer"
+        },
+        "insufficient_data": {
+          "description": "Measures not ranked because too little of their goal weight rests on real scores",
+          "items": {
+            "$ref": "#/$defs/InsufficientMeasure"
+          },
+          "title": "Insufficient Data",
+          "type": "array"
         },
         "last_updated": {
           "anyOf": [
@@ -2425,6 +3067,7 @@
         "gemeente_code",
         "gemeente_name",
         "policy_profile",
+        "methodology_version",
         "measures",
         "count"
       ],

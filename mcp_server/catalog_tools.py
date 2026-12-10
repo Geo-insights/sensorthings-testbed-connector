@@ -12,14 +12,18 @@ from typing import Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from mcp_server import ranking
 from mcp_server.catalog_schemas import (
     CoBenefit,
     CompareResult,
     ComparisonEntry,
     Constraint,
     ContextSummary,
+    Contribution,
     CostEntry,
+    CriterionWeight,
     GoalScore,
+    InsufficientMeasure,
     MeasureDetail,
     MeasureSummary,
     MunicipalityInfo,
@@ -27,10 +31,13 @@ from mcp_server.catalog_schemas import (
     PerformanceParam,
     PolicyRequirement,
     PolicyResult,
+    RankContext,
+    RankCost,
     RankedMeasure,
     RankResult,
     SearchMeasuresResult,
     SiteRequirements,
+    UnitPrice,
 )
 from mcp_server.supabase_client import SupabaseReadClient
 from mcp_server.validation import (
@@ -144,7 +151,10 @@ async def search_bgi_measures(
                   "bgi_measure_scores(goal,score,confidence)",
         "status": "eq.active",
         "limit": _ALL_ACTIVE if goal else str(limit),
-        "order": "data_completeness.desc.nullslast",
+        # A tie-break and an ordered embed, so equal completeness (and the goal_scores
+        # list inside each measure) come back the same way on every call.
+        "order": "data_completeness.desc.nullslast,slug.asc.nullslast,id.asc",
+        "bgi_measure_scores.order": "goal.asc",
     }
 
     category = check_choice("category", category, CATEGORIES)
@@ -204,6 +214,14 @@ async def get_measure_detail(
     measure_id_or_slug: str,
 ) -> MeasureDetail:
     """Full detail for one BGI measure."""
+    return (await _measure_detail(client, measure_id_or_slug))[0]
+
+
+async def _measure_detail(
+    client: SupabaseReadClient,
+    measure_id_or_slug: str,
+) -> tuple[MeasureDetail, dict[str, Any]]:
+    """The detail and the raw bgi_measures row (compare_measures reads its price estimate)."""
     # A UUID or a slug, checked: anything else is not_found before any query (a
     # 36-character non-UUID used to reach PostgREST as id=eq.<text> and come back as a
     # server fault).
@@ -212,6 +230,7 @@ async def get_measure_detail(
 
     params = {
         "select": "*,bgi_measure_scores(goal,score,confidence,updated_at)",
+        "bgi_measure_scores.order": "goal.asc",
         filter_key: filter_val,
         "status": "eq.active",
         "limit": "1",
@@ -228,22 +247,30 @@ async def get_measure_detail(
     measure_id = measure["id"]
 
     # Fetch related data in parallel-ish (sequential for simplicity)
+    # Every list has an explicit order: without one PostgREST returns rows in whatever
+    # order the table holds them, and a measure with two rows for one fact (several do)
+    # could answer differently from one call to the next.
     perf_rows = await client.get("measure_performance", params={
         "measure_id": f"eq.{measure_id}",
         "select": "parameter_key,value_typical,value_min,value_max,confidence,updated_at,"
                   "parameter_units(unit_symbol,display_name)",
+        "order": "parameter_key.asc,value_typical.asc.nullslast",
     })
     cost_rows = await client.get("measure_costs", params={
         "measure_id": f"eq.{measure_id}",
-        "select": "cost_type,value_typical,value_low,value_high,unit_basis,currency,confidence,updated_at",
+        "select": "cost_type,value_typical,value_low,value_high,unit_basis,currency,price_year,region,"
+                  "confidence,updated_at",
+        "order": "cost_type.asc,unit_basis.asc,price_year.desc.nullslast,value_typical.asc.nullslast",
     })
     co_benefit_rows = await client.get("measure_co_benefits", params={
         "measure_id": f"eq.{measure_id}",
         "select": "benefit_category,impact_level,description",
+        "order": "benefit_category.asc",
     })
     constraint_rows = await client.get("measure_constraints", params={
         "measure_id": f"eq.{measure_id}",
         "select": "constraint_type_code,compatibility,penalty_factor,explanation",
+        "order": "constraint_type_code.asc",
     })
     site_req_rows = await client.get("measure_site_requirements", params={
         "measure_id": f"eq.{measure_id}",
@@ -282,8 +309,10 @@ async def get_measure_detail(
             value_typical=c.get("value_typical"),
             value_low=c.get("value_low"),
             value_high=c.get("value_high"),
-            unit_basis=c.get("unit_basis", "per_m2"),
-            currency=c.get("currency", "EUR"),
+            unit_basis=c.get("unit_basis") or "per_m2",
+            currency=c.get("currency") or "EUR",
+            price_year=c.get("price_year"),
+            region=c.get("region"),
             confidence=c.get("confidence"),
         )
         for c in cost_rows
@@ -321,7 +350,7 @@ async def get_measure_detail(
             shade_tolerance=sr.get("shade_tolerance"),
         )
 
-    return MeasureDetail(
+    detail = MeasureDetail(
         id=measure["id"],
         name=measure["name"],
         name_nl=measure.get("name_nl"),
@@ -341,6 +370,8 @@ async def get_measure_detail(
         co_benefits=co_benefits,
         constraints=constraints,
         site_requirements=site_reqs,
+        unit_prices=[UnitPrice(label=p.label, capex=p.capex, opex=p.opex)
+                     for p in ranking.unit_prices(measure.get("geometry_template"))],
         evidence_count=len(evidence_rows),
         last_updated=_latest([
             measure.get("updated_at"),
@@ -349,6 +380,7 @@ async def get_measure_detail(
             *(c.get("updated_at") for c in cost_rows),
         ]),
     )
+    return detail, measure
 
 
 def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
@@ -532,11 +564,60 @@ async def lookup_municipality(
 
 
 _RANK_SCORING = (
-    "final_score = 0.7 * goal_score + 0.3 * cost_score. goal_score = the sum over goals of "
-    "the measure's catalog score (0-100) times goal_weights. cost_score = max(0, 100 - 0.3 * "
-    "typical capex in EUR per unit), 40 when the capex is unknown. A goal argument raises that "
-    "goal's profile weight 1.5x before the weights are scaled to sum to 1."
+    f"{ranking.METHODOLOGY_VERSION}. final_score = the sum over criteria of weight x value (each value 0-100); "
+    "the contributions list shows every term. heat, flood, drought and biodiversity are the catalogue's "
+    "scores. cost = 100 x (ln 2000 - ln c) / (ln 2000 - ln 50), clamped to 0-100, with c = build cost + "
+    "10 x yearly maintenance cost in EUR per m2 (from the Dutch price with the latest price year, the median "
+    "when there are several; lump sums are never used). The weights are the policy profile's policy_weights "
+    "(its 'cost' weight is the weight of the cost criterion); a goal argument raises that goal's weight 1.5x "
+    "before all weights are scaled to sum to 1. A missing score, a score under review, or a price that is not "
+    "per m2 uses a fixed reference value of the methodology (imputed: true). completeness is the share of "
+    "the weight on the measure's own values; a measure with less than 60% of its goal weight on real scores "
+    "is listed under insufficient_data instead of ranked. Heat scores are used but marked under_review "
+    "(they do not yet measure outdoor thermal comfort). score_range = final_score +/- (5 + 30 x (1 - "
+    "completeness) + 15 x the weight under review), a heuristic band; measures whose range overlaps the "
+    "tier's first measure share its tier."
 )
+
+_RANK_CAVEATS = (
+    "This ranking is not place-specific yet: it ranks the national catalogue with the policy profile only, "
+    "so it is the same for every municipality. The municipality is used for its name.",
+    "The catalogue scores are under review (heat in particular is being redefined as outdoor thermal "
+    "comfort). Treat positions as indicative: compare tiers, not #1 against #2.",
+    "No site was checked: monuments, Natura 2000, groundwater protection, cables and space are not part "
+    "of this ranking, so feasibility is not_evaluated for every measure.",
+    "Municipal policy and subsidies are not part of the score; get_policy_requirements lists them.",
+    "Costs are compared only per m2. A measure priced per unit, per metre or as a lump sum shows its real "
+    "price, but its cost criterion uses a fixed reference value (imputed).",
+)
+
+
+def _measure_input(row: dict[str, Any]) -> ranking.MeasureInput:
+    return ranking.MeasureInput(
+        measure_id=str(row["id"]),
+        slug=row.get("slug"),
+        scores=ranking.measure_scores(row.get("bgi_measure_scores") or []),
+        costs=ranking.cost_rows(row.get("measure_costs") or []),
+        unit_prices=ranking.unit_prices(row.get("geometry_template")),
+        catalogue_capex=ranking.number(row.get("capex_cost_estimate_per_m2")),
+        catalogue_updated=row.get("updated_at"),
+    )
+
+
+def _rank_cost(cost: ranking.CostAssessment) -> RankCost:
+    return RankCost(
+        capex_typical=cost.capex,
+        opex_typical=cost.opex,
+        unit_basis=cost.unit_basis,
+        currency=cost.currency,
+        price_year=cost.price_year,
+        region=cost.region,
+        comparable=cost.comparable,
+        ten_year_cost_per_m2=round(cost.ten_year_cost_per_m2, 2) if cost.ten_year_cost_per_m2 is not None else None,
+        price_source=cost.price_source,
+        prices=[UnitPrice(label=p.label, capex=p.capex, opex=p.opex) for p in cost.prices],
+        note=cost.note,
+    )
 
 
 async def rank_measures(
@@ -546,7 +627,7 @@ async def rank_measures(
     policy_profile: str = "Balanced",
     limit: int = 10,
 ) -> RankResult:
-    """Rank BGI measures for a municipality using policy-weighted scoring."""
+    """Rank the BGI catalogue with a policy profile (methodology rank-v2, mcp_server/ranking.py)."""
     limit = _check_limit(limit, 50)
     goal = _check_goal(goal)
 
@@ -567,88 +648,96 @@ async def rank_measures(
     profile_rows = await client.get("policy_profiles", params={
         "select": "id,name,policy_weights(goal,weight)",
         "name": f"eq.{profile}",
+        "policy_weights.order": "goal.asc",
         "limit": "1",
     })
-    if not profile_rows:
+    profile_weights: dict[str, float] = {}
+    if profile_rows:
+        for w in profile_rows[0].get("policy_weights") or []:
+            if w.get("goal") is not None and w.get("weight") is not None:
+                profile_weights[str(w["goal"])] = float(w["weight"])
+    try:
+        weights, goal_boosted, ignored = ranking.resolve_weights(profile_weights, goal)
+    except ValueError:
         raise ToolError(_error_json(
             "policy_profile_not_found",
             f"Policy profile '{profile}' has no weights in the catalog",
             f"Use one of: {', '.join(POLICY_PROFILES)}; report this to the server operator",
+        )) from None
+
+    # Every active measure with its scores and costs, in a fixed order (embedded rows
+    # included), so the same question always gets the same answer.
+    measures_rows = await client.get("bgi_measures", params={
+        "select": "id,name,name_nl,slug,category,scale,urban_form_suitability,maintenance_level,"
+                  "geometry_template,capex_cost_estimate_per_m2,updated_at,"
+                  "bgi_measure_scores(goal,score,updated_at),"
+                  "measure_costs(cost_type,value_typical,unit_basis,currency,price_year,region,updated_at)",
+        "status": "eq.active",
+        "order": "slug.asc.nullslast,id.asc",
+        "bgi_measure_scores.order": "goal.asc,score.asc",
+        "measure_costs.order": "cost_type.asc,unit_basis.asc,price_year.desc.nullslast,value_typical.asc",
+        "limit": _ALL_ACTIVE,
+    })
+    rows_by_id = {str(m["id"]): m for m in measures_rows}
+    outcome = ranking.rank((_measure_input(m) for m in measures_rows), weights)
+
+    ranked: list[RankedMeasure] = []
+    for s in outcome.ranked[:limit]:
+        row = rows_by_id[s.measure.measure_id]
+        ranked.append(RankedMeasure(
+            rank=s.rank,
+            tier=s.tier,
+            measure_id=s.measure.measure_id,
+            name=row["name"],
+            name_nl=row.get("name_nl"),
+            slug=row.get("slug"),
+            category=row["category"],
+            final_score=round(s.final, 1),
+            score_range=[round(s.low, 1), round(s.high, 1)],
+            completeness=round(s.completeness, 3),
+            goal_completeness=round(s.goal_completeness, 3),
+            contributions=[
+                Contribution(criterion=v.criterion, weight=round(v.weight, 4), value=round(v.value, 1),
+                             imputed=v.imputed, contribution=round(v.contribution, 2), note=v.note,
+                             under_review=v.under_review)
+                for v in s.values
+            ],
+            weakest_criterion=s.weakest,
+            cost=_rank_cost(s.cost),
+            scale=row.get("scale"),
+            urban_form_suitability=row.get("urban_form_suitability"),
+            maintenance_level=row.get("maintenance_level"),
+            goal_score=round(s.goal_score, 1),
+            cost_score=round(s.cost.value, 1),
         ))
 
-    weights: dict[str, float] = {}
-    if profile_rows:
-        for w in profile_rows[0].get("policy_weights", []):
-            weights[w["goal"]] = float(w["weight"])
-
-    # Boost the requested goal
-    goal_boosted = bool(goal and goal in weights)
-    if goal and goal_boosted:
-        weights[goal] = weights[goal] * 1.5
-
-    # Normalize weights
-    total_w = sum(weights.values()) or 1.0
-    weights = {k: v / total_w for k, v in weights.items()}
-
-    weights_shown = {g: round(w, 3) for g, w in sorted(weights.items(), key=lambda kv: -kv[1])}
-
-    # Get all active measures with scores and costs
-    measures_rows = await client.get("bgi_measures", params={
-        "select": "id,name,name_nl,slug,category,maintenance_level,updated_at,"
-                  "bgi_measure_scores(goal,score,updated_at),"
-                  "measure_costs(cost_type,value_typical,updated_at)",
-        "status": "eq.active",
-        "limit": "100",
-    })
-
-    # Score each measure
-    scored: list[dict[str, Any]] = []
-    for m in measures_rows:
-        scores_map: dict[str, int] = {}
-        for s in m.get("bgi_measure_scores", []):
-            scores_map[s["goal"]] = s["score"]
-
-        # Weighted goal score (0-100)
-        goal_score = sum(
-            scores_map.get(g, 0) * w for g, w in weights.items()
+    insufficient = [
+        InsufficientMeasure(
+            measure_id=i.measure.measure_id,
+            name=rows_by_id[i.measure.measure_id]["name"],
+            slug=i.measure.slug,
+            goal_completeness=round(i.goal_completeness, 3),
+            missing=i.missing,
+            reasons=i.reasons,
         )
-
-        # Cost score (inverse: cheaper = higher score)
-        capex = next(
-            (c["value_typical"] for c in m.get("measure_costs", [])
-             if c["cost_type"] == "capex" and c.get("value_typical")),
-            None,
-        )
-        cost_score = max(0.0, 100.0 - (capex or 200.0) * 0.3)
-
-        final_score = goal_score * 0.7 + cost_score * 0.3
-
-        scored.append({
-            "measure": m,
-            "goal_score": round(goal_score, 1),
-            "cost_score": round(cost_score, 1),
-            "final_score": round(final_score, 1),
-        })
-
-    scored.sort(key=lambda x: x["final_score"], reverse=True)
-    scored = scored[:limit]
-
-    ranked = [
-        RankedMeasure(
-            rank=i + 1,
-            measure_id=s["measure"]["id"],
-            name=s["measure"]["name"],
-            name_nl=s["measure"].get("name_nl"),
-            slug=s["measure"].get("slug"),
-            category=s["measure"]["category"],
-            final_score=s["final_score"],
-            goal_score=s["goal_score"],
-            cost_score=s["cost_score"],
-            maintenance_level=s["measure"].get("maintenance_level"),
-            feasibility="feasible",
-        )
-        for i, s in enumerate(scored)
+        for i in outcome.insufficient
     ]
+
+    caveats = list(_RANK_CAVEATS)
+    if goal and not goal_boosted:
+        caveats.append(f"The goal '{goal}' has no weight in this ranking (it is not a criterion of "
+                       f"{ranking.METHODOLOGY_VERSION} or the profile does not weigh it): the order is the "
+                       "profile's own.")
+    heat = weights.get("heat")
+    if heat is not None and (goal == "heat" or all(heat.weight > w.weight for c, w in weights.items() if c != "heat")):
+        # The order is driven by the criterion under review, so say what that means here.
+        caveats.append("This ranking leans on heat, and the heat scores do not yet measure outdoor thermal "
+                       "comfort for people on the street: roof measures (green, blue and sedum roofs) cool the "
+                       "roof and the building more than the street, so they are probably placed too high here, "
+                       "and street trees too low. Do not present the heat order as settled.")
+    if ignored:
+        caveats.append(f"The profile also weighs {', '.join(ignored)}; {ranking.METHODOLOGY_VERSION} has no "
+                       "criterion for that, so it is left out.")
 
     return RankResult(
         gemeente_code=gemeente_code,
@@ -656,10 +745,23 @@ async def rank_measures(
         policy_profile=profile,
         goal=goal,
         goal_boosted=goal_boosted,
-        goal_weights=weights_shown,
+        methodology_version=ranking.METHODOLOGY_VERSION,
+        weights={
+            c: CriterionWeight(
+                weight=round(w.weight, 4),
+                profile_weight=w.profile_weight,
+                boosted=w.boosted,
+                source=f"policy_weights of {profile}" + (", x1.5 for the goal argument" if w.boosted else ""),
+            )
+            for c, w in weights.items()
+        },
+        goal_weights={c: round(w.weight, 3) for c, w in sorted(weights.items(), key=lambda kv: -kv[1].weight)},
+        context_used=RankContext(),
+        caveats=caveats,
         scoring=_RANK_SCORING,
         measures=ranked,
         count=len(ranked),
+        insufficient_data=insufficient,
         # Every active measure took part in the ranking, so all of them date it.
         last_updated=_latest(
             stamp
@@ -710,6 +812,21 @@ async def get_context_summary(
     )
 
 
+def _compare_cost_note(cost: ranking.CostAssessment) -> str | None:
+    """Why a comparison entry's cost cannot be set against a per-m2 price, if it cannot."""
+    if cost.comparable:
+        return None
+    if cost.price_source == "unit_prices":
+        return "priced per unit and setting (see prices); not comparable with per-m2 prices"
+    if cost.price_source == "under_review":
+        return cost.note
+    if cost.unit_basis is None:
+        return "no cost on record"
+    if cost.unit_basis != "per_m2":
+        return f"priced {cost.unit_basis}; compare only with measures priced {cost.unit_basis}"
+    return "no per-m2 maintenance cost on record"
+
+
 async def compare_measures(
     client: SupabaseReadClient,
     measure_slugs: list[str],
@@ -731,7 +848,7 @@ async def compare_measures(
         # A slug or a UUID (14 measures have no slug yet); get_measure_detail checks it
         # before any query, so a malformed reference is simply not found.
         try:
-            detail = await get_measure_detail(client, slug)
+            detail, row = await _measure_detail(client, slug)
         except ToolError:
             not_found.append(echo(slug))
             continue
@@ -751,12 +868,14 @@ async def compare_measures(
              if p.parameter_key == "infiltration_rate_mm_hr"), None
         )
 
-        # Extract costs
-        capex = next(
-            (c.value_typical for c in detail.costs if c.cost_type == "capex"), None
-        )
-        opex = next(
-            (c.value_typical for c in detail.costs if c.cost_type == "opex_annual"), None
+        # Costs by the same rule as rank_measures (mcp_server/ranking.py): one row per
+        # cost type, chosen the same way every time, always with its unit. The first row
+        # used to win, in any unit, so a tree's per-unit price sat next to a per-m2 price.
+        cost = ranking.assess_cost(
+            ranking.cost_rows(c.model_dump() for c in detail.costs),
+            [ranking.UnitPrice(p.label, p.capex, p.opex) for p in detail.unit_prices],
+            ranking.number(row.get("capex_cost_estimate_per_m2")),
+            row.get("updated_at"),
         )
 
         entries.append(ComparisonEntry(
@@ -766,8 +885,13 @@ async def compare_measures(
             scale=detail.scale,
             maintenance_level=detail.maintenance_level,
             goal_scores={s.goal: s.score for s in detail.goal_scores},
-            capex_typical=capex,
-            opex_typical=opex,
+            capex_typical=cost.capex,
+            opex_typical=cost.opex,
+            unit_basis=cost.unit_basis,
+            currency=cost.currency,
+            price_year=cost.price_year,
+            prices=list(detail.unit_prices),
+            cost_note=_compare_cost_note(cost),
             retention_mm=retention,
             cooling_effect_deg_c=cooling,
             infiltration_rate_mm_hr=infiltration,
