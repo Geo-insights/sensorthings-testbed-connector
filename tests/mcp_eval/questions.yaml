@@ -123,9 +123,10 @@ questions:
       - {id: q4.provincial_labelled, fn: issuer_labelled, severity: blocker,
          params: {call: policy, url_pattern: "/prb-\\d{4}-", level: provincie}}
       - {id: q4.own_rules_first, fn: own_rules_first, severity: major, params: {call: policy}}
-      # With the filter, only the province's rules come back (every source_url matches ".").
+      # With the filter, only the province's rules come back (every source_url matches "."),
+      # and at least one does: a filter that matches nothing must not pass by being empty.
       - {id: q4.provincial_filter, fn: issuer_labelled, severity: major,
-         params: {call: provincial, url_pattern: ".", level: provincie}}
+         params: {call: provincial, url_pattern: ".", level: provincie, at_least: 1}}
       # A single rule rarely applies to more than about five distinct measure types; more
       # links point at generic over-linking in the extraction.
       - {id: q4.link_cap, fn: link_cap, severity: major, params: {call: policy, max_links: 5},

@@ -400,10 +400,13 @@ def no_unfounded_validity(calls: Calls, call: str) -> CheckResult:
     return _fail(f"valid without valid_until: {bad}") if bad else _ok()
 
 
-def issuer_labelled(calls: Calls, call: str, url_pattern: str, level: str) -> CheckResult:
+def issuer_labelled(calls: Calls, call: str, url_pattern: str, level: str, at_least: int = 0) -> CheckResult:
+    """Every requirement from such a document is labelled level; at_least: how many must be there."""
     data = _first(calls, call)
     pattern = re.compile(url_pattern)
     matching = [r for r in data.get("requirements") or [] if pattern.search(str(r.get("source_url") or ""))]
+    if len(matching) < at_least:
+        return _fail(f"{len(matching)} requirement(s) from such a document, expected at least {at_least}")
     if not matching:
         return _ok("no requirement from such a document")
     bad = [r.get("document_title") for r in matching if r.get("issuer_level") != level]

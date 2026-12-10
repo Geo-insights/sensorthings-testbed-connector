@@ -90,3 +90,17 @@ def test_questions_file_is_well_formed() -> None:
                 assert "source to be agreed" in check["anchor"], check["id"]
                 for reason in (check.get("known_bad") or {}).values():
                     assert reason == check["anchor"], check["id"]
+
+
+def test_the_fake_applies_the_issuer_filter_the_server_sends() -> None:
+    """The province's rules pass the server's PostgREST filter; the municipality's do not.
+
+    Without this, q4.provincial_filter would pass on the server's own post-filter even if the
+    PostgREST filter it sends matched nothing (or everything) on production.
+    """
+    handle = eval_fakes.supabase_handler(eval_fakes.EvalData())
+    tree = "(document_identifier.like.prb-*,source_url.like.*/prb-*)"
+    request = httpx.Request("GET", "http://supabase.test/rest/v1/measure_policy_context",
+                            params={"gemeente_code": "eq.GM0344", "or": tree})
+    docs = {r["document_identifier"] for r in handle(request).json()}
+    assert docs == {"prb-2025-19188"}

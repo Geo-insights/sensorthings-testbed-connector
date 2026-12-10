@@ -187,6 +187,7 @@ def test_policy_checks():
     assert not C.issuer_labelled(_calls(p={"requirements": [prb]}), "p", r"/prb-\d{4}-", "provincie").passed
     assert C.issuer_labelled(_calls(p={"requirements": [{**prb, "issuer_level": "provincie"}]}), "p",
                              r"/prb-\d{4}-", "provincie").passed
+    assert not C.issuer_labelled(_calls(p={"requirements": []}), "p", ".", "provincie", at_least=1).passed
     wide = _req(measure_names=[str(i) for i in range(6)])
     assert not C.link_cap(_calls(p={"requirements": [wide]}), "p", 5).passed
     assert C.link_cap(calls, "p", 5).passed

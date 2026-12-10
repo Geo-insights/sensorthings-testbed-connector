@@ -27,7 +27,7 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -278,6 +278,28 @@ def _eq(params: dict[str, str], key: str) -> str | None:
     return v[3:] if v and v.startswith("eq.") else None
 
 
+# bgi_catalog.mcp_site_context_layers() as platform migration 071 whitelists them: no
+# heritage layer (prod has no national layer of protected townscapes).
+SITE_LAYERS = [
+    {"constraint_code": "groundwater_protection", "constraint_label": "Groundwater protection area",
+     "layer_coverage": "national", "source": "INSPIRE / Provincies (GWBG)",
+     "share_computed_at": "2026-12-10T12:00:00+00:00"},
+    {"constraint_code": "natura2000", "constraint_label": "Natura 2000 area", "layer_coverage": "national",
+     "source": "PDOK (natura2000)", "share_computed_at": "2026-12-10T12:00:00+00:00"},
+]
+
+
+def _postgrest_or(tree: str, row: Mapping[str, Any]) -> bool:
+    """PostgREST's or=(col.like.pattern,...) for the like clauses the server sends (* is the wildcard)."""
+    for clause in tree.strip("()").split(","):
+        column, op, pattern = clause.split(".", 2)
+        if op != "like":
+            raise AssertionError(f"the eval fake does not know the operator in {clause!r}")
+        if re.fullmatch(".*".join(map(re.escape, pattern.split("*"))), str(row.get(column) or ""), re.S):
+            return True
+    return False
+
+
 def _keyword(params: dict[str, str]) -> str | None:
     tree = params.get("or")
     m = re.search(r'ilike\."\*(.*?)\*"', tree or "")
@@ -308,9 +330,17 @@ def supabase_handler(data: EvalData) -> Callable[[httpx.Request], httpx.Response
                 best = min(BUURTEN, key=lambda b: _km(lat, lon, b[0], b[1]))
                 found = _km(lat, lon, best[0], best[1]) <= 2.0
                 return httpx.Response(200, json=[{**best[2], "match": "contains"}] if found else [])
+            if fn == "mcp_site_context_layers":
+                return httpx.Response(200, json=SITE_LAYERS)
             if fn == "mcp_site_context":
                 if args.get("p_buurt_code"):
+                    # As 071 raises them: 22023 (HTTP 400) for a code it does not accept, P0002
+                    # (HTTP 500) for a well-formed code that does not exist.
+                    if not re.fullmatch(r"BU[0-9]{8}", str(args["p_buurt_code"])):
+                        return httpx.Response(400, json={"code": "22023", "message": "not a CBS buurt code"})
                     match = [b[2] for b in BUURTEN if b[2]["buurt_code"] == args["p_buurt_code"]]
+                    if not match:
+                        return httpx.Response(500, json={"code": "P0002", "message": "buurt_code does not exist"})
                 else:
                     lat, lon = float(args["p_lat"]), float(args["p_lon"])
                     best = min(BUURTEN, key=lambda b: _km(lat, lon, b[0], b[1]))
@@ -379,6 +409,10 @@ def supabase_handler(data: EvalData) -> Callable[[httpx.Request], httpx.Response
                 rows = [r for r in rows if needle in r["gemeente_name"].casefold()]
             if (slug_filter := _eq(params, "bgi_measures.slug")) is not None:
                 rows = [r for r in rows if r["slug"] == slug_filter]
+            # The issuer filter the server sends, applied as PostgREST would, so a filter that
+            # matches nothing shows up instead of being hidden by the server's own post-filter.
+            if (tree := params.get("or")) is not None:
+                rows = [r for r in rows if _postgrest_or(tree, r)]
             names = {m["slug"]: m["name"] for m in data.measures}
             out = [{**{k: v for k, v in r.items() if k != "slug"},
                     "bgi_measures": {"name": names[r["slug"]], "slug": r["slug"]}} for r in rows]
