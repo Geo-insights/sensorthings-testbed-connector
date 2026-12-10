@@ -407,3 +407,130 @@ def test_rows_from_postgrest_are_read_defensively():
     assert R.unit_prices(None) == [] and R.unit_prices({"per_unit": True}) == []
     assert R.measure_scores([{"goal": "heat", "score": 40}, {"goal": "heat", "score": 30}, {"goal": None}]) == \
         {"heat": 30.0}
+
+
+def test_an_unranked_measure_gets_one_short_reason():
+    """2026-12-10: a limit=3 answer carried ~14 unranked measures with four long sentences each."""
+    gap = R.score_measure(_measure("riparian", {"biodiversity": 57}), _weights("Biodiversity-first"))
+    assert isinstance(gap, R.Insufficient)
+    assert gap.short_reason == "no score for heat, flood, drought (43% of the goal weight has real scores)"
+    roof = R.score_measure(_measure("rooftop-agriculture", {"heat": 52, "flood": 40, "biodiversity": 30}),
+                           _weights())
+    assert isinstance(roof, R.Insufficient)
+    assert roof.short_reason.startswith("no score for drought; score under review for heat, flood, biodiversity")
+    assert all(len(R.score_measure(m, _weights(p)).short_reason) < 200  # type: ignore[union-attr]
+               for m in _catalog() for p in PROFILES
+               if isinstance(R.score_measure(m, _weights(p)), R.Insufficient))
+
+
+# -- Site context (information only) -------------------------------------------------
+
+
+def _site_row(code: str | None = None, **extra: object) -> dict:
+    return {"buurt_code": "BU03440123", "buurt_name": "Lombok-West", "gemeente_code": "GM0344",
+            "gemeente_name": "Utrecht", "address_density": 4517.0, "address_density_pct": 96.6,
+            "constraint_code": code, "constraint_label": None, "at_point": None, "buurt_share": None,
+            "layer_coverage": None, "source": None, **extra}
+
+
+def _layers(site: R.Site) -> dict[str, str]:
+    return {f.code: f.status for f in site.layers}
+
+
+def test_a_point_applies_only_where_it_lies_in_the_area():
+    site = R.parse_site([
+        _site_row(),
+        _site_row("natura2000", at_point=True, buurt_share=0.4, layer_coverage="national", source="RVO / PDOK"),
+        _site_row("groundwater_protection", at_point=False, buurt_share=0.2, layer_coverage="national"),
+    ], "point")
+    assert (site.buurt_code, site.gemeente_code, site.address_density_pct) == ("BU03440123", "GM0344", 96.6)
+    # The townscape layer has no row: it covers part of the country, so absence says nothing.
+    assert _layers(site) == {"natura2000": "applies", "groundwater_protection": "nearby",
+                             "monument_zone": "not_evaluated"}
+    assert [f.code for f in site.applying] == ["natura2000"]
+    assert not site.all_clear
+
+
+def test_a_buurt_applies_wherever_part_of_it_lies_in_the_area():
+    site = R.parse_site([_site_row(), _site_row("groundwater_protection", buurt_share=0.05)], "buurt")
+    assert _layers(site)["groundwater_protection"] == "applies"
+    assert site.applying[0].buurt_share == 0.05
+
+
+def test_nothing_found_on_national_layers_is_not_found_and_only_then_clear(monkeypatch: pytest.MonkeyPatch):
+    site = R.parse_site([_site_row()], "point")
+    assert _layers(site) == {"natura2000": "not_found", "groundwater_protection": "not_found",
+                             "monument_zone": "not_evaluated"}
+    assert R.feasibility(site, {}) == ("not_evaluated", [])
+    national = tuple(layer for layer in R.SITE_LAYERS if layer.coverage == "national")
+    monkeypatch.setattr(R, "SITE_LAYERS", national)
+    assert R.feasibility(R.parse_site([_site_row()], "point"), {}) == ("no_known_constraint", [])
+
+
+def test_the_narrower_coverage_of_two_sources_wins():
+    site = R.parse_site([_site_row("natura2000", at_point=False, layer_coverage="national"),
+                         _site_row("natura2000", at_point=False, layer_coverage="partial")], "point")
+    assert _layers(site)["natura2000"] == "not_evaluated"
+
+
+def test_the_heritage_layer_maps_to_the_catalogue_code_and_junk_codes_are_ignored():
+    site = R.parse_site([_site_row("protected_townscape", at_point=True, constraint_label="Beschermd stadsgezicht"),
+                         _site_row("Natura 2000; DROP", at_point=True)], "point")
+    assert [f.code for f in site.applying] == ["monument_zone"]
+    assert site.applying[0].label == "Beschermd stadsgezicht"
+    assert len(site.layers) == len(R.SITE_LAYERS)
+
+
+def test_an_applying_constraint_needs_a_permit_whatever_the_catalogue_rule():
+    """Owner decision 2026-12-10: shown as permit_or_assessment_needed, never as a block."""
+    site = R.parse_site([_site_row(), _site_row("monument_zone", at_point=True, layer_coverage="partial")], "point")
+    feasible, constraints = R.feasibility(site, {"monument_zone": ("incompatible", "Heritage protection zone")})
+    assert feasible == "permit_or_assessment_needed"
+    assert [(c.finding.code, c.compatibility, c.explanation) for c in constraints] == \
+        [("monument_zone", "incompatible", "Heritage protection zone")]
+    without_rule = R.feasibility(site, {})
+    assert without_rule[0] == "permit_or_assessment_needed" and without_rule[1][0].compatibility is None
+
+
+def test_a_site_never_changes_a_score():
+    """Nothing in the site section feeds score_measure: the same measure scores the same."""
+    import inspect
+
+    assert "site" not in inspect.signature(R.score_measure).parameters
+    assert "site" not in inspect.signature(R.rank).parameters
+
+
+@pytest.mark.parametrize(("density", "cls"), [(7013, 1), (2500, 1), (2499, 2), (1500, 2), (1000, 3), (999, 4),
+                                              (500, 4), (499, 5), (0, 5)])
+def test_urbanity_follows_the_cbs_address_density_classes(density: float, cls: int):
+    assert R.urbanity(density)[0] == cls  # type: ignore[index]
+
+
+def test_urbanity_needs_a_density():
+    assert R.urbanity(None) is None and R.urbanity(-1) is None
+
+
+@pytest.mark.parametrize(("tags", "density", "fit"), [
+    ("{urban,inner_city}", 4517, "fits"),
+    ("{suburban,rural}", 4517, "unlikely_fit"),
+    ("{suburban,rural}", 700, "fits"),
+    ("{urban,inner_city}", 300, "unlikely_fit"),
+    ("{suburban,park,new_development}", 1200, "fits"),
+    ("{industrial,commercial}", 4517, "unknown"),  # land use, not density
+    ("flat_roof", 4517, "unknown"),  # a site type says nothing about the buurt
+    (None, 4517, "unknown"),
+    ("{urban}", None, "unknown"),
+    (["urban", "suburban"], 1200, "fits"),
+])
+def test_urban_form_fit_is_a_labelled_heuristic(tags: object, density: float | None, fit: str):
+    got, reason = R.urban_form_fit(tags, "street", density)
+    assert got == fit
+    assert reason
+
+
+def test_the_reason_names_the_tags_and_the_density():
+    fit, reason = R.urban_form_fit("{suburban,rural}", "street", 4517)
+    assert fit == "unlikely_fit"
+    assert "suburban, rural" in reason and "CBS class 1" in reason and "4,517" in reason
+    # Every tag is named, also the ones that say nothing about density.
+    assert "suburban, park, new_development" in R.urban_form_fit("{suburban,park,new_development}", "site", 4517)[1]

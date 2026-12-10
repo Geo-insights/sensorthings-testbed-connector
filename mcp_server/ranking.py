@@ -25,6 +25,7 @@ measure's score depend on the others.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from statistics import median
@@ -371,6 +372,21 @@ class Insufficient:
     missing: list[str]
     reasons: list[str]
 
+    @property
+    def short_reason(self) -> str:
+        """One line for the answer: which goal scores are missing and which are under review.
+
+        The full notes (``reasons``) are four long sentences per measure; a client asking
+        for three measures got fourteen of these, so the answer carries only this line."""
+        no_score = [c for c in self.missing if (self.measure.slug or "", c) not in UNVERIFIABLE_SCORES]
+        review = [c for c in self.missing if (self.measure.slug or "", c) in UNVERIFIABLE_SCORES]
+        parts = []
+        if no_score:
+            parts.append("no score for " + ", ".join(no_score))
+        if review:
+            parts.append("score under review for " + ", ".join(review))
+        return f"{'; '.join(parts)} ({self.goal_completeness:.0%} of the goal weight has real scores)"
+
 
 @dataclass
 class RankOutcome:
@@ -451,6 +467,223 @@ def rank(measures: Iterable[MeasureInput], weights: Mapping[str, Weight]) -> Ran
             anchor_low = scored.low
         scored.tier = tier
     return outcome
+
+
+# -- Site context: information only ---------------------------------------------------
+#
+# Owner decision 2026-12-10: a constraint at the site (Natura 2000, a groundwater protection
+# area, a protected townscape) is shown as "permit or assessment needed" and never blocks a
+# measure or lowers its score, until each catalogue rule has been reviewed. The catalogue's
+# rules say "incompatible" for street trees in any monument zone, which would drop trees from
+# most city centres. Urban-form fit is shown the same way: as information, not as a screen.
+# Nothing in this section feeds score_measure, so a site can never change the order.
+
+SITE_LIST_VERSION = "owner-decision-2026-12-10"
+
+
+@dataclass(frozen=True)
+class SiteLayer:
+    code: str  # measure_constraints.constraint_type_code of the catalogue
+    label: str
+    coverage: str  # "national" or "partial": the default when the site function gives none
+
+
+# The layers bgi_catalog.mcp_site_context checks (national open data only; never a layer
+# derived from a customer's project area). The function reports coverage only on rows of
+# layers that apply, so a layer it returns nothing for takes the coverage below. Checked on
+# production 2026-12-10: the natura2000 and groundwater_protection polygons reach all 12
+# provinces; the protected-townscape layer (RCE beschermde stads- en dorpsgezichten) holds 7
+# polygons, so absence from it says nothing about most of the country.
+SITE_LAYERS: tuple[SiteLayer, ...] = (
+    SiteLayer("natura2000", "Natura 2000 area", "national"),
+    SiteLayer("groundwater_protection", "groundwater protection area", "national"),
+    SiteLayer("monument_zone", "protected townscape (RCE beschermd stads- of dorpsgezicht)", "partial"),
+)
+# Names the site function may use for the heritage layer, mapped to the catalogue's code.
+SITE_CODE_ALIASES: dict[str, str] = {"protected_townscape": "monument_zone", "heritage": "monument_zone"}
+_SITE_CODE_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+
+
+@dataclass(frozen=True)
+class SiteFinding:
+    """What one layer says about the site."""
+
+    code: str  # the catalogue's constraint code
+    label: str
+    coverage: str
+    status: str  # applies | nearby | not_found | not_evaluated
+    at_point: bool | None = None
+    buurt_share: float | None = None
+    source: str | None = None
+
+
+@dataclass(frozen=True)
+class Site:
+    mode: str  # "point" or "buurt"
+    buurt_code: str | None
+    buurt_name: str | None
+    gemeente_code: str | None
+    gemeente_name: str | None
+    address_density: float | None
+    address_density_pct: float | None
+    layers: tuple[SiteFinding, ...]
+
+    @property
+    def applying(self) -> list[SiteFinding]:
+        return [f for f in self.layers if f.status == "applies"]
+
+    @property
+    def all_clear(self) -> bool:
+        """No layer applies and every layer reaches the whole country, so 'none found' means something."""
+        return all(f.status == "not_found" for f in self.layers)
+
+
+def site_code(raw: Any) -> str | None:
+    """The catalogue code for a constraint code from the site function, or None if it is not a code."""
+    if not isinstance(raw, str) or not _SITE_CODE_RE.match(raw):
+        return None
+    return SITE_CODE_ALIASES.get(raw, raw)
+
+
+def _status(applies: bool, nearby: bool, coverage: str) -> str:
+    if applies:
+        return "applies"
+    if nearby:
+        return "nearby"
+    return "not_found" if coverage == "national" else "not_evaluated"
+
+
+def parse_site(rows: Iterable[Mapping[str, Any]], mode: str) -> Site:
+    """The rows of bgi_catalog.mcp_site_context as one Site.
+
+    A layer applies at a point when the point lies in it (at_point), and for a buurt when
+    any share of the buurt lies in it. For a point, a layer that covers part of the point's
+    buurt but not the point is "nearby": shown, but it does not apply to the measure.
+    """
+    rows = list(rows)
+    head = next((r for r in rows if r.get("buurt_code")), rows[0] if rows else {})
+    defaults = {layer.code: layer for layer in SITE_LAYERS}
+    merged: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        code = site_code(r.get("constraint_code"))
+        if code is None:
+            continue
+        entry = merged.setdefault(code, {"at_point": None, "share": None, "label": None, "coverage": None,
+                                         "sources": set()})
+        if r.get("at_point") is not None:
+            entry["at_point"] = bool(r["at_point"]) or bool(entry["at_point"])
+        share = number(r.get("buurt_share"))
+        if share is not None:
+            entry["share"] = max(share, entry["share"] or 0.0)
+        entry["label"] = entry["label"] or r.get("constraint_label")
+        if r.get("layer_coverage") in ("national", "partial"):
+            # Two sources for one layer: the narrower coverage wins, so "clear" is never overclaimed.
+            entry["coverage"] = "partial" if "partial" in (entry["coverage"], r["layer_coverage"]) else "national"
+        if r.get("source"):
+            entry["sources"].add(str(r["source"]))
+
+    findings: list[SiteFinding] = []
+    for code in [layer.code for layer in SITE_LAYERS] + sorted(c for c in merged if c not in defaults):
+        layer = defaults.get(code)
+        found = merged.get(code)
+        # An unknown layer is taken as partial: nothing is claimed about where it does not reach.
+        coverage = (found or {}).get("coverage") or (layer.coverage if layer else "partial")
+        label = (found or {}).get("label") or (layer.label if layer else code)
+        if found is None:
+            findings.append(SiteFinding(code, label, coverage, _status(False, False, coverage)))
+            continue
+        share = found["share"]
+        if mode == "point":
+            applies, nearby = bool(found["at_point"]), bool(share and share > 0)
+        else:
+            applies, nearby = bool((share and share > 0) or found["at_point"]), False
+        findings.append(SiteFinding(code, label, coverage, _status(applies, nearby, coverage),
+                                    found["at_point"], round(share, 3) if share is not None else None,
+                                    ", ".join(sorted(found["sources"])) or None))
+    return Site(mode, head.get("buurt_code"), head.get("buurt_name"), head.get("gemeente_code"),
+                head.get("gemeente_name"), number(head.get("address_density")),
+                number(head.get("address_density_pct")), tuple(findings))
+
+
+@dataclass(frozen=True)
+class MeasureConstraint:
+    """An applying site layer with the catalogue's rule for one measure (None: no rule)."""
+
+    finding: SiteFinding
+    compatibility: str | None
+    explanation: str | None
+
+
+def feasibility(site: Site, rules: Mapping[str, tuple[str | None, str | None]]
+                ) -> tuple[str, list[MeasureConstraint]]:
+    """(feasibility, applying constraints) of one measure at the site. Never a score.
+
+    rules: the measure's measure_constraints rows, constraint code -> (compatibility,
+    explanation). Every applying layer is listed, with the catalogue's rule when it has one:
+    a protected area means a permit or an assessment is needed whatever the rule says.
+    """
+    applying = [MeasureConstraint(f, *rules.get(f.code, (None, None))) for f in site.applying]
+    if applying:
+        return "permit_or_assessment_needed", applying
+    return ("no_known_constraint" if site.all_clear else "not_evaluated"), []
+
+
+# Urban-form fit. CBS classifies a buurt's urbanity by its address density
+# (omgevingsadressendichtheid, addresses per km2; geo_context.buurt_indicators.address_density):
+# 1 >= 2500, 2 1500-2500, 3 1000-1500, 4 500-1000, 5 < 500.
+URBANITY_CLASSES: tuple[tuple[float, int, str], ...] = (
+    (2500, 1, "very strongly urban"), (1500, 2, "strongly urban"), (1000, 3, "moderately urban"),
+    (500, 4, "hardly urban"), (0, 5, "not urban"),
+)
+# Which CBS classes each density tag of bgi_measures.urban_form_suitability stands for. A
+# heuristic of this methodology (to be reviewed with the catalogue), used for information
+# only. Other tags (industrial, park, new_development, ...) describe land use, not density,
+# and a single site type (flat_roof, street_verge) says nothing about the buurt: no verdict.
+URBAN_FORM_CLASSES: dict[str, frozenset[int]] = {
+    "inner_city": frozenset({1, 2}),
+    "urban": frozenset({1, 2, 3}),
+    "suburban": frozenset({2, 3, 4}),
+    "rural": frozenset({4, 5}),
+}
+
+
+def urbanity(address_density: float | None) -> tuple[int, str] | None:
+    if address_density is None or address_density < 0:
+        return None
+    for floor, cls, label in URBANITY_CLASSES:
+        if address_density >= floor:
+            return cls, label
+    return None
+
+
+def urban_form_tags(value: Any) -> list[str]:
+    """urban_form_suitability as a list: a Postgres array literal ("{urban,suburban}"), a list or one word."""
+    if value is None:
+        return []
+    if isinstance(value, list | tuple):
+        items = [str(v) for v in value]
+    else:
+        items = str(value).strip().strip("{}").split(",")
+    return [t.strip().strip('"') for t in items if t.strip().strip('"')]
+
+
+def urban_form_fit(suitability: Any, scale: str | None, address_density: float | None) -> tuple[str, str]:
+    """("fits" | "unlikely_fit" | "unknown", reason). Information only, never a screen."""
+    cls = urbanity(address_density)
+    if cls is None:
+        return "unknown", "no address density on record for this buurt"
+    density = f"the buurt is {cls[1]} (CBS class {cls[0]}, {address_density:,.0f} addresses per km2)"
+    tags = urban_form_tags(suitability)
+    graded = [t for t in tags if t in URBAN_FORM_CLASSES]
+    if not graded:
+        if tags:
+            return "unknown", f"the catalogue gives {', '.join(tags)}, which says nothing about density; {density}"
+        scale_note = f" (scale: {scale})" if scale else ""
+        return "unknown", f"the catalogue gives no urban form for this measure{scale_note}; {density}"
+    suited = f"the catalogue gives {', '.join(tags)}; {density}"
+    if any(cls[0] in URBAN_FORM_CLASSES[t] for t in graded):
+        return "fits", suited
+    return "unlikely_fit", suited
 
 
 # -- Reading PostgREST rows ------------------------------------------------------------
