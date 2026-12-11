@@ -148,9 +148,9 @@ class PolicyRequirement(BaseModel):
     issuer_level: IssuerLevel = Field(
         default="unknown",
         description=(
-            "Who issued the document, from its official publication type: gemeente (gmb-, the "
-            "municipality's own rule), provincie (prb-), waterschap (wsb-), rijk (stcrt-); unknown when "
-            "the document identifier and URL do not say. Present rules of other authorities as such, "
+            "Who issued the document: the catalogue's own issuer_level, else its official publication "
+            "type: gemeente (gmb-, the municipality's own rule), provincie (prb-), waterschap (wsb-), "
+            "rijk (stcrt-); unknown when neither says. Present rules of other authorities as such, "
             "not as the municipality's own"
         ),
     )

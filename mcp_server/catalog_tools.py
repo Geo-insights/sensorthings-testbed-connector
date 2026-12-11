@@ -8,7 +8,7 @@ from __future__ import annotations
 import datetime
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any, Literal, cast
 
 import httpx
@@ -410,6 +410,17 @@ def issuer_level(document_identifier: Any, source_url: Any) -> IssuerLevel:
     return "unknown"
 
 
+def row_issuer_level(row: Mapping[str, Any]) -> IssuerLevel:
+    """A policy row's issuer: its own issuer_level column when that holds a known level
+    (measure_miner#36 set it from the document identifier on 2026-12-11), else issuer_level()
+    on the identifier and URL, for rows without the column or with it empty."""
+    stored = row.get("issuer_level")
+    # "unknown" in the column says no more than an empty column: the identifier and URL decide.
+    if isinstance(stored, str) and stored in ISSUER_LEVELS and stored != "unknown":
+        return cast("IssuerLevel", stored)
+    return issuer_level(row.get("document_identifier"), row.get("source_url"))
+
+
 def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
     if not valid_until:
         return "unknown"
@@ -493,9 +504,11 @@ async def get_policy_requirements(
     prefix = next((p for p, lvl in _ISSUER_BY_PREFIX.items() if lvl == level), None)
     if prefix is not None:
         # Narrow the read to that issuer's documents, so the row cap is spent on them (Eindhoven
-        # has 4,000+ rows); the exact test is issuer_level() below. "unknown" has no prefix to
-        # filter on and is filtered after the read.
-        params["or"] = f"(document_identifier.like.{prefix}-*,source_url.like.*/{prefix}-*)"
+        # has 4,000+ rows); the exact test is row_issuer_level() below. The row's own column
+        # comes first, the prefixes keep rows whose column is empty (an eq filter alone would
+        # drop them). "unknown" has no prefix to filter on and is filtered after the read.
+        params["or"] = (f"(issuer_level.eq.{level},document_identifier.like.{prefix}-*,"
+                        f"source_url.like.*/{prefix}-*)")
 
     rows = await client.get("measure_policy_context", params=params)
     rows_cut = len(rows) > _POLICY_ROW_CAP
@@ -531,7 +544,7 @@ async def get_policy_requirements(
             quantitative_unit=r.get("quantitative_unit"),
             valid_until=valid_until,
             validity=_validity(valid_until, today),
-            issuer_level=issuer_level(r.get("document_identifier"), r.get("source_url")),
+            issuer_level=row_issuer_level(r),
         )
     requirements = [q for q in grouped.values() if level is None or q.issuer_level == level]
     # The municipality's own rules first, then those of other authorities; the sort is
@@ -611,18 +624,26 @@ async def lookup_municipality(
 _RANK_SCORING = (
     f"{ranking.METHODOLOGY_VERSION}. final_score = the sum over criteria of weight x value (each value 0-100); "
     "the contributions list shows every term. heat, flood, drought and biodiversity are the catalogue's "
-    "scores. cost = 100 x (ln 2000 - ln c) / (ln 2000 - ln 50), clamped to 0-100, with c = build cost + "
-    "10 x yearly maintenance cost in EUR per m2 (from the Dutch price with the latest price year, the median "
-    "when there are several; lump sums are never used). The weights are the policy profile's policy_weights "
-    "(its 'cost' weight is the weight of the cost criterion); a goal argument raises that goal's weight 1.5x "
-    "before all weights are scaled to sum to 1. A missing score, a score under review, or a price that is not "
-    "per m2 uses a fixed reference value of the methodology (imputed: true). completeness is the share of "
-    "the weight on the measure's own values; a measure with less than 60% of its goal weight on real scores "
-    "is listed under insufficient_data instead of ranked. Heat scores are used but marked under_review "
-    "(they do not yet measure outdoor thermal comfort). score_range = final_score +/- (5 + 30 x (1 - "
-    "completeness) + 15 x the weight under review), a heuristic band; measures whose range overlaps the "
-    "tier's first measure share its tier."
+    "goal scores, computed by measure_miner's pick rule (per parameter: highest confidence, then Dutch, then "
+    "latest, then median); heat is outdoor thermal comfort for people on the street (shade counts only where "
+    "recorded; surface and indoor cooling are not counted as air cooling). cost = 100 x (ln 2000 - ln c) / "
+    "(ln 2000 - ln 50), clamped to 0-100, with c = build cost + 10 x yearly maintenance cost in EUR per m2 "
+    "(from the Dutch price with the latest price year, the median when there are several; lump sums are never "
+    "used). The weights are the policy profile's policy_weights (its 'cost' weight is the weight of the cost "
+    "criterion); a goal argument raises that goal's weight 1.5x before all weights are scaled to sum to 1. A "
+    "missing score or a price that is not per m2 uses a fixed reference value of the methodology (imputed: "
+    "true). completeness is the share of the weight on the measure's own values; a measure with less than 60% "
+    "of its goal weight on real scores is listed under insufficient_data instead of ranked. score_range = "
+    "final_score +/- (5 + 30 x (1 - completeness) + 15 x the weight on a criterion marked under_review), a "
+    "heuristic band; measures whose range overlaps the tier's first measure share its tier."
 )
+
+
+def _rank_scoring() -> str:
+    """The scoring text, naming the criteria under review as ranking.UNDER_REVIEW_CRITERIA has them now."""
+    review = sorted(ranking.UNDER_REVIEW_CRITERIA)
+    return f"{_RANK_SCORING} Criteria under review: {', '.join(review) if review else 'none'}."
+
 
 _CAVEAT_NOT_PLACE_SPECIFIC = (
     "This ranking is not place-specific: it ranks the national catalogue with the policy profile only, "
@@ -634,8 +655,9 @@ _CAVEAT_SITE_INFO_ONLY = (
     "reviewed). Use feasibility, constraints and urban_form_fit per measure to discuss the site."
 )
 _CAVEAT_SCORES = (
-    "The catalogue scores are under review (heat in particular is being redefined as outdoor thermal "
-    "comfort). Treat positions as indicative: compare tiers, not #1 against #2."
+    "The goal scores come from the catalogue's performance data (measure_miner's pick rule). Heat is outdoor "
+    "thermal comfort for people on the street: shade counts only where it is recorded, and surface or indoor "
+    "cooling is not counted as air cooling. Treat positions as indicative: compare tiers, not #1 against #2."
 )
 _CAVEAT_NO_SITE = (
     "No site was checked: monuments, Natura 2000, groundwater protection, cables and space are not part "
@@ -914,7 +936,7 @@ async def rank_measures(
     lon: float | None = None,
     buurt_code: str | None = None,
 ) -> RankResult:
-    """Rank the BGI catalogue with a policy profile (methodology rank-v2, mcp_server/ranking.py).
+    """Rank the BGI catalogue with a policy profile (methodology rank-v2.1, mcp_server/ranking.py).
 
     With a site (lat and lon, or buurt_code), each measure also says which protected areas
     apply there and whether it fits the buurt's urban form: information only, never a score.
@@ -1039,13 +1061,14 @@ async def rank_measures(
         caveats.append(f"The goal '{goal}' has no weight in this ranking (it is not a criterion of "
                        f"{ranking.METHODOLOGY_VERSION} or the profile does not weigh it): the order is the "
                        "profile's own.")
-    heat = weights.get("heat")
-    if heat is not None and (goal == "heat" or all(heat.weight > w.weight for c, w in weights.items() if c != "heat")):
-        # The order is driven by the criterion under review, so say what that means here.
-        caveats.append("This ranking leans on heat, and the heat scores do not yet measure outdoor thermal "
-                       "comfort for people on the street: roof measures (green, blue and sedum roofs) cool the "
-                       "roof and the building more than the street, so they are probably placed too high here, "
-                       "and street trees too low. Do not present the heat order as settled.")
+    for criterion, note in ranking.UNDER_REVIEW_CRITERIA.items():
+        # The order is driven by a criterion under review (none since measure_miner#37), so
+        # say what that means here.
+        lead = weights.get(criterion)
+        if lead is not None and (goal == criterion or all(lead.weight > w.weight for c, w in weights.items()
+                                                          if c != criterion)):
+            caveats.append(f"This ranking leans on {criterion}, and its scores are under review ({note}). "
+                           f"Do not present the {criterion} order as settled.")
     if ignored:
         caveats.append(f"The profile also weighs {', '.join(ignored)}; {ranking.METHODOLOGY_VERSION} has no "
                        "criterion for that, so it is left out.")
@@ -1072,7 +1095,7 @@ async def rank_measures(
             site_detail=_site_detail(site) if site else None,
         ),
         caveats=caveats,
-        scoring=_RANK_SCORING,
+        scoring=_rank_scoring(),
         measures=ranked,
         count=len(ranked),
         insufficient_data=insufficient,

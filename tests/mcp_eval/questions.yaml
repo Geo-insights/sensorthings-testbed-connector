@@ -198,7 +198,10 @@ questions:
          params: {call_base: rank, call_changed: rank_dearer, slug: retention-pond}}
       - {id: q8.better_score_never_ranks_lower, fn: rank_not_worse, severity: blocker, modes: [offline],
          params: {call_base: rank, call_changed: rank_cooler, slug: street-trees-large-canopy}}
-      - {id: q8.heat_flagged_under_review, fn: criterion_under_review, severity: major,
+      # Until 2026-12-11 heat was under review and had to be flagged (owner decision 2026-12-10);
+      # the measure_miner#37 recompute redefined it as outdoor thermal comfort, so a flag now
+      # would be stale.
+      - {id: q8.heat_not_flagged_under_review, fn: criterion_not_under_review, severity: major,
          params: {call: rank, criterion: heat}}
       - {id: q8.anchor_trees_in_heat_top10, fn: any_in_top, severity: major, anchor: *anchor,
          params: {call: rank, slugs: [street-trees-large-canopy, tree-trench], top: 10}}
@@ -242,6 +245,7 @@ questions:
       - {id: q10.insufficient_compact, fn: insufficient_compact, severity: minor,
          params: {call: bio, max_reason_chars: 200}}
       - {id: q10.differs_from_balanced, fn: top_differs, severity: major, params: {call_a: bio, call_b: balanced, top: 10}}
-      # 53 = the median biodiversity score of the catalogue on 2026-12-10 (catalog_snapshot.json).
+      # 58 = the median biodiversity score of the catalogue on 2026-12-11 (catalog_snapshot.json,
+      # ranking.REFERENCE_VALUES); it was 53 on 2026-12-10, before the measure_miner#37 recompute.
       - {id: q10.top_biodiversity_at_least_median, fn: top_value_at_least, severity: minor,
-         params: {call: bio, criterion: biodiversity, minimum: 53}}
+         params: {call: bio, criterion: biodiversity, minimum: 58}}

@@ -1,8 +1,10 @@
 """Fake Supabase and FROST for the offline golden-question eval.
 
 Unlike the contract fakes (two measures, one municipality), these serve the production
-catalogue as it was on 2026-12-10 (catalog_snapshot.json) and seed the bad shapes found
-on production that day, so the offline eval meets the same problems the live one does:
+catalogue as it was on 2026-12-11 (catalog_snapshot.json, after the measure_miner#37
+recompute) and seed the bad shapes found on production on 2026-12-10 (the policy rows
+predate #36's clean-up and its issuer_level column), so the offline eval meets the same
+problems the live one did:
 
 - measure costs in four unit bases, several capex rows for one measure, no per-m2 price
   for trees (and the owner's tree prices in geometry_template.unit_prices);
@@ -300,9 +302,15 @@ SITE_LAYERS = [
 
 
 def _postgrest_or(tree: str, row: Mapping[str, Any]) -> bool:
-    """PostgREST's or=(col.like.pattern,...) for the like clauses the server sends (* is the wildcard)."""
+    """PostgREST's or=(col.op.value,...) for the eq and like clauses the server sends (* is the
+    like wildcard). A row without the column (the fakes' policy rows predate issuer_level) never
+    matches an eq clause, as a null does not in PostgREST."""
     for clause in tree.strip("()").split(","):
         column, op, pattern = clause.split(".", 2)
+        if op == "eq":
+            if row.get(column) is not None and str(row.get(column)) == pattern:
+                return True
+            continue
         if op != "like":
             raise AssertionError(f"the eval fake does not know the operator in {clause!r}")
         if re.fullmatch(".*".join(map(re.escape, pattern.split("*"))), str(row.get(column) or ""), re.S):

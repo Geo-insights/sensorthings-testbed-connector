@@ -313,6 +313,28 @@ def criterion_under_review(calls: Calls, call: str, criterion: str) -> CheckResu
     return _ok(f"{seen} {criterion} values flagged")
 
 
+def criterion_not_under_review(calls: Calls, call: str, criterion: str) -> CheckResult:
+    """A criterion that is no longer under review is not flagged as such, per measure or in a
+    caveat (heat after the measure_miner#37 recompute of 2026-12-11): a stale flag would
+    tell the client to distrust scores that were fixed."""
+    data = _first(calls, call)
+    seen, bad = 0, []
+    for m in data.get("measures") or []:
+        for c in m.get("contributions") or []:
+            if c.get("criterion") == criterion and not c.get("imputed"):
+                seen += 1
+                if c.get("under_review"):
+                    bad.append(m.get("slug"))
+    if not seen:
+        return _fail(f"no ranked measure has its own {criterion} value")
+    if bad:
+        return _fail(f"{criterion} still flagged under review for {bad[:5]}")
+    stale = [c for c in data.get("caveats") or [] if criterion in str(c) and "under review" in str(c)]
+    if stale:
+        return _fail(f"a caveat still calls {criterion} under review: {stale[0][:80]}")
+    return _ok(f"{seen} {criterion} values, none flagged")
+
+
 def contributions_sum(calls: Calls, call: str, tolerance: float = 0.5) -> CheckResult:
     data = _first(calls, call)
     bad = []
@@ -644,7 +666,8 @@ CHECKS: dict[str, Callable[..., CheckResult]] = {
         clear_only_with_national_coverage, same_order, insufficient_compact, own_rules_first,
         any_in_top, ranked_with_cost_not_zeroed,
         differs_or_declares, local_input_declared, outputs_differ, deterministic, rank_not_better,
-        rank_not_worse, weights_have_data, criterion_under_review, contributions_sum, top_differs, top_value_at_least,
+        rank_not_worse, weights_have_data, criterion_under_review, criterion_not_under_review,
+        contributions_sum, top_differs, top_value_at_least,
         declares_methodology, at_least_one, requirements_have_issuer_and_validity, unit_links_match,
         no_unfounded_validity, issuer_labelled, link_cap, first_match, single_value_per_fact, not_more_than,
         readings_within_bounds, outliers_flagged, stale_flagged, empty_has_reason, parameter_display,

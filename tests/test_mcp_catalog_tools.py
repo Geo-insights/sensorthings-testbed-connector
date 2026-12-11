@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from mcp_server import catalog_tools
+from mcp_server import catalog_tools, ranking
 
 
 def _measure(i: int, *, heat: int | None = None, completeness: float = 50.0) -> dict:
@@ -394,7 +394,7 @@ async def test_rank_measures_shows_its_weights_and_formula():
     assert result.goal_weights == {"heat": 0.6, "flood": 0.4}  # 1.5 : 1 after the boost
     assert result.weights["heat"].boosted and not result.weights["flood"].boosted
     assert result.weights["heat"].weight == pytest.approx(0.6)
-    assert result.methodology_version == "rank-v2"
+    assert result.methodology_version == "rank-v2.1"
     assert "weight x value" in result.scoring
 
 
@@ -608,6 +608,40 @@ async def test_rank_measures_explains_each_score_and_declares_its_limits():
     assert result.weights["cost"].weight == pytest.approx(0.2)
 
 
+def _heat_rank_client():
+    return _rank_client([
+        {"id": "a", "name": "A", "slug": "a", "category": "heat",
+         "bgi_measure_scores": _full_scores(60), "measure_costs": _m2_costs(100, 6)},
+    ])
+
+
+@pytest.mark.asyncio
+async def test_a_heat_ranking_says_what_heat_measures_and_nothing_is_under_review():
+    """measure_miner#37 (2026-12-11): heat is outdoor thermal comfort, no longer under review."""
+    result = await catalog_tools.rank_measures(_heat_rank_client(), "GM0344", goal="heat")
+    assert any("Heat is outdoor thermal comfort" in c for c in result.caveats)
+    assert not any("under review" in c or "too high" in c for c in result.caveats)
+    assert not any(c.under_review for m in result.measures for c in m.contributions)
+    assert result.scoring.endswith("Criteria under review: none.")
+
+
+@pytest.mark.asyncio
+async def test_a_ranking_that_leans_on_a_criterion_under_review_says_so(monkeypatch: pytest.MonkeyPatch):
+    """The mechanism stays for the next criterion under review (heat was one until #37)."""
+    monkeypatch.setattr(ranking, "UNDER_REVIEW_CRITERIA", {"heat": "being recomputed"})
+    result = await catalog_tools.rank_measures(_heat_rank_client(), "GM0344", goal="heat")
+    assert any(c.startswith("This ranking leans on heat, and its scores are under review (being recomputed)")
+               for c in result.caveats)
+    heat = next(c for c in result.measures[0].contributions if c.criterion == "heat")
+    assert heat.under_review and heat.note == "being recomputed"
+    assert result.scoring.endswith("Criteria under review: heat.")
+    balanced = await catalog_tools.rank_measures(_heat_rank_client(), "GM0344")
+    assert not any("leans on" in c for c in balanced.caveats)  # equal weights: heat does not lead
+    monkeypatch.setattr(ranking, "UNDER_REVIEW_CRITERIA", {})
+    none = await catalog_tools.rank_measures(_heat_rank_client(), "GM0344")
+    assert none.scoring.endswith("Criteria under review: none.") and "none today" not in none.scoring
+
+
 @pytest.mark.asyncio
 async def test_a_tree_shows_the_owners_prices_per_setting_and_stays_ranked():
     """Owner decision 2026-12-10: the 12-06 tree prices (5,655 paved / 900 green), not the
@@ -679,7 +713,48 @@ async def test_the_issuer_filter_narrows_the_read_and_checks_each_rule():
     assert [r.requirement_text for r in result.requirements] == ["Provinciale regel"]
     assert result.issuer_counts == {"provincie": 1} and result.issuer_level == "provincie"
     assert client.get.call_args.kwargs["params"]["or"] == \
-        "(document_identifier.like.prb-*,source_url.like.*/prb-*)"
+        "(issuer_level.eq.provincie,document_identifier.like.prb-*,source_url.like.*/prb-*)"
+
+
+def test_the_rows_own_issuer_level_wins_over_the_identifier():
+    """measure_miner#36 (2026-12-11) gave every policy row an issuer_level column."""
+    row = {"issuer_level": "waterschap", "document_identifier": "gmb-2024-1",
+           "source_url": "https://zoek.officielebekendmakingen.nl/gmb-2024-1.html"}
+    assert catalog_tools.row_issuer_level(row) == "waterschap"
+    # "unknown" in the column says nothing: the identifier decides (gmb -> gemeente).
+    assert catalog_tools.row_issuer_level({**row, "issuer_level": "unknown"}) == "gemeente"
+    assert catalog_tools.row_issuer_level({"issuer_level": "unknown", "document_identifier": "x-1"}) == "unknown"
+
+
+@pytest.mark.parametrize("stored", [None, "", "unknown", "Gemeentelijk", 3])
+def test_without_a_known_issuer_level_the_identifier_decides(stored):
+    row = {"document_identifier": "prb-2025-19188", "source_url": None}
+    assert catalog_tools.row_issuer_level(row) == "provincie"  # no column at all
+    assert catalog_tools.row_issuer_level({**row, "issuer_level": stored}) == "provincie"
+
+
+@pytest.mark.asyncio
+async def test_policy_rows_with_and_without_the_issuer_level_column():
+    """The column is used where it is set; rows with it null (or without it) fall back to the prefix,
+    so the issuer filter keeps them."""
+    rows = [
+        # Set by #36 for a document without a publication-type prefix.
+        _policy_row("Waterschapskeur", "Rain Garden", issuer_level="waterschap",
+                    document_identifier="CVDR123", source_url="https://example.test/keur.pdf"),
+        _policy_row("Provinciale regel", "Rain Garden", issuer_level=None, document_identifier="prb-2025-19188"),
+        _policy_row("Eigen regel", "Green Roof", issuer_level="gemeente", document_identifier="gmb-2024-1"),
+        _policy_row("Oude rij", "Green Roof", document_identifier="wsb-2023-77"),  # no column at all
+    ]
+    client = AsyncMock()
+    client.get.return_value = rows
+    result = await catalog_tools.get_policy_requirements(client, "GM0344")
+    assert [(r.requirement_text, r.issuer_level) for r in result.requirements] == [
+        ("Eigen regel", "gemeente"), ("Provinciale regel", "provincie"),
+        ("Waterschapskeur", "waterschap"), ("Oude rij", "waterschap")]
+    result = await catalog_tools.get_policy_requirements(client, "GM0344", issuer="waterschap")
+    assert [r.requirement_text for r in result.requirements] == ["Waterschapskeur", "Oude rij"]
+    assert client.get.call_args.kwargs["params"]["or"] == \
+        "(issuer_level.eq.waterschap,document_identifier.like.wsb-*,source_url.like.*/wsb-*)"
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,6 @@
 {
- "captured": "2026-12-10",
- "about": "Read-only copy of the active bgi_catalog measures, their heat/flood/drought/biodiversity scores, every measure_costs row, bgi_measures.capex_cost_estimate_per_m2 (the catalogue's own build-cost estimate, added the same day) and the policy_weights of the six MCP profiles, taken from production on 2026-12-10 (SELECT only). The eval fakes serve it and the rank-v2 frozen reference values are derived from it (tests/test_mcp_ranking.py checks the derivation).",
+ "captured": "2026-12-11",
+ "about": "Read-only copy of the active bgi_catalog measures, their heat/flood/drought/biodiversity scores, every measure_costs row, bgi_measures.capex_cost_estimate_per_m2 (the catalogue's own build-cost estimate) and the policy_weights of the six MCP profiles, taken from production on 2026-12-11 (SELECT only), after the measure_miner#37 goal scores (pick rule; heat = outdoor thermal comfort with recorded shade) and the 2026-12-06 tree prices were applied. The eval fakes serve it and the rank-v2 frozen reference values are derived from it (tests/test_mcp_ranking.py checks the derivation).",
  "measures": [
   {
    "slug": "allotment-garden",
@@ -27,9 +27,8 @@
    "geometry_template": null,
    "scores": {
     "biodiversity": 65,
-    "drought": 63,
-    "flood": 66,
-    "heat": 32
+    "drought": 49,
+    "flood": 51
    },
    "capex_cost_estimate_per_m2": 250
   },
@@ -42,12 +41,13 @@
    "maintenance_level": "medium",
    "urban_form_suitability": "open_street",
    "typical_lifespan_years": 25,
-   "geometry_template": null,
+   "geometry_template": {
+    "type": "polygon"
+   },
    "scores": {
     "biodiversity": 61,
-    "drought": 68,
-    "flood": 64,
-    "heat": 30
+    "drought": 46,
+    "flood": 42
    },
    "capex_cost_estimate_per_m2": 250
   },
@@ -62,10 +62,9 @@
    "typical_lifespan_years": 50,
    "geometry_template": null,
    "scores": {
-    "biodiversity": 63,
     "drought": 23,
     "flood": 36,
-    "heat": 26
+    "heat": 55
    },
    "capex_cost_estimate_per_m2": 400
   },
@@ -78,12 +77,14 @@
    "maintenance_level": "medium",
    "urban_form_suitability": "flat_roof",
    "typical_lifespan_years": 30,
-   "geometry_template": null,
+   "geometry_template": {
+    "type": "roof_polygon"
+   },
    "scores": {
     "biodiversity": 0,
-    "drought": 59,
-    "flood": 48,
-    "heat": 8
+    "drought": 61,
+    "flood": 53,
+    "heat": 11
    },
    "capex_cost_estimate_per_m2": 400
   },
@@ -112,9 +113,9 @@
    "geometry_template": null,
    "scores": {
     "biodiversity": 62,
-    "drought": 52,
+    "drought": 24,
     "flood": 71,
-    "heat": 27
+    "heat": 25
    },
    "capex_cost_estimate_per_m2": 200
   },
@@ -131,8 +132,8 @@
    "scores": {
     "biodiversity": 51,
     "drought": 27,
-    "flood": 17,
-    "heat": 20
+    "flood": 37,
+    "heat": 56
    },
    "capex_cost_estimate_per_m2": 400
   },
@@ -149,8 +150,7 @@
    "scores": {
     "biodiversity": 66,
     "drought": 22,
-    "flood": 16,
-    "heat": 33
+    "flood": 16
    },
    "capex_cost_estimate_per_m2": 30
   },
@@ -168,7 +168,7 @@
     "biodiversity": 61,
     "drought": 22,
     "flood": 42,
-    "heat": 28
+    "heat": 23
    },
    "capex_cost_estimate_per_m2": 150
   },
@@ -184,9 +184,8 @@
    "geometry_template": null,
    "scores": {
     "biodiversity": 63,
-    "drought": 15,
-    "flood": 13,
-    "heat": 32
+    "drought": 31,
+    "flood": 22
    },
    "capex_cost_estimate_per_m2": 60
   },
@@ -213,9 +212,7 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {
-    "biodiversity": 90
-   },
+   "scores": {},
    "capex_cost_estimate_per_m2": null
   },
   {
@@ -227,12 +224,14 @@
    "maintenance_level": "low",
    "urban_form_suitability": "flat_roof",
    "typical_lifespan_years": 40,
-   "geometry_template": null,
+   "geometry_template": {
+    "type": "roof_polygon"
+   },
    "scores": {
     "biodiversity": 30,
-    "drought": 52,
-    "flood": 45,
-    "heat": 54
+    "drought": 26,
+    "flood": 47,
+    "heat": 19
    },
    "capex_cost_estimate_per_m2": 300
   },
@@ -246,9 +245,7 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {
-    "flood": 61
-   },
+   "scores": {},
    "capex_cost_estimate_per_m2": null
   },
   {
@@ -278,7 +275,7 @@
     "biodiversity": 34,
     "drought": 33,
     "flood": 16,
-    "heat": 39
+    "heat": 27
    },
    "capex_cost_estimate_per_m2": 50
   },
@@ -300,7 +297,7 @@
     "biodiversity": 37,
     "drought": 36,
     "flood": 29,
-    "heat": 61
+    "heat": 75
    },
    "capex_cost_estimate_per_m2": 5000
   },
@@ -317,8 +314,7 @@
    "scores": {
     "biodiversity": 63,
     "drought": 24,
-    "flood": 14,
-    "heat": 51
+    "flood": 14
    },
    "capex_cost_estimate_per_m2": 700
   },
@@ -334,8 +330,8 @@
    "geometry_template": null,
    "scores": {
     "biodiversity": 0,
-    "drought": 25,
-    "flood": 58,
+    "drought": 24,
+    "flood": 57,
     "heat": 0
    },
    "capex_cost_estimate_per_m2": 350
@@ -349,12 +345,14 @@
    "maintenance_level": "high",
    "urban_form_suitability": "flat_roof",
    "typical_lifespan_years": 40,
-   "geometry_template": null,
+   "geometry_template": {
+    "type": "roof_polygon"
+   },
    "scores": {
     "biodiversity": 53,
-    "drought": 26,
-    "flood": 30,
-    "heat": 65
+    "drought": 51,
+    "flood": 49,
+    "heat": 31
    },
    "capex_cost_estimate_per_m2": 600
   },
@@ -398,7 +396,7 @@
     "biodiversity": 25,
     "drought": 25,
     "flood": 17,
-    "heat": 24
+    "heat": 6
    },
    "capex_cost_estimate_per_m2": 90
   },
@@ -411,12 +409,14 @@
    "maintenance_level": "medium",
    "urban_form_suitability": "paved_surface",
    "typical_lifespan_years": 30,
-   "geometry_template": null,
+   "geometry_template": {
+    "type": "polygon"
+   },
    "scores": {
     "biodiversity": 11,
-    "drought": 33,
-    "flood": 41,
-    "heat": 22
+    "drought": 52,
+    "flood": 29,
+    "heat": 1
    },
    "capex_cost_estimate_per_m2": 120
   },
@@ -429,12 +429,14 @@
    "maintenance_level": "medium",
    "urban_form_suitability": "open_ground",
    "typical_lifespan_years": 30,
-   "geometry_template": null,
+   "geometry_template": {
+    "type": "polygon"
+   },
    "scores": {
-    "biodiversity": 47,
+    "biodiversity": 31,
     "drought": 21,
     "flood": 16,
-    "heat": 29
+    "heat": 54
    },
    "capex_cost_estimate_per_m2": 180
   },
@@ -447,12 +449,14 @@
    "maintenance_level": "low",
    "urban_form_suitability": "open_ground",
    "typical_lifespan_years": 20,
-   "geometry_template": null,
+   "geometry_template": {
+    "type": "polygon"
+   },
    "scores": {
-    "biodiversity": 53,
+    "biodiversity": 73,
     "drought": 34,
     "flood": 15,
-    "heat": 29
+    "heat": 18
    },
    "capex_cost_estimate_per_m2": 30
   },
@@ -465,12 +469,14 @@
    "maintenance_level": "medium",
    "urban_form_suitability": "open_ground",
    "typical_lifespan_years": 25,
-   "geometry_template": null,
+   "geometry_template": {
+    "type": "polygon"
+   },
    "scores": {
     "biodiversity": 64,
-    "drought": 46,
-    "flood": 56,
-    "heat": 32
+    "drought": 23,
+    "flood": 54,
+    "heat": 23
    },
    "capex_cost_estimate_per_m2": 150
   },
@@ -491,7 +497,7 @@
    "scores": {
     "biodiversity": 0,
     "drought": 24,
-    "flood": 27,
+    "flood": 51,
     "heat": 0
    },
    "capex_cost_estimate_per_m2": 1500
@@ -508,9 +514,9 @@
    "geometry_template": null,
    "scores": {
     "biodiversity": 61,
-    "drought": 38,
+    "drought": 24,
     "flood": 75,
-    "heat": 27
+    "heat": 24
    },
    "capex_cost_estimate_per_m2": 100
   },
@@ -539,11 +545,7 @@
    "urban_form_suitability": null,
    "typical_lifespan_years": null,
    "geometry_template": null,
-   "scores": {
-    "biodiversity": 72,
-    "flood": 62,
-    "heat": 52
-   },
+   "scores": {},
    "capex_cost_estimate_per_m2": null
   },
   {
@@ -558,9 +560,9 @@
    "geometry_template": null,
    "scores": {
     "biodiversity": 30,
-    "drought": 75,
-    "flood": 64,
-    "heat": 65
+    "drought": 50,
+    "flood": 51,
+    "heat": 4
    },
    "capex_cost_estimate_per_m2": 50
   },
@@ -592,9 +594,8 @@
    },
    "scores": {
     "biodiversity": 61,
-    "drought": 38,
-    "flood": 46,
-    "heat": 29
+    "drought": 50,
+    "flood": 46
    },
    "capex_cost_estimate_per_m2": 1000
   },
@@ -624,10 +625,10 @@
     }
    },
    "scores": {
-    "biodiversity": 80,
+    "biodiversity": 60,
     "drought": 18,
-    "flood": 57,
-    "heat": 36
+    "flood": 36,
+    "heat": 65
    },
    "capex_cost_estimate_per_m2": 5655
   },
@@ -661,9 +662,9 @@
    },
    "scores": {
     "biodiversity": 59,
-    "drought": 68,
-    "flood": 42,
-    "heat": 35
+    "drought": 32,
+    "flood": 40,
+    "heat": 61
    },
    "capex_cost_estimate_per_m2": 5945
   },
@@ -696,10 +697,10 @@
    "typical_lifespan_years": 100,
    "geometry_template": null,
    "scores": {
-    "biodiversity": 46,
-    "drought": 38,
+    "biodiversity": 70,
+    "drought": 21,
     "flood": 16,
-    "heat": 41
+    "heat": 71
    },
    "capex_cost_estimate_per_m2": 40
   },
@@ -728,9 +729,8 @@
    "geometry_template": null,
    "scores": {
     "biodiversity": 60,
-    "drought": 41,
-    "flood": 47,
-    "heat": 30
+    "flood": 31,
+    "heat": 20
    },
    "capex_cost_estimate_per_m2": 120
   },
@@ -760,8 +760,8 @@
    "scores": {
     "biodiversity": 41,
     "drought": 34,
-    "flood": 59,
-    "heat": 25
+    "flood": 60,
+    "heat": 15
    },
    "capex_cost_estimate_per_m2": 500
   }
@@ -771,7 +771,7 @@
    "slug": "bioretention-cell",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 250.0,
+   "value_typical": 250,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -780,16 +780,7 @@
    "slug": "bioretention-cell",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 15.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "NL"
-  },
-  {
-   "slug": "bioswale-street",
-   "cost_type": "capex",
-   "unit_basis": "per_m2",
-   "value_typical": 250.0,
+   "value_typical": 15,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -805,9 +796,18 @@
   },
   {
    "slug": "bioswale-street",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 250,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "bioswale-street",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 15.0,
+   "value_typical": 15,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -816,7 +816,7 @@
    "slug": "blue-green-corridor",
    "cost_type": "capex",
    "unit_basis": "per_linear_m",
-   "value_typical": 400.0,
+   "value_typical": 400,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -825,7 +825,7 @@
    "slug": "blue-green-corridor",
    "cost_type": "opex_annual",
    "unit_basis": "per_linear_m",
-   "value_typical": 25.0,
+   "value_typical": 25,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -834,7 +834,7 @@
    "slug": "blue-roof",
    "cost_type": "capex",
    "unit_basis": "lump_sum",
-   "value_typical": 6552.0,
+   "value_typical": 6552,
    "currency": "EUR",
    "price_year": null,
    "region": "DE"
@@ -843,7 +843,7 @@
    "slug": "blue-roof",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 400.0,
+   "value_typical": 400,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -852,7 +852,7 @@
    "slug": "blue-roof",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 20.0,
+   "value_typical": 20,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -861,7 +861,7 @@
    "slug": "canal-ditch-restoration",
    "cost_type": "capex",
    "unit_basis": "per_linear_m",
-   "value_typical": 200.0,
+   "value_typical": 200,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -870,7 +870,7 @@
    "slug": "canal-ditch-restoration",
    "cost_type": "opex_annual",
    "unit_basis": "per_linear_m",
-   "value_typical": 15.0,
+   "value_typical": 15,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -879,7 +879,7 @@
    "slug": "climate-adaptive-street",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 400.0,
+   "value_typical": 400,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -888,7 +888,7 @@
    "slug": "climate-adaptive-street",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 20.0,
+   "value_typical": 20,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -897,7 +897,7 @@
    "slug": "community-garden",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 30.0,
+   "value_typical": 30,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -906,7 +906,7 @@
    "slug": "community-garden",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 10.0,
+   "value_typical": 10,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -915,7 +915,7 @@
    "slug": "constructed-wetland",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 150.0,
+   "value_typical": 150,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -924,7 +924,7 @@
    "slug": "constructed-wetland",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 10.0,
+   "value_typical": 10,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -933,7 +933,7 @@
    "slug": "depaved-garden",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 60.0,
+   "value_typical": 60,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -942,7 +942,7 @@
    "slug": "depaved-garden",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 161.0,
+   "value_typical": 161,
    "currency": "EUR",
    "price_year": 2018,
    "region": "US"
@@ -951,7 +951,7 @@
    "slug": "depaved-garden",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 430.0,
+   "value_typical": 430,
    "currency": "EUR",
    "price_year": 2018,
    "region": "US"
@@ -960,7 +960,7 @@
    "slug": "depaved-garden",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 430.0,
+   "value_typical": 430,
    "currency": "EUR",
    "price_year": 2018,
    "region": "US"
@@ -969,7 +969,7 @@
    "slug": "depaved-garden",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 5.0,
+   "value_typical": 5,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -996,7 +996,7 @@
    "slug": "extensive-green-roof",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 300.0,
+   "value_typical": 300,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1005,16 +1005,7 @@
    "slug": "extensive-green-roof",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 5.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "NL"
-  },
-  {
-   "slug": "grass-paver-grid",
-   "cost_type": "capex",
-   "unit_basis": "per_m2",
-   "value_typical": 50.0,
+   "value_typical": 5,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1030,9 +1021,18 @@
   },
   {
    "slug": "grass-paver-grid",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 50,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "grass-paver-grid",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 4.0,
+   "value_typical": 4,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1041,7 +1041,7 @@
    "slug": "green-bus-stop",
    "cost_type": "capex",
    "unit_basis": "per_unit",
-   "value_typical": 5000.0,
+   "value_typical": 5000,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1050,7 +1050,7 @@
    "slug": "green-bus-stop",
    "cost_type": "opex_annual",
    "unit_basis": "per_unit",
-   "value_typical": 400.0,
+   "value_typical": 400,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1059,7 +1059,7 @@
    "slug": "green-wall-facade",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 700.0,
+   "value_typical": 700,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1068,7 +1068,7 @@
    "slug": "green-wall-facade",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 50.0,
+   "value_typical": 50,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1077,7 +1077,7 @@
    "slug": "infiltration-crate-tank",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 350.0,
+   "value_typical": 350,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1086,7 +1086,7 @@
    "slug": "infiltration-crate-tank",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 5.0,
+   "value_typical": 5,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1095,7 +1095,7 @@
    "slug": "intensive-green-roof",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 600.0,
+   "value_typical": 600,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1104,7 +1104,7 @@
    "slug": "intensive-green-roof",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 60.0,
+   "value_typical": 60,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1113,7 +1113,7 @@
    "slug": "permeable-parking",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 90.0,
+   "value_typical": 90,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1122,7 +1122,7 @@
    "slug": "permeable-parking",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 7.0,
+   "value_typical": 7,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1131,25 +1131,25 @@
    "slug": "permeable-pavement",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 120.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "NL"
-  },
-  {
-   "slug": "permeable-pavement",
-   "cost_type": "capex",
-   "unit_basis": "per_m2",
-   "value_typical": 75.0,
+   "value_typical": 75,
    "currency": "EUR",
    "price_year": null,
    "region": "NL"
   },
   {
    "slug": "permeable-pavement",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 120,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "permeable-pavement",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 15.0,
+   "value_typical": 15,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1158,7 +1158,88 @@
    "slug": "pocket-park",
    "cost_type": "capex",
    "unit_basis": "lump_sum",
-   "value_typical": 372500.0,
+   "value_typical": 27900,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 32550,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 37200,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 41850,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 46500,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 46500,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 69750,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 93000,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 372000,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "US"
+  },
+  {
+   "slug": "pocket-park",
+   "cost_type": "capex",
+   "unit_basis": "lump_sum",
+   "value_typical": 372500,
    "currency": "EUR",
    "price_year": 2017,
    "region": "US"
@@ -1167,7 +1248,7 @@
    "slug": "pocket-park",
    "cost_type": "capex",
    "unit_basis": "lump_sum",
-   "value_typical": 32550.0,
+   "value_typical": 465000,
    "currency": "EUR",
    "price_year": 2025,
    "region": "US"
@@ -1176,7 +1257,7 @@
    "slug": "pocket-park",
    "cost_type": "capex",
    "unit_basis": "lump_sum",
-   "value_typical": 46500.0,
+   "value_typical": 744000,
    "currency": "EUR",
    "price_year": 2025,
    "region": "US"
@@ -1185,88 +1266,7 @@
    "slug": "pocket-park",
    "cost_type": "capex",
    "unit_basis": "lump_sum",
-   "value_typical": 930000.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "US"
-  },
-  {
-   "slug": "pocket-park",
-   "cost_type": "capex",
-   "unit_basis": "lump_sum",
-   "value_typical": 93000.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "US"
-  },
-  {
-   "slug": "pocket-park",
-   "cost_type": "capex",
-   "unit_basis": "lump_sum",
-   "value_typical": 46500.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "US"
-  },
-  {
-   "slug": "pocket-park",
-   "cost_type": "capex",
-   "unit_basis": "lump_sum",
-   "value_typical": 41850.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "US"
-  },
-  {
-   "slug": "pocket-park",
-   "cost_type": "capex",
-   "unit_basis": "lump_sum",
-   "value_typical": 372000.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "US"
-  },
-  {
-   "slug": "pocket-park",
-   "cost_type": "capex",
-   "unit_basis": "lump_sum",
-   "value_typical": 744000.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "US"
-  },
-  {
-   "slug": "pocket-park",
-   "cost_type": "capex",
-   "unit_basis": "lump_sum",
-   "value_typical": 27900.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "US"
-  },
-  {
-   "slug": "pocket-park",
-   "cost_type": "capex",
-   "unit_basis": "lump_sum",
-   "value_typical": 37200.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "US"
-  },
-  {
-   "slug": "pocket-park",
-   "cost_type": "capex",
-   "unit_basis": "lump_sum",
-   "value_typical": 69750.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "US"
-  },
-  {
-   "slug": "pocket-park",
-   "cost_type": "capex",
-   "unit_basis": "lump_sum",
-   "value_typical": 465000.0,
+   "value_typical": 930000,
    "currency": "EUR",
    "price_year": 2025,
    "region": "US"
@@ -1275,7 +1275,7 @@
    "slug": "pocket-park",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 180.0,
+   "value_typical": 180,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1284,7 +1284,7 @@
    "slug": "pocket-park",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 10.0,
+   "value_typical": 10,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1293,7 +1293,7 @@
    "slug": "pollinator-meadow",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 30.0,
+   "value_typical": 30,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1302,7 +1302,7 @@
    "slug": "pollinator-meadow",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 5.0,
+   "value_typical": 5,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1311,7 +1311,7 @@
    "slug": "rain-garden",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 150.0,
+   "value_typical": 150,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1320,7 +1320,7 @@
    "slug": "rain-garden",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 160.0,
+   "value_typical": 160,
    "currency": "EUR",
    "price_year": 2021,
    "region": "US"
@@ -1329,7 +1329,7 @@
    "slug": "rain-garden",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 20.0,
+   "value_typical": 20,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1338,7 +1338,7 @@
    "slug": "rainwater-harvesting-tank",
    "cost_type": "capex",
    "unit_basis": "per_unit",
-   "value_typical": 1500.0,
+   "value_typical": 1500,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1347,7 +1347,7 @@
    "slug": "rainwater-harvesting-tank",
    "cost_type": "opex_annual",
    "unit_basis": "per_unit",
-   "value_typical": 100.0,
+   "value_typical": 100,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1356,25 +1356,25 @@
    "slug": "retention-pond",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 100.0,
-   "currency": "EUR",
-   "price_year": 2025,
-   "region": "NL"
-  },
-  {
-   "slug": "retention-pond",
-   "cost_type": "capex",
-   "unit_basis": "per_m2",
-   "value_typical": 45.0,
+   "value_typical": 45,
    "currency": "EUR",
    "price_year": null,
    "region": "US"
   },
   {
    "slug": "retention-pond",
+   "cost_type": "capex",
+   "unit_basis": "per_m2",
+   "value_typical": 100,
+   "currency": "EUR",
+   "price_year": 2025,
+   "region": "NL"
+  },
+  {
+   "slug": "retention-pond",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 6.0,
+   "value_typical": 6,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1392,7 +1392,7 @@
    "slug": "sedum-moss-roof-lightweight",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 50.0,
+   "value_typical": 50,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1401,7 +1401,7 @@
    "slug": "sedum-moss-roof-lightweight",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 3.0,
+   "value_typical": 3,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1410,7 +1410,7 @@
    "slug": "stormwater-planter",
    "cost_type": "capex",
    "unit_basis": "per_unit",
-   "value_typical": 1000.0,
+   "value_typical": 1000,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1419,7 +1419,7 @@
    "slug": "stormwater-planter",
    "cost_type": "opex_annual",
    "unit_basis": "per_unit",
-   "value_typical": 200.0,
+   "value_typical": 200,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1428,43 +1428,43 @@
    "slug": "street-trees-large-canopy",
    "cost_type": "capex",
    "unit_basis": "per_unit",
-   "value_typical": 500.0,
+   "value_typical": 5655,
    "currency": "EUR",
-   "price_year": 2025,
+   "price_year": 2026,
    "region": "NL"
   },
   {
    "slug": "street-trees-large-canopy",
    "cost_type": "opex_annual",
    "unit_basis": "per_unit",
-   "value_typical": 50.0,
+   "value_typical": 50,
    "currency": "EUR",
-   "price_year": 2025,
+   "price_year": 2026,
    "region": "NL"
   },
   {
    "slug": "tree-trench",
    "cost_type": "capex",
    "unit_basis": "per_unit",
-   "value_typical": 1500.0,
+   "value_typical": 5945,
    "currency": "EUR",
-   "price_year": 2025,
+   "price_year": 2026,
    "region": "NL"
   },
   {
    "slug": "tree-trench",
    "cost_type": "opex_annual",
    "unit_basis": "per_unit",
-   "value_typical": 40.0,
+   "value_typical": 40,
    "currency": "EUR",
-   "price_year": 2025,
+   "price_year": 2026,
    "region": "NL"
   },
   {
    "slug": "underground-water-storage",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 700.0,
+   "value_typical": 700,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1473,7 +1473,7 @@
    "slug": "underground-water-storage",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 10.0,
+   "value_typical": 10,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1482,7 +1482,7 @@
    "slug": "urban-food-forest",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 40.0,
+   "value_typical": 40,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1491,7 +1491,7 @@
    "slug": "urban-food-forest",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 8.0,
+   "value_typical": 8,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1500,7 +1500,7 @@
    "slug": "wadi-infiltration-swale",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 120.0,
+   "value_typical": 120,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1509,7 +1509,7 @@
    "slug": "wadi-infiltration-swale",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 8.0,
+   "value_typical": 8,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1527,7 +1527,7 @@
    "slug": "water-square",
    "cost_type": "capex",
    "unit_basis": "per_m2",
-   "value_typical": 500.0,
+   "value_typical": 500,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1536,7 +1536,7 @@
    "slug": "water-square",
    "cost_type": "opex_annual",
    "unit_basis": "lump_sum",
-   "value_typical": 75000.0,
+   "value_typical": 75000,
    "currency": "EUR",
    "price_year": 2018,
    "region": "NL"
@@ -1545,7 +1545,7 @@
    "slug": "water-square",
    "cost_type": "opex_annual",
    "unit_basis": "per_m2",
-   "value_typical": 20.0,
+   "value_typical": 20,
    "currency": "EUR",
    "price_year": 2025,
    "region": "NL"
@@ -1559,19 +1559,19 @@
    "biodiversity": 1,
    "cost": 1
   },
-  "Biodiversity-first": {
-   "drought": 2,
-   "cost": 1,
+  "Flood-focused": {
+   "flood": 3,
    "heat": 1,
-   "flood": 1,
-   "biodiversity": 3
-  },
-  "Cost-efficient": {
+   "drought": 1,
    "biodiversity": 1,
-   "cost": 3,
+   "cost": 1
+  },
+  "Heat-focused": {
+   "heat": 3,
    "flood": 1,
-   "heat": 1,
-   "drought": 1
+   "drought": 1,
+   "biodiversity": 1,
+   "cost": 1
   },
   "Drought-focused": {
    "drought": 3,
@@ -1580,17 +1580,17 @@
    "heat": 1,
    "cost": 1
   },
-  "Flood-focused": {
-   "biodiversity": 1,
-   "cost": 1,
-   "drought": 1,
-   "heat": 1,
-   "flood": 3
-  },
-  "Heat-focused": {
-   "cost": 1,
+  "Biodiversity-first": {
+   "biodiversity": 3,
+   "drought": 2,
    "flood": 1,
-   "heat": 3,
+   "heat": 1,
+   "cost": 1
+  },
+  "Cost-efficient": {
+   "cost": 3,
+   "flood": 1,
+   "heat": 1,
    "drought": 1,
    "biodiversity": 1
   }
