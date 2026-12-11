@@ -3,7 +3,7 @@
   "name": "io.github.mathisvfr/environmental-data",
   "title": "Geo-Insights Environmental Data",
   "description": "Dutch environmental + climate adaptation data: 12 tools, 36 parameters. Free, premium with a login.",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "remotes": [
     {
       "type": "streamable-http",
