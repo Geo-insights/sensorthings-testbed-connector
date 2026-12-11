@@ -679,7 +679,46 @@ async def test_the_issuer_filter_narrows_the_read_and_checks_each_rule():
     assert [r.requirement_text for r in result.requirements] == ["Provinciale regel"]
     assert result.issuer_counts == {"provincie": 1} and result.issuer_level == "provincie"
     assert client.get.call_args.kwargs["params"]["or"] == \
-        "(document_identifier.like.prb-*,source_url.like.*/prb-*)"
+        "(issuer_level.eq.provincie,document_identifier.like.prb-*,source_url.like.*/prb-*)"
+
+
+def test_the_rows_own_issuer_level_wins_over_the_identifier():
+    """measure_miner#36 (2026-12-11) gave every policy row an issuer_level column."""
+    row = {"issuer_level": "waterschap", "document_identifier": "gmb-2024-1",
+           "source_url": "https://zoek.officielebekendmakingen.nl/gmb-2024-1.html"}
+    assert catalog_tools.row_issuer_level(row) == "waterschap"
+    assert catalog_tools.row_issuer_level({**row, "issuer_level": "unknown"}) == "unknown"
+
+
+@pytest.mark.parametrize("stored", [None, "", "Gemeentelijk", 3])
+def test_without_a_known_issuer_level_the_identifier_decides(stored):
+    row = {"document_identifier": "prb-2025-19188", "source_url": None}
+    assert catalog_tools.row_issuer_level(row) == "provincie"  # no column at all
+    assert catalog_tools.row_issuer_level({**row, "issuer_level": stored}) == "provincie"
+
+
+@pytest.mark.asyncio
+async def test_policy_rows_with_and_without_the_issuer_level_column():
+    """The column is used where it is set; rows with it null (or without it) fall back to the prefix,
+    so the issuer filter keeps them."""
+    rows = [
+        # Set by #36 for a document without a publication-type prefix.
+        _policy_row("Waterschapskeur", "Rain Garden", issuer_level="waterschap",
+                    document_identifier="CVDR123", source_url="https://example.test/keur.pdf"),
+        _policy_row("Provinciale regel", "Rain Garden", issuer_level=None, document_identifier="prb-2025-19188"),
+        _policy_row("Eigen regel", "Green Roof", issuer_level="gemeente", document_identifier="gmb-2024-1"),
+        _policy_row("Oude rij", "Green Roof", document_identifier="wsb-2023-77"),  # no column at all
+    ]
+    client = AsyncMock()
+    client.get.return_value = rows
+    result = await catalog_tools.get_policy_requirements(client, "GM0344")
+    assert [(r.requirement_text, r.issuer_level) for r in result.requirements] == [
+        ("Eigen regel", "gemeente"), ("Provinciale regel", "provincie"),
+        ("Waterschapskeur", "waterschap"), ("Oude rij", "waterschap")]
+    result = await catalog_tools.get_policy_requirements(client, "GM0344", issuer="waterschap")
+    assert [r.requirement_text for r in result.requirements] == ["Waterschapskeur", "Oude rij"]
+    assert client.get.call_args.kwargs["params"]["or"] == \
+        "(issuer_level.eq.waterschap,document_identifier.like.wsb-*,source_url.like.*/wsb-*)"
 
 
 @pytest.mark.asyncio

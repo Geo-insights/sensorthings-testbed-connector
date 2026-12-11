@@ -8,7 +8,7 @@ from __future__ import annotations
 import datetime
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any, Literal, cast
 
 import httpx
@@ -410,6 +410,16 @@ def issuer_level(document_identifier: Any, source_url: Any) -> IssuerLevel:
     return "unknown"
 
 
+def row_issuer_level(row: Mapping[str, Any]) -> IssuerLevel:
+    """A policy row's issuer: its own issuer_level column when that holds a known level
+    (measure_miner#36 set it from the document identifier on 2026-12-11), else issuer_level()
+    on the identifier and URL, for rows without the column or with it empty."""
+    stored = row.get("issuer_level")
+    if isinstance(stored, str) and stored in ISSUER_LEVELS:
+        return cast("IssuerLevel", stored)
+    return issuer_level(row.get("document_identifier"), row.get("source_url"))
+
+
 def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
     if not valid_until:
         return "unknown"
@@ -493,9 +503,11 @@ async def get_policy_requirements(
     prefix = next((p for p, lvl in _ISSUER_BY_PREFIX.items() if lvl == level), None)
     if prefix is not None:
         # Narrow the read to that issuer's documents, so the row cap is spent on them (Eindhoven
-        # has 4,000+ rows); the exact test is issuer_level() below. "unknown" has no prefix to
-        # filter on and is filtered after the read.
-        params["or"] = f"(document_identifier.like.{prefix}-*,source_url.like.*/{prefix}-*)"
+        # has 4,000+ rows); the exact test is row_issuer_level() below. The row's own column
+        # comes first, the prefixes keep rows whose column is empty (an eq filter alone would
+        # drop them). "unknown" has no prefix to filter on and is filtered after the read.
+        params["or"] = (f"(issuer_level.eq.{level},document_identifier.like.{prefix}-*,"
+                        f"source_url.like.*/{prefix}-*)")
 
     rows = await client.get("measure_policy_context", params=params)
     rows_cut = len(rows) > _POLICY_ROW_CAP
@@ -531,7 +543,7 @@ async def get_policy_requirements(
             quantitative_unit=r.get("quantitative_unit"),
             valid_until=valid_until,
             validity=_validity(valid_until, today),
-            issuer_level=issuer_level(r.get("document_identifier"), r.get("source_url")),
+            issuer_level=row_issuer_level(r),
         )
     requirements = [q for q in grouped.values() if level is None or q.issuer_level == level]
     # The municipality's own rules first, then those of other authorities; the sort is
