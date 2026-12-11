@@ -415,7 +415,8 @@ def row_issuer_level(row: Mapping[str, Any]) -> IssuerLevel:
     (measure_miner#36 set it from the document identifier on 2026-12-11), else issuer_level()
     on the identifier and URL, for rows without the column or with it empty."""
     stored = row.get("issuer_level")
-    if isinstance(stored, str) and stored in ISSUER_LEVELS:
+    # "unknown" in the column says no more than an empty column: the identifier and URL decide.
+    if isinstance(stored, str) and stored in ISSUER_LEVELS and stored != "unknown":
         return cast("IssuerLevel", stored)
     return issuer_level(row.get("document_identifier"), row.get("source_url"))
 
@@ -633,9 +634,16 @@ _RANK_SCORING = (
     "missing score or a price that is not per m2 uses a fixed reference value of the methodology (imputed: "
     "true). completeness is the share of the weight on the measure's own values; a measure with less than 60% "
     "of its goal weight on real scores is listed under insufficient_data instead of ranked. score_range = "
-    "final_score +/- (5 + 30 x (1 - completeness) + 15 x the weight on a criterion marked under_review, none "
-    "today), a heuristic band; measures whose range overlaps the tier's first measure share its tier."
+    "final_score +/- (5 + 30 x (1 - completeness) + 15 x the weight on a criterion marked under_review), a "
+    "heuristic band; measures whose range overlaps the tier's first measure share its tier."
 )
+
+
+def _rank_scoring() -> str:
+    """The scoring text, naming the criteria under review as ranking.UNDER_REVIEW_CRITERIA has them now."""
+    review = sorted(ranking.UNDER_REVIEW_CRITERIA)
+    return f"{_RANK_SCORING} Criteria under review: {', '.join(review) if review else 'none'}."
+
 
 _CAVEAT_NOT_PLACE_SPECIFIC = (
     "This ranking is not place-specific: it ranks the national catalogue with the policy profile only, "
@@ -928,7 +936,7 @@ async def rank_measures(
     lon: float | None = None,
     buurt_code: str | None = None,
 ) -> RankResult:
-    """Rank the BGI catalogue with a policy profile (methodology rank-v2, mcp_server/ranking.py).
+    """Rank the BGI catalogue with a policy profile (methodology rank-v2.1, mcp_server/ranking.py).
 
     With a site (lat and lon, or buurt_code), each measure also says which protected areas
     apply there and whether it fits the buurt's urban form: information only, never a score.
@@ -1087,7 +1095,7 @@ async def rank_measures(
             site_detail=_site_detail(site) if site else None,
         ),
         caveats=caveats,
-        scoring=_RANK_SCORING,
+        scoring=_rank_scoring(),
         measures=ranked,
         count=len(ranked),
         insufficient_data=insufficient,

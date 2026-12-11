@@ -38,7 +38,10 @@ from dataclasses import dataclass, field
 from statistics import median
 from typing import Any
 
-METHODOLOGY_VERSION = "rank-v2"
+# rank-v2.1 (2026-12-11): rank-v2's formula with the reference values re-derived from the
+# catalogue after measure_miner#37. A new reference snapshot is a new version: the same
+# measure can get a different imputed value, so answers of different versions do not compare.
+METHODOLOGY_VERSION = "rank-v2.1"
 
 GOAL_CRITERIA: tuple[str, ...] = ("heat", "flood", "drought", "biodiversity")
 COST_CRITERION = "cost"

@@ -394,7 +394,7 @@ async def test_rank_measures_shows_its_weights_and_formula():
     assert result.goal_weights == {"heat": 0.6, "flood": 0.4}  # 1.5 : 1 after the boost
     assert result.weights["heat"].boosted and not result.weights["flood"].boosted
     assert result.weights["heat"].weight == pytest.approx(0.6)
-    assert result.methodology_version == "rank-v2"
+    assert result.methodology_version == "rank-v2.1"
     assert "weight x value" in result.scoring
 
 
@@ -622,7 +622,7 @@ async def test_a_heat_ranking_says_what_heat_measures_and_nothing_is_under_revie
     assert any("Heat is outdoor thermal comfort" in c for c in result.caveats)
     assert not any("under review" in c or "too high" in c for c in result.caveats)
     assert not any(c.under_review for m in result.measures for c in m.contributions)
-    assert "under_review" not in result.scoring.replace("marked under_review, none today", "")
+    assert result.scoring.endswith("Criteria under review: none.")
 
 
 @pytest.mark.asyncio
@@ -634,8 +634,12 @@ async def test_a_ranking_that_leans_on_a_criterion_under_review_says_so(monkeypa
                for c in result.caveats)
     heat = next(c for c in result.measures[0].contributions if c.criterion == "heat")
     assert heat.under_review and heat.note == "being recomputed"
+    assert result.scoring.endswith("Criteria under review: heat.")
     balanced = await catalog_tools.rank_measures(_heat_rank_client(), "GM0344")
     assert not any("leans on" in c for c in balanced.caveats)  # equal weights: heat does not lead
+    monkeypatch.setattr(ranking, "UNDER_REVIEW_CRITERIA", {})
+    none = await catalog_tools.rank_measures(_heat_rank_client(), "GM0344")
+    assert none.scoring.endswith("Criteria under review: none.") and "none today" not in none.scoring
 
 
 @pytest.mark.asyncio
@@ -717,10 +721,12 @@ def test_the_rows_own_issuer_level_wins_over_the_identifier():
     row = {"issuer_level": "waterschap", "document_identifier": "gmb-2024-1",
            "source_url": "https://zoek.officielebekendmakingen.nl/gmb-2024-1.html"}
     assert catalog_tools.row_issuer_level(row) == "waterschap"
-    assert catalog_tools.row_issuer_level({**row, "issuer_level": "unknown"}) == "unknown"
+    # "unknown" in the column says nothing: the identifier decides (gmb -> gemeente).
+    assert catalog_tools.row_issuer_level({**row, "issuer_level": "unknown"}) == "gemeente"
+    assert catalog_tools.row_issuer_level({"issuer_level": "unknown", "document_identifier": "x-1"}) == "unknown"
 
 
-@pytest.mark.parametrize("stored", [None, "", "Gemeentelijk", 3])
+@pytest.mark.parametrize("stored", [None, "", "unknown", "Gemeentelijk", 3])
 def test_without_a_known_issuer_level_the_identifier_decides(stored):
     row = {"document_identifier": "prb-2025-19188", "source_url": None}
     assert catalog_tools.row_issuer_level(row) == "provincie"  # no column at all
