@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from mcp_server import catalog_tools
+from mcp_server import catalog_tools, ranking
 
 
 def _measure(i: int, *, heat: int | None = None, completeness: float = 50.0) -> dict:
@@ -606,6 +606,36 @@ async def test_rank_measures_explains_each_score_and_declares_its_limits():
     assert result.context_used.site == "not_evaluated"
     assert any("same for every municipality" in c for c in result.caveats)
     assert result.weights["cost"].weight == pytest.approx(0.2)
+
+
+def _heat_rank_client():
+    return _rank_client([
+        {"id": "a", "name": "A", "slug": "a", "category": "heat",
+         "bgi_measure_scores": _full_scores(60), "measure_costs": _m2_costs(100, 6)},
+    ])
+
+
+@pytest.mark.asyncio
+async def test_a_heat_ranking_says_what_heat_measures_and_nothing_is_under_review():
+    """measure_miner#37 (2026-12-11): heat is outdoor thermal comfort, no longer under review."""
+    result = await catalog_tools.rank_measures(_heat_rank_client(), "GM0344", goal="heat")
+    assert any("Heat is outdoor thermal comfort" in c for c in result.caveats)
+    assert not any("under review" in c or "too high" in c for c in result.caveats)
+    assert not any(c.under_review for m in result.measures for c in m.contributions)
+    assert "under_review" not in result.scoring.replace("marked under_review, none today", "")
+
+
+@pytest.mark.asyncio
+async def test_a_ranking_that_leans_on_a_criterion_under_review_says_so(monkeypatch: pytest.MonkeyPatch):
+    """The mechanism stays for the next criterion under review (heat was one until #37)."""
+    monkeypatch.setattr(ranking, "UNDER_REVIEW_CRITERIA", {"heat": "being recomputed"})
+    result = await catalog_tools.rank_measures(_heat_rank_client(), "GM0344", goal="heat")
+    assert any(c.startswith("This ranking leans on heat, and its scores are under review (being recomputed)")
+               for c in result.caveats)
+    heat = next(c for c in result.measures[0].contributions if c.criterion == "heat")
+    assert heat.under_review and heat.note == "being recomputed"
+    balanced = await catalog_tools.rank_measures(_heat_rank_client(), "GM0344")
+    assert not any("leans on" in c for c in balanced.caveats)  # equal weights: heat does not lead
 
 
 @pytest.mark.asyncio
