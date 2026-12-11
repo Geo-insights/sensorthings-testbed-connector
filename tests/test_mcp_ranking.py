@@ -8,7 +8,7 @@ protects: the weights (the profile's cost row weighs the cost criterion, the goa
           the others, a dearer measure never ranks higher, a better score never ranks lower
 fails_when: a median over the live set, a lump sum or a per-tree price creeps into the
             cost comparison, or the ranking starts to depend on which measures are present
-no_claim: that the catalogue's scores are right (Geo-insights/measure_miner#37)
+no_claim: that the catalogue's scores are right (measure_miner computes them; #37 recompute 2026-12-11)
 """
 
 from __future__ import annotations
@@ -54,6 +54,29 @@ def _measure(slug: str, scores: dict[str, float] | None = None, costs: list[R.Co
 
 def _order(outcome: R.RankOutcome) -> list[str]:
     return [s.measure.key for s in outcome.ranked]
+
+
+# The lists as they were before the measure_miner#37 recompute of 2026-12-11 emptied them:
+# the mechanisms stay, so their tests set the lists themselves.
+_AUDIT_2026_12_10 = {
+    ("rooftop-agriculture", "heat"): "no heat parameter on record",
+    ("rooftop-agriculture", "flood"): "fewer than 2 flood parameters on record",
+    ("rooftop-agriculture", "biodiversity"): "fewer than 2 biodiversity parameters on record",
+    ("fen-meadow-rewetting", "flood"): "no flood parameter on record",
+    ("dynamic-dune-landscape", "biodiversity"): "fewer than 2 biodiversity parameters on record",
+    ("wadi-infiltration-swale", "drought"): "fewer than 2 drought parameters on record",
+}
+_HEAT_UNDER_REVIEW = {"heat": "heat score under review: it does not yet measure outdoor thermal comfort"}
+
+
+@pytest.fixture
+def old_audit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(R, "UNVERIFIABLE_SCORES", dict(_AUDIT_2026_12_10))
+
+
+@pytest.fixture
+def heat_under_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(R, "UNDER_REVIEW_CRITERIA", dict(_HEAT_UNDER_REVIEW))
 
 
 # -- Weights ------------------------------------------------------------------------
@@ -102,6 +125,7 @@ def test_a_missing_score_uses_the_frozen_reference_and_says_so():
     assert "no score" in (drought.note or "")
 
 
+@pytest.mark.usefixtures("old_audit")
 def test_a_score_under_review_is_not_used_even_when_stored():
     m = _measure("rooftop-agriculture", {"heat": 52, "flood": 62, "drought": 40, "biodiversity": 72})
     result = R.score_measure(m, _weights())
@@ -115,12 +139,20 @@ def test_a_score_under_review_is_not_used_even_when_stored():
 
 
 def test_the_unverifiable_list_is_versioned_and_names_real_goals():
-    assert R.UNVERIFIABLE_LIST_VERSION
+    assert R.UNVERIFIABLE_LIST_VERSION and R.UNDER_REVIEW_LIST_VERSION
     assert all(goal in R.GOAL_CRITERIA for _, goal in R.UNVERIFIABLE_SCORES)
+    assert all(criterion in R.CRITERIA for criterion in R.UNDER_REVIEW_CRITERIA)
+
+
+def test_after_the_recompute_nothing_is_unverifiable_or_under_review():
+    """measure_miner#37 (2026-12-11) removed the audited scores and redefined heat."""
+    assert R.UNVERIFIABLE_SCORES == {} and R.UNDER_REVIEW_CRITERIA == {}
+    scores = {m["slug"]: m["scores"] for m in SNAPSHOT["measures"]}
+    assert all(goal not in scores[slug] for slug, goal in _AUDIT_2026_12_10)
 
 
 def test_reference_values_are_derived_from_the_frozen_snapshot():
-    """They are constants; this shows where they come from (median of the real values on 2026-12-10)."""
+    """They are constants; this shows where they come from (median of the real values on 2026-12-11)."""
     assert SNAPSHOT["captured"] == R.REFERENCE_SNAPSHOT
     for goal in R.GOAL_CRITERIA:
         values = [m["scores"][goal] for m in SNAPSHOT["measures"]
@@ -180,10 +212,15 @@ def test_the_catalogue_estimate_is_only_checked_against_unit_and_metre_prices():
     assert per_m2.comparable and per_m2.capex == 120
 
 
-def test_on_the_snapshot_only_tree_trench_has_a_repriced_unit_row():
+def test_on_the_snapshot_no_unit_row_disagrees_with_the_catalogue_any_more():
+    # On 2026-12-10 tree-trench's measure_costs row (1,500, 2025) disagreed with the owner's
+    # price of 5,945; by 2026-12-11 the row itself says 5,945 (2026), so nothing is flagged.
+    # The check itself: test_a_per_unit_row_the_catalogue_has_repriced_is_not_shown_as_the_price.
     repriced = {m.key for m in _catalog()
                 if R.assess_cost(m.costs, m.unit_prices, m.catalogue_capex).price_source == "under_review"}
-    assert repriced == {"tree-trench"}
+    assert repriced == set()
+    trench = next(m for m in _catalog() if m.key == "tree-trench")
+    assert R.assess_cost(trench.costs, trench.unit_prices, trench.catalogue_capex).capex == 5945
 
 
 def test_missing_opex_does_not_make_a_measure_cheap():
@@ -270,14 +307,36 @@ def test_the_band_has_a_floor_and_widens_with_imputed_weight():
     full = R.score_measure(_measure("full", {**no_heat, "heat": 50}), weights)
     partial = R.score_measure(_measure("partial", {"heat": 50, "flood": 50, "biodiversity": 50}), weights)
     assert isinstance(full, R.Scored) and isinstance(partial, R.Scored)
+    assert full.high - full.final == pytest.approx(R.BAND_FLOOR)
+    assert partial.high - partial.final == pytest.approx(R.BAND_FLOOR + R.BAND_PER_MISSING * weights["drought"].weight)
+
+
+@pytest.mark.usefixtures("heat_under_review")
+def test_the_band_widens_with_weight_on_a_criterion_under_review():
+    weights = _weights()
+    no_heat = {"flood": 50, "drought": 50, "biodiversity": 50}
+    full = R.score_measure(_measure("full", {**no_heat, "heat": 50}), weights)
+    partial = R.score_measure(_measure("partial", {"heat": 50, "flood": 50, "biodiversity": 50}), weights)
+    assert isinstance(full, R.Scored) and isinstance(partial, R.Scored)
     heat = weights["heat"].weight
     assert full.high - full.final == pytest.approx(R.BAND_FLOOR + R.BAND_PER_UNDER_REVIEW * heat)
     assert partial.high - partial.final == pytest.approx(
         R.BAND_FLOOR + R.BAND_PER_MISSING * weights["drought"].weight + R.BAND_PER_UNDER_REVIEW * heat)
 
 
+def test_heat_scores_are_no_longer_flagged_under_review():
+    scored = R.score_measure(_measure("roof", {"heat": 65, "flood": 50, "drought": 50, "biodiversity": 50}),
+                             _weights("Heat-focused", "heat"))
+    assert isinstance(scored, R.Scored)
+    assert not any(v.under_review for v in scored.values)
+    heat = next(v for v in scored.values if v.criterion == "heat")
+    assert (heat.value, heat.imputed, heat.note) == (65, False, None)
+
+
+@pytest.mark.usefixtures("heat_under_review")
 def test_heat_scores_are_used_but_flagged_under_review():
-    # Owner decision 2026-12-10: the MCP flags the heat scores, it does not change them.
+    # Owner decision 2026-12-10: the MCP flags the scores of a criterion under review, it does
+    # not change them (heat was such a criterion until measure_miner#37).
     scored = R.score_measure(_measure("roof", {"heat": 65, "flood": 50, "drought": 50, "biodiversity": 50}),
                              _weights("Heat-focused", "heat"))
     assert isinstance(scored, R.Scored)
@@ -288,6 +347,7 @@ def test_heat_scores_are_used_but_flagged_under_review():
     assert not any(v.under_review for v in scored.values if v.criterion != "heat")
 
 
+@pytest.mark.usefixtures("heat_under_review")
 def test_an_imputed_heat_value_is_imputed_not_under_review():
     scored = R.score_measure(_measure("x", {"flood": 50, "drought": 50, "biodiversity": 50}), _weights())
     assert isinstance(scored, R.Scored)
@@ -295,6 +355,7 @@ def test_an_imputed_heat_value_is_imputed_not_under_review():
     assert heat.imputed and not heat.under_review
 
 
+@pytest.mark.usefixtures("heat_under_review")
 def test_a_heat_led_ranking_does_not_single_out_one_measure():
     # With heat under review, the first tier of a heat-focused ranking holds more than one
     # measure: the band reflects that the heat order is not settled.
@@ -409,6 +470,7 @@ def test_rows_from_postgrest_are_read_defensively():
         {"heat": 30.0}
 
 
+@pytest.mark.usefixtures("old_audit")
 def test_an_unranked_measure_gets_one_short_reason():
     """2026-12-10: a limit=3 answer carried ~14 unranked measures with four long sentences each."""
     gap = R.score_measure(_measure("riparian", {"biodiversity": 57}), _weights("Biodiversity-first"))

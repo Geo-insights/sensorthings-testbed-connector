@@ -13,7 +13,14 @@ weakest_criterion. V3's Q is left out on purpose: it is renormalised over the ac
 so adding a measure can reorder the others, and it cannot be split into contributions.
 V3's uncertainty band, 0.30 * (1 - completeness) (ranking_engine.py:403-418), is kept
 with a floor, because a band of 0 for a fully scored measure claims a precision the
-catalogue does not have, and widened for weight on a criterion under review (heat).
+catalogue does not have, and widened for weight on a criterion under review (none since
+the measure_miner#37 recompute of 2026-12-11; the mechanism stays).
+
+Goal scores. heat, flood, drought and biodiversity are measure_miner's goal scores, computed
+with its pick rule (Geo-insights/measure_miner#37, 2026-12-11): per parameter the row with
+the highest confidence, then a Dutch region, then the latest, then the median. Heat is
+outdoor thermal comfort for people on the street: shade counts only where it is recorded,
+and surface or indoor cooling is not counted as air cooling.
 
 Frozen values. Imputation uses REFERENCE_VALUES, fixed per methodology version and
 derived once from the catalogue as it was on REFERENCE_SNAPSHOT (the derivation is
@@ -71,46 +78,39 @@ BAND_PER_UNDER_REVIEW = 15.0
 # Reference values (0-100) used when a criterion has no usable value: the median of the
 # real values in the catalogue snapshot of REFERENCE_SNAPSHOT (goal scores without the
 # UNVERIFIABLE_SCORES; cost over the measures with a per-m2 capex and opex).
-REFERENCE_SNAPSHOT = "2026-12-10"
+REFERENCE_SNAPSHOT = "2026-12-11"
 REFERENCE_VALUES: dict[str, float] = {
-    "heat": 29.5,
-    "flood": 42.0,
-    "drought": 33.0,
-    "biodiversity": 53.0,
+    "heat": 23.0,
+    "flood": 41.0,
+    "drought": 27.0,
+    "biodiversity": 58.0,
     "cost": 53.3,
 }
 
-# Scores that cannot be recomputed from at least two real parameters (catalog audit of
-# 2026-12-10, a re-run of measure_miner's goal_scores formula over measure_performance).
-# They are treated as missing until the miner recomputes them (Geo-insights/measure_miner#37).
-UNVERIFIABLE_LIST_VERSION = "catalog-audit-2026-12-10"
-UNVERIFIABLE_SCORES: dict[tuple[str, str], str] = {
-    ("rooftop-agriculture", "heat"): "no heat parameter on record",
-    ("rooftop-agriculture", "flood"): "fewer than 2 flood parameters on record",
-    ("rooftop-agriculture", "biodiversity"): "fewer than 2 biodiversity parameters on record",
-    ("fen-meadow-rewetting", "flood"): "no flood parameter on record",
-    ("dynamic-dune-landscape", "biodiversity"): "fewer than 2 biodiversity parameters on record",
-    ("wadi-infiltration-swale", "drought"): "fewer than 2 drought parameters on record",
-}
+# Stored scores that cannot be recomputed from the catalogue's own parameters, keyed by
+# (slug, goal): treated as missing (imputed) even when a score is on record. Empty since
+# the measure_miner#37 recompute of 2026-12-11 removed every unscorable score from the
+# catalogue (the six listed by the catalog audit of 2026-12-10 no longer exist); the
+# mechanism stays for the next audit.
+UNVERIFIABLE_LIST_VERSION = "measure-miner-37-recompute-2026-12-11: unscorable scores removed from the catalogue"
+UNVERIFIABLE_SCORES: dict[tuple[str, str], str] = {}
 
 # Criteria whose every score is under review, with the note shown on each of them. The
 # values are used as they are (owner decision 2026-12-10: the MCP flags scores it cannot
 # trust, it does not fix them), so they count towards completeness, but every
-# contribution says so and the score_range widens (BAND_PER_UNDER_REVIEW). Heat today
-# measures roof and building cooling as much as cooling where people walk; it is being
-# redefined as outdoor thermal comfort and recomputed (Geo-insights/measure_miner#37).
-UNDER_REVIEW_LIST_VERSION = "owner-decision-2026-12-10"
-UNDER_REVIEW_CRITERIA: dict[str, str] = {
-    "heat": "heat score under review: it does not yet measure outdoor thermal comfort (cooling where people "
-            "walk) and is being recomputed; roof measures are probably placed too high by it",
-}
+# contribution says so and the score_range widens (BAND_PER_UNDER_REVIEW). Empty since
+# 2026-12-11: heat, the one criterion listed, was redefined as outdoor thermal comfort and
+# recomputed (Geo-insights/measure_miner#37). The mechanism stays for the next criterion.
+UNDER_REVIEW_LIST_VERSION = "measure-miner-37-recompute-2026-12-11: heat no longer under review"
+UNDER_REVIEW_CRITERIA: dict[str, str] = {}
 
 # A per-unit or per-metre measure_costs row is checked against the catalogue's own
 # estimate (bgi_measures.capex_cost_estimate_per_m2). Despite the column's name, for
 # every measure priced per unit or per metre on 2026-12-10 it holds that unit's price and
 # equals the measure_costs row, except where the owner has since set a new price
-# (tree-trench: 5,945 against a 2025 row of 1,500). A disagreement means the row may be
-# stale, so neither number is shown as the price.
+# (tree-trench: 5,945 against a 2025 row of 1,500, until the row was repriced by
+# 2026-12-11). A disagreement means the row may be stale, so neither number is shown as
+# the price.
 _ESTIMATE_CHECKED_BASES = ("per_unit", "per_linear_m")
 _ESTIMATE_REL_TOLERANCE = 0.01
 
