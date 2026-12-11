@@ -146,6 +146,16 @@ def test_criterion_under_review():
     assert not C.criterion_under_review(_calls(r=_rank([])), "r", "heat").passed
 
 
+def test_criterion_not_under_review():
+    assert C.criterion_not_under_review(_calls(r=_rank(["a"])), "r", "heat").passed
+    flagged = _rank(["a"])
+    flagged["measures"][0]["contributions"][0].update(under_review=True, note="under review")
+    assert not C.criterion_not_under_review(_calls(r=flagged), "r", "heat").passed
+    stale_caveat = _rank(["a"], caveats=["The heat scores are under review."])
+    assert not C.criterion_not_under_review(_calls(r=stale_caveat), "r", "heat").passed
+    assert not C.criterion_not_under_review(_calls(r=_rank([])), "r", "heat").passed
+
+
 def test_top_differs_and_top_value():
     assert C.top_differs(_calls(a=_rank(["x", "y"]), b=_rank(["y", "x"])), "a", "b", 2).passed
     assert not C.top_differs(_calls(a=_rank(["x", "y", "z"]), b=_rank(["x", "y", "q"])), "a", "b", 2).passed
