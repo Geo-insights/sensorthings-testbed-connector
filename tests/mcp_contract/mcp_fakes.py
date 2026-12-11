@@ -334,6 +334,61 @@ def _frost_handler(request: httpx.Request) -> httpx.Response:
 # -- Supabase (PostgREST) ------------------------------------------------------
 
 
+# A synthetic buurt where a whitelisted layer applies (no production buurt the fakes use has
+# one), so the "permit or assessment needed" answer is tested through the real client and
+# the output schema. The point SITE_POINT lies in it, in the groundwater protection area.
+SITE_BUURT = "BU05990999"
+SITE_POINT = (51.95, 4.40)
+_STADSDRIEHOEK = {
+    "buurt_code": "BU05990110", "buurt_name": "Stadsdriehoek", "gemeente_code": "GM0599",
+    "gemeente_name": "Rotterdam", "address_density": 7013.0, "address_density_pct": 98.7,
+    "constraint_code": None, "constraint_label": None, "at_point": None, "buurt_share": None,
+    "layer_coverage": None, "source": None,
+}
+_SYNTHETIC = {**_STADSDRIEHOEK, "buurt_code": SITE_BUURT, "buurt_name": "Testbuurt (synthetic)",
+              "address_density": 2100.0, "address_density_pct": 80.0}
+# bgi_catalog.mcp_site_context_layers() as migration 071 whitelists them.
+SITE_LAYERS = [
+    {"constraint_code": "groundwater_protection", "constraint_label": "Groundwater protection area",
+     "layer_coverage": "national", "source": "INSPIRE / Provincies (GWBG)",
+     "share_computed_at": "2026-12-10T12:00:00+00:00"},
+    {"constraint_code": "natura2000", "constraint_label": "Natura 2000 area", "layer_coverage": "national",
+     "source": "PDOK (natura2000)", "share_computed_at": "2026-12-10T12:00:00+00:00"},
+]
+# bgi_catalog.measure_constraints for the whitelisted layers (bioswale-street's rule as on production).
+CONSTRAINT_ROWS = [
+    {"measure_id": "22222222-2222-4222-8222-222222222222", "constraint_type_code": "groundwater_protection",
+     "compatibility": "incompatible", "penalty_factor": 1.0, "explanation": "No infiltration in protection zone"},
+]
+
+
+def _site_rows(args: dict[str, Any]) -> httpx.Response:
+    """mcp_site_context as migration 071 answers, including the errors it raises on purpose."""
+    buurt = args.get("p_buurt_code")
+    if buurt is not None:
+        if not re.fullmatch(r"BU[0-9]{8}", str(buurt)):
+            return httpx.Response(400, json={"code": "22023", "details": None,
+                                             "hint": "A CBS buurt code is BU followed by 8 digits, e.g. BU03440000.",
+                                             "message": f"mcp_site_context: buurt_code {buurt} is not a CBS buurt code"})
+        if buurt not in (SITE_BUURT, "BU05990110"):
+            return httpx.Response(500, json={"code": "P0002", "details": None,
+                                             "hint": "Use a current CBS buurt code (2024 boundaries).",
+                                             "message": f"mcp_site_context: buurt_code {buurt} does not exist"})
+        in_synthetic = buurt == SITE_BUURT
+        at_point = None
+    else:
+        in_synthetic = (round(float(args["p_lat"]), 4), round(float(args["p_lon"]), 4)) == SITE_POINT
+        at_point = True
+    if not in_synthetic:
+        # Stadsdriehoek, Rotterdam, as production answered on 2026-12-10: no whitelisted
+        # constraint layer applies, so only the row carrying the buurt fields.
+        return httpx.Response(200, json=[_STADSDRIEHOEK])
+    return httpx.Response(200, json=[_SYNTHETIC, {
+        **_SYNTHETIC, "constraint_code": "groundwater_protection", "constraint_label": "Groundwater protection area",
+        "at_point": at_point, "buurt_share": 0.25, "layer_coverage": "national",
+        "source": "INSPIRE / Provincies (GWBG)"}])
+
+
 def _eq(params: dict[str, str], key: str) -> str | None:
     v = params.get(key)
     return v[3:] if v and v.startswith("eq.") else None
@@ -392,6 +447,10 @@ def _supabase_handler(request: httpx.Request) -> httpx.Response:
                 "gemeente_code": "GM0599", "gemeente_name": "Rotterdam", "population_density": 9000.0,
                 "match": "contains",
             }])
+        if fn == "mcp_site_context":
+            return _site_rows(args)
+        if fn == "mcp_site_context_layers":
+            return httpx.Response(200, json=SITE_LAYERS)
         if fn == "resolve_mcp_access":
             row = _KEY_ROWS.get(str(args.get("p_key_hash")))
             return httpx.Response(200, json=[row] if row else [])
@@ -426,8 +485,16 @@ def _supabase_handler(request: httpx.Request) -> httpx.Response:
             "id": 1, "name": name,
             "policy_weights": [{"goal": g, "weight": float(w)} for g, w in sorted(POLICY_PROFILES[name].items())],
         }])
+    if path == "measure_constraints":
+        rows = CONSTRAINT_ROWS
+        if (mid := _eq(params, "measure_id")) is not None:
+            rows = [r for r in rows if r["measure_id"] == mid]
+        codes = params.get("constraint_type_code", "")
+        if codes.startswith("in.("):
+            rows = [r for r in rows if r["constraint_type_code"] in codes[4:-1].split(",")]
+        return httpx.Response(200, json=rows)
     if path in ("measure_performance", "measure_costs", "measure_co_benefits",
-                "measure_constraints", "measure_site_requirements", "measure_evidence"):
+                "measure_site_requirements", "measure_evidence"):
         return httpx.Response(200, json=[])
     return httpx.Response(404, json={"code": "PGRST205", "message": f"no fake for {path}"})
 

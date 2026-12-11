@@ -647,7 +647,7 @@
   {
     "name": "get_latest_readings",
     "title": "Get Latest Environmental Readings",
-    "description": "Get the most recent environmental reading of each sensor near a point.\n\n    Returns one reading per datastream within radius_km, nearest first, each with\n    parameter, value, unit, timestamp, station_name, lat, lon, distance_km, source and\n    source_attribution. truncated=true means more datastreams lie in the radius than one\n    query can scan: narrow the radius or name a parameter. For a time series use\n    get_readings_history.\n\n    No readings usually means no sensor in the radius measures that parameter: widen the\n    radius, or check get_data_freshness for a source that is offline.\n    ",
+    "description": "Get the most recent environmental reading of each sensor near a point.\n\n    Returns one reading per sensor and parameter within radius_km, nearest first, each with\n    parameter, value, unit, timestamp, age_seconds, station_name, lat, lon, distance_km,\n    source and source_attribution. truncated=true means more datastreams lie in the radius\n    than one query can scan: narrow the radius or name a parameter. For a time series use\n    get_readings_history.\n\n    Quality: values outside the physically possible range are left out and counted in\n    withheld (with the bounds and their source); mention them, never quote them. Readings\n    older than 24 h, far from the official stations nearby, or an official value just below\n    zero carry flags: show the flag with the value. A sensor that two networks publish is\n    shown once, the other copy in also_published_as.\n\n    An empty result carries empty_reason: which sources measure the parameter and whether\n    they are online. Follow it: widen the radius, or pick a source that is live.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -720,6 +720,40 @@
     },
     "outputSchema": {
       "$defs": {
+        "EmptyReason": {
+          "properties": {
+            "code": {
+              "description": "no_source_measures_parameter: no source in Geo-Insights measures it anywhere. no_station_in_radius: sources measure it, none within the radius (see sources and their status). stations_without_observations: stations exist in the radius but have sent nothing. all_withheld: every reading was outside the physically possible range (see withheld)",
+              "enum": [
+                "no_source_measures_parameter",
+                "no_station_in_radius",
+                "stations_without_observations",
+                "all_withheld"
+              ],
+              "title": "Code",
+              "type": "string"
+            },
+            "message": {
+              "description": "The reason in words, naming the sources",
+              "title": "Message",
+              "type": "string"
+            },
+            "sources": {
+              "description": "The sources that measure the parameter, with their state",
+              "items": {
+                "$ref": "#/$defs/SourceState"
+              },
+              "title": "Sources",
+              "type": "array"
+            }
+          },
+          "required": [
+            "code",
+            "message"
+          ],
+          "title": "EmptyReason",
+          "type": "object"
+        },
         "Reading": {
           "properties": {
             "parameter": {
@@ -765,6 +799,19 @@
               ],
               "default": null,
               "title": "Timestamp"
+            },
+            "age_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Age of the reading when the call was made",
+              "title": "Age Seconds"
             },
             "station_name": {
               "title": "Station Name",
@@ -814,6 +861,22 @@
               "default": null,
               "description": "Distance from the requested point",
               "title": "Distance Km"
+            },
+            "flags": {
+              "description": "Reasons to doubt or qualify this reading (stale, outlier, below_zero); empty when there are none. Mention a flag whenever you show a flagged value",
+              "items": {
+                "$ref": "#/$defs/ReadingFlag"
+              },
+              "title": "Flags",
+              "type": "array"
+            },
+            "also_published_as": {
+              "description": "The same physical sensor as published by another source (Samen Meten republishes Sensor.Community and Ohnics sensors, usually later and hourly). Merged into this reading, the newest, so the sensor is counted once",
+              "items": {
+                "$ref": "#/$defs/TwinReading"
+              },
+              "title": "Also Published As",
+              "type": "array"
             }
           },
           "required": [
@@ -824,6 +887,215 @@
             "source_attribution"
           ],
           "title": "Reading",
+          "type": "object"
+        },
+        "ReadingFlag": {
+          "properties": {
+            "code": {
+              "description": "stale: older than 24 hours, not a current value. outlier: far from the official stations (or, without one nearby, the other sensors) within the radius; it may be a real local peak, but do not present it as typical. below_zero: an official station's value just below zero, within its measurement uncertainty: report it as about zero",
+              "enum": [
+                "stale",
+                "outlier",
+                "below_zero"
+              ],
+              "title": "Code",
+              "type": "string"
+            },
+            "detail": {
+              "description": "Why, in words, with the threshold and its source",
+              "title": "Detail",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "detail"
+          ],
+          "title": "ReadingFlag",
+          "type": "object"
+        },
+        "SourceState": {
+          "properties": {
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "display_name": {
+              "title": "Display Name",
+              "type": "string"
+            },
+            "status": {
+              "description": "fresh, stale or offline as in get_data_freshness, or unknown when it could not be checked",
+              "title": "Status",
+              "type": "string"
+            },
+            "latest_observation": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Latest Observation"
+            }
+          },
+          "required": [
+            "source",
+            "display_name",
+            "status"
+          ],
+          "title": "SourceState",
+          "type": "object"
+        },
+        "TwinReading": {
+          "description": "The same physical sensor, published by another source.",
+          "properties": {
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "station_name": {
+              "title": "Station Name",
+              "type": "string"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value"
+            },
+            "timestamp": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Timestamp"
+            }
+          },
+          "required": [
+            "source",
+            "station_name"
+          ],
+          "title": "TwinReading",
+          "type": "object"
+        },
+        "WithheldExample": {
+          "properties": {
+            "station_name": {
+              "title": "Station Name",
+              "type": "string"
+            },
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value"
+            },
+            "timestamp": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Timestamp"
+            }
+          },
+          "required": [
+            "station_name",
+            "source"
+          ],
+          "title": "WithheldExample",
+          "type": "object"
+        },
+        "WithheldGroup": {
+          "description": "Readings left out of the answer because they are physically impossible.",
+          "properties": {
+            "parameter": {
+              "title": "Parameter",
+              "type": "string"
+            },
+            "reason": {
+              "const": "outside_physical_bounds",
+              "default": "outside_physical_bounds",
+              "title": "Reason",
+              "type": "string"
+            },
+            "count": {
+              "description": "Readings of this parameter left out",
+              "title": "Count",
+              "type": "integer"
+            },
+            "bounds": {
+              "description": "The range a value can physically take, in unit_display",
+              "title": "Bounds",
+              "type": "string"
+            },
+            "unit_display": {
+              "default": "",
+              "title": "Unit Display",
+              "type": "string"
+            },
+            "bounds_source": {
+              "description": "Where the bounds come from",
+              "title": "Bounds Source",
+              "type": "string"
+            },
+            "examples": {
+              "description": "Up to 5 of them",
+              "items": {
+                "$ref": "#/$defs/WithheldExample"
+              },
+              "title": "Examples",
+              "type": "array"
+            }
+          },
+          "required": [
+            "parameter",
+            "count",
+            "bounds",
+            "bounds_source"
+          ],
+          "title": "WithheldGroup",
           "type": "object"
         }
       },
@@ -883,6 +1155,32 @@
           "description": "More datastreams lie in the radius than one query can scan; results may miss some nearby stations. Narrow the radius or add a parameter.",
           "title": "Truncated",
           "type": "boolean"
+        },
+        "withheld": {
+          "description": "Readings in the radius left out because they are outside the physically possible range, per parameter with the bounds and their source. Say so when you summarise the readings; never quote them as measurements",
+          "items": {
+            "$ref": "#/$defs/WithheldGroup"
+          },
+          "title": "Withheld",
+          "type": "array"
+        },
+        "twins_merged": {
+          "default": 0,
+          "description": "Readings merged into another source's reading of the same sensor (see also_published_as)",
+          "title": "Twins Merged",
+          "type": "integer"
+        },
+        "empty_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EmptyReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set when readings is empty: why nothing was found"
         }
       },
       "required": [
@@ -1646,7 +1944,7 @@
   {
     "name": "get_policy_requirements",
     "title": "Get Municipality Policy Requirements",
-    "description": "Get the BGI policy requirements published for a Dutch municipality.\n\n    Extracted from Officiele Bekendmakingen (official government publications): what is\n    required, recommended or subsidized, ordered by type and newest document first, with\n    document titles, dates, amounts and source URLs. truncated=true means more are on\n    record: raise limit or filter by measure_slug.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "description": "Get the BGI policy requirements published for a Dutch municipality.\n\n    Extracted from Officiele Bekendmakingen (official government publications): what is\n    required, recommended or subsidized, with document titles, dates, amounts and source\n    URLs. Each rule has an issuer_level: the municipality's own rules (gemeente) come first,\n    then those of the province, water board or state; issuer_counts gives the split. Within\n    each, by type and newest document first. truncated=true means more are on record: raise\n    limit, filter by measure_slug or by issuer_level.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1685,6 +1983,27 @@
           "minimum": 1,
           "title": "Limit",
           "type": "integer"
+        },
+        "issuer_level": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only rules of this issuer: gemeente (the municipality's own), provincie, waterschap, rijk, or unknown. Leave out for all",
+          "enum": [
+            "gemeente",
+            "provincie",
+            "waterschap",
+            "rijk",
+            "unknown",
+            null
+          ],
+          "title": "Issuer Level"
         }
       },
       "required": [
@@ -1828,6 +2147,19 @@
               ],
               "title": "Validity",
               "type": "string"
+            },
+            "issuer_level": {
+              "default": "unknown",
+              "description": "Who issued the document, from its official publication type: gemeente (gmb-, the municipality's own rule), provincie (prb-), waterschap (wsb-), rijk (stcrt-); unknown when the document identifier and URL do not say. Present rules of other authorities as such, not as the municipality's own",
+              "enum": [
+                "gemeente",
+                "provincie",
+                "waterschap",
+                "rijk",
+                "unknown"
+              ],
+              "title": "Issuer Level",
+              "type": "string"
             }
           },
           "required": [
@@ -1849,12 +2181,41 @@
           "title": "Gemeente Name",
           "type": "string"
         },
+        "issuer_level": {
+          "anyOf": [
+            {
+              "enum": [
+                "gemeente",
+                "provincie",
+                "waterschap",
+                "rijk",
+                "unknown"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The issuer_level filter, as given (None: every issuer)",
+          "title": "Issuer Level"
+        },
         "requirements": {
+          "description": "The municipality's own rules (issuer_level gemeente) first, then those of other authorities (provincie, waterschap, rijk, unknown); within each, by type and newest first",
           "items": {
             "$ref": "#/$defs/PolicyRequirement"
           },
           "title": "Requirements",
           "type": "array"
+        },
+        "issuer_counts": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "description": "Requirements found per issuer_level, before limit: how many are the municipality's own (gemeente) and how many come from other authorities",
+          "title": "Issuer Counts",
+          "type": "object"
         },
         "count": {
           "title": "Count",
@@ -1898,7 +2259,7 @@
   {
     "name": "get_readings_history",
     "title": "Get Historical Readings",
-    "description": "Get the readings of one parameter near a point over a time range (at most 30 days).\n\n    For trends and comparisons: unlike get_latest_readings, it returns every observation\n    in the window. Returns up to 100 stations, nearest first, each with distance_km and\n    its readings in time order, plus the parameter's unit and the time range covered.\n\n    Hosts that support MCP Apps show the result as an interactive chart; other clients\n    get the same structured result.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "description": "Get the readings of one parameter near a point over a time range (at most 30 days).\n\n    For trends and comparisons. Returns the nearest max_stations stations (default 5),\n    each with distance_km and its readings in time order: by default hourly means\n    (samples = observations averaged), or every observation with aggregate=\"raw\".\n    limit caps the readings per station. The answer stays under about 90 kB: when\n    something is left out, truncated is true and truncation_note says what and how to\n    narrow the request; the newest data is always kept. Values outside the physically\n    possible range are left out and counted in withheld. A sensor that two sources publish\n    is one station (the other copy in also_published_as); a station's notes say what to\n    mention with its readings.\n\n    Hosts that support MCP Apps show the result as an interactive chart; other clients\n    get the same structured result.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1979,6 +2340,28 @@
           "minimum": 1,
           "title": "Limit",
           "type": "integer"
+        },
+        "aggregate": {
+          "default": "hourly",
+          "description": "hourly: one mean per station per hour (the default, compact); raw: every observation",
+          "enum": [
+            "hourly",
+            "raw"
+          ],
+          "title": "Aggregate",
+          "type": "string"
+        },
+        "max_stations": {
+          "default": 5,
+          "description": "How many of the nearest stations to return, 1 to 25",
+          "examples": [
+            3,
+            10
+          ],
+          "maximum": 25,
+          "minimum": 1,
+          "title": "Max Stations",
+          "type": "integer"
         }
       },
       "required": [
@@ -1994,6 +2377,7 @@
         "HistoryReading": {
           "properties": {
             "timestamp": {
+              "description": "The observation time; with hourly aggregation the start of the hour (UTC)",
               "title": "Timestamp",
               "type": "string"
             },
@@ -2013,6 +2397,7 @@
                 }
               ],
               "default": null,
+              "description": "The value; with hourly aggregation the mean of the hour",
               "title": "Value"
             },
             "unit": {
@@ -2024,6 +2409,19 @@
               "description": "The unit as people write it (°C, µg/m³): use this when showing a value; unit is the formal UCUM code (Cel, ug/m3)",
               "title": "Unit Display",
               "type": "string"
+            },
+            "samples": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "With hourly aggregation: the observations averaged",
+              "title": "Samples"
             }
           },
           "required": [
@@ -2090,6 +2488,22 @@
               },
               "title": "Readings",
               "type": "array"
+            },
+            "also_published_as": {
+              "description": "The same physical sensor as published by another source (Samen Meten republishes Sensor.Community and Ohnics sensors). Left out as a station of its own, so the sensor is counted once in any average or comparison",
+              "items": {
+                "$ref": "#/$defs/TwinStation"
+              },
+              "title": "Also Published As",
+              "type": "array"
+            },
+            "notes": {
+              "description": "What to say along with these readings, e.g. official values just below zero that mean about zero",
+              "items": {
+                "type": "string"
+              },
+              "title": "Notes",
+              "type": "array"
             }
           },
           "required": [
@@ -2099,6 +2513,124 @@
             "readings"
           ],
           "title": "StationHistory",
+          "type": "object"
+        },
+        "TwinStation": {
+          "description": "The same physical sensor, published by another source.",
+          "properties": {
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "station_name": {
+              "title": "Station Name",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "station_name"
+          ],
+          "title": "TwinStation",
+          "type": "object"
+        },
+        "WithheldExample": {
+          "properties": {
+            "station_name": {
+              "title": "Station Name",
+              "type": "string"
+            },
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value"
+            },
+            "timestamp": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Timestamp"
+            }
+          },
+          "required": [
+            "station_name",
+            "source"
+          ],
+          "title": "WithheldExample",
+          "type": "object"
+        },
+        "WithheldGroup": {
+          "description": "Readings left out of the answer because they are physically impossible.",
+          "properties": {
+            "parameter": {
+              "title": "Parameter",
+              "type": "string"
+            },
+            "reason": {
+              "const": "outside_physical_bounds",
+              "default": "outside_physical_bounds",
+              "title": "Reason",
+              "type": "string"
+            },
+            "count": {
+              "description": "Readings of this parameter left out",
+              "title": "Count",
+              "type": "integer"
+            },
+            "bounds": {
+              "description": "The range a value can physically take, in unit_display",
+              "title": "Bounds",
+              "type": "string"
+            },
+            "unit_display": {
+              "default": "",
+              "title": "Unit Display",
+              "type": "string"
+            },
+            "bounds_source": {
+              "description": "Where the bounds come from",
+              "title": "Bounds Source",
+              "type": "string"
+            },
+            "examples": {
+              "description": "Up to 5 of them",
+              "items": {
+                "$ref": "#/$defs/WithheldExample"
+              },
+              "title": "Examples",
+              "type": "array"
+            }
+          },
+          "required": [
+            "parameter",
+            "count",
+            "bounds",
+            "bounds_source"
+          ],
+          "title": "WithheldGroup",
           "type": "object"
         }
       },
@@ -2123,14 +2655,52 @@
           "type": "string"
         },
         "total_readings": {
+          "description": "Readings (or hourly means) returned, over all stations",
           "title": "Total Readings",
           "type": "integer"
         },
+        "aggregation": {
+          "default": "raw",
+          "description": "hourly: one mean per station per hour; raw: every observation",
+          "enum": [
+            "hourly",
+            "raw"
+          ],
+          "title": "Aggregation",
+          "type": "string"
+        },
         "truncated": {
           "default": false,
-          "description": "Something was left out: a station had more readings in the window than limit (each station keeps its newest limit readings), or more stations lie in the radius than are returned. Raise limit, shorten the window or narrow the radius.",
+          "description": "Something was left out; truncation_note says what. The newest data is always kept.",
           "title": "Truncated",
           "type": "boolean"
+        },
+        "truncation_note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What was left out and how to narrow the request",
+          "title": "Truncation Note"
+        },
+        "withheld": {
+          "description": "Observations left out because they are outside the physically possible range",
+          "items": {
+            "$ref": "#/$defs/WithheldGroup"
+          },
+          "title": "Withheld",
+          "type": "array"
+        },
+        "twins_merged": {
+          "default": 0,
+          "description": "Stations left out because they are another source's copy of a returned station (see also_published_as)",
+          "title": "Twins Merged",
+          "type": "integer"
         }
       },
       "required": [
@@ -2388,7 +2958,7 @@
   {
     "name": "rank_measures",
     "title": "Rank BGI Measures for Municipality",
-    "description": "Rank the BGI catalogue with a policy profile, best first, and explain each score.\n\n    final_score is the weighted sum of heat, flood, drought, biodiversity and cost (per m2),\n    with the weights of the policy profile; each measure lists its contributions, tier,\n    score_range, completeness and cost with its unit. Not place-specific yet: no site or\n    local policy is used, so every municipality gets the same order (see caveats).\n    Measures with too few real scores are listed under insufficient_data. Run it with\n    different policy profiles to see how priorities change the ranking.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "description": "Rank the BGI catalogue with a policy profile, best first, and explain each score.\n\n    final_score is the weighted sum of heat, flood, drought, biodiversity and cost (per m2),\n    with the weights of the policy profile; each measure lists its contributions, tier,\n    score_range, completeness and cost with its unit. The order is the same for every\n    municipality and site (see caveats). With a site (lat and lon, or buurt_code, inside the\n    municipality) each measure also shows feasibility and the protected areas that apply\n    there (a permit or assessment is needed) and its urban_form_fit: information only, never\n    part of the score. Measures with too few real scores are listed under insufficient_data\n    with a short reason. Run it with different policy profiles to see how priorities change\n    the ranking.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2444,6 +3014,50 @@
           "minimum": 1,
           "title": "Limit",
           "type": "integer"
+        },
+        "lat": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Latitude of the site, WGS84, with lon (e.g. 52.0905 for Lombok, Utrecht). The point must lie in the municipality. Checks constraints and urban form at the point; information only, never changes the order",
+          "maximum": 53.6,
+          "minimum": 50.7,
+          "title": "Lat"
+        },
+        "lon": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Longitude of the site, WGS84, with lat (e.g. 5.096)",
+          "maximum": 7.25,
+          "minimum": 3.3,
+          "title": "Lon"
+        },
+        "buurt_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "CBS neighbourhood code (BU + 4 digits of the municipality + 4 characters, e.g. BU03440123) instead of lat/lon; get_context_summary gives it for a point. Checks constraints and urban form for the whole buurt; information only. Amsterdam's lettered codes (BU0363AD01) are not accepted by the site check yet: give lat/lon of a point in the buurt instead",
+          "pattern": "^BU\\d{4}[0-9A-Za-z]{4}$",
+          "title": "Buurt Code"
         }
       },
       "required": [
@@ -2543,53 +3157,25 @@
         },
         "InsufficientMeasure": {
           "properties": {
-            "measure_id": {
-              "title": "Measure Id",
+            "slug": {
+              "description": "The measure's slug (its UUID if it has none), for get_measure_detail",
+              "title": "Slug",
               "type": "string"
             },
             "name": {
               "title": "Name",
               "type": "string"
             },
-            "slug": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Slug"
-            },
-            "goal_completeness": {
-              "description": "Share of the goal weight on real scores (below 0.6)",
-              "title": "Goal Completeness",
-              "type": "number"
-            },
-            "missing": {
-              "description": "Goal criteria without a usable score",
-              "items": {
-                "type": "string"
-              },
-              "title": "Missing",
-              "type": "array"
-            },
-            "reasons": {
-              "items": {
-                "type": "string"
-              },
-              "title": "Reasons",
-              "type": "array"
+            "reason": {
+              "description": "Which goal scores are missing or under review",
+              "title": "Reason",
+              "type": "string"
             }
           },
           "required": [
-            "measure_id",
+            "slug",
             "name",
-            "goal_completeness",
-            "missing",
-            "reasons"
+            "reason"
           ],
           "title": "InsufficientMeasure",
           "type": "object"
@@ -2604,11 +3190,28 @@
               "type": "string"
             },
             "site": {
-              "const": "not_evaluated",
               "default": "not_evaluated",
-              "description": "No site or neighbourhood was checked",
+              "description": "point / buurt: the site given was checked for constraints and urban form (information only); not_evaluated: no site was given; unavailable: a site was given but the site check could not run (see caveats)",
+              "enum": [
+                "point",
+                "buurt",
+                "not_evaluated",
+                "unavailable"
+              ],
               "title": "Site",
               "type": "string"
+            },
+            "site_detail": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SiteDetail"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "What the site check found, when it ran"
             }
           },
           "title": "RankContext",
@@ -2835,11 +3438,54 @@
               "$ref": "#/$defs/RankCost"
             },
             "feasibility": {
-              "const": "not_evaluated",
               "default": "not_evaluated",
-              "description": "Whether the measure fits a site. not_evaluated: no site was checked (constraints such as monuments, Natura 2000 or cables are not part of this ranking)",
+              "description": "Information only, never part of the score. permit_or_assessment_needed: a protected area applies at the site (see constraints); no_known_constraint: none of the national layers applies; not_evaluated: no site was given, or a layer that does not cover the whole country found nothing. Cables, space and soil are never checked",
+              "enum": [
+                "permit_or_assessment_needed",
+                "no_known_constraint",
+                "not_evaluated"
+              ],
               "title": "Feasibility",
               "type": "string"
+            },
+            "constraints": {
+              "description": "The constraint layers that apply at the site",
+              "items": {
+                "$ref": "#/$defs/SiteConstraint"
+              },
+              "title": "Constraints",
+              "type": "array"
+            },
+            "urban_form_fit": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "fits",
+                    "unlikely_fit",
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Information only, not a screen: the buurt's density class against the catalogue's urban_form_suitability (a heuristic). None: no site was given",
+              "title": "Urban Form Fit"
+            },
+            "urban_form_note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Why urban_form_fit says what it says",
+              "title": "Urban Form Note"
             },
             "scale": {
               "anyOf": [
@@ -2907,6 +3553,247 @@
             "cost_score"
           ],
           "title": "RankedMeasure",
+          "type": "object"
+        },
+        "SiteConstraint": {
+          "properties": {
+            "code": {
+              "description": "The constraint layer: natura2000, groundwater_protection or monument_zone (protected townscapes only)",
+              "title": "Code",
+              "type": "string"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "at_point": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "For a point: whether the point lies in the area",
+              "title": "At Point"
+            },
+            "buurt_share": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Share of the buurt inside the area, 0-1",
+              "title": "Buurt Share"
+            },
+            "compatibility": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The catalogue's rule for this measure and this constraint (measure_constraints), not yet reviewed: read 'incompatible' as 'needs a permit or an assessment', not as impossible. None: the catalogue has no rule for it",
+              "title": "Compatibility"
+            },
+            "explanation": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Explanation"
+            }
+          },
+          "required": [
+            "code",
+            "label"
+          ],
+          "title": "SiteConstraint",
+          "type": "object"
+        },
+        "SiteDetail": {
+          "properties": {
+            "buurt_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Buurt Code"
+            },
+            "buurt_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Buurt Name"
+            },
+            "gemeente_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Gemeente Code"
+            },
+            "address_density": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Addresses per km2 around the buurt (CBS omgevingsadressendichtheid)",
+              "title": "Address Density"
+            },
+            "address_density_pct": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The buurt's percentile among all Dutch buurten, 0-100",
+              "title": "Address Density Pct"
+            },
+            "urbanity": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "CBS urbanity class from address_density",
+              "title": "Urbanity"
+            },
+            "layers": {
+              "description": "Every constraint layer checked",
+              "items": {
+                "$ref": "#/$defs/SiteLayerStatus"
+              },
+              "title": "Layers",
+              "type": "array"
+            },
+            "used_for": {
+              "default": "information only: shown per measure, never changes a score or the order",
+              "title": "Used For",
+              "type": "string"
+            }
+          },
+          "title": "SiteDetail",
+          "type": "object"
+        },
+        "SiteLayerStatus": {
+          "properties": {
+            "code": {
+              "title": "Code",
+              "type": "string"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "coverage": {
+              "description": "national: the layer covers the whole country, so 'not_found' means none there; partial: it covers only part of it, so absence says nothing; none: no layer is loaded, so it was not checked at all",
+              "enum": [
+                "national",
+                "partial",
+                "none"
+              ],
+              "title": "Coverage",
+              "type": "string"
+            },
+            "status": {
+              "description": "applies: at the point (or in part of the buurt); nearby: in the point's buurt but not at the point; not_found: checked, none (national layers only); not_evaluated: not checked, or the layer does not cover the whole country and nothing was found",
+              "enum": [
+                "applies",
+                "nearby",
+                "not_found",
+                "not_evaluated"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "at_point": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "At Point"
+            },
+            "buurt_share": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Buurt Share"
+            },
+            "source": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source"
+            }
+          },
+          "required": [
+            "code",
+            "label",
+            "coverage",
+            "status"
+          ],
+          "title": "SiteLayerStatus",
           "type": "object"
         },
         "UnitPrice": {
@@ -3043,12 +3930,18 @@
           "type": "integer"
         },
         "insufficient_data": {
-          "description": "Measures not ranked because too little of their goal weight rests on real scores",
+          "description": "Measures not ranked because less than 60% of their goal weight rests on real scores",
           "items": {
             "$ref": "#/$defs/InsufficientMeasure"
           },
           "title": "Insufficient Data",
           "type": "array"
+        },
+        "insufficient_count": {
+          "default": 0,
+          "description": "Number of measures in insufficient_data",
+          "title": "Insufficient Count",
+          "type": "integer"
         },
         "last_updated": {
           "anyOf": [
