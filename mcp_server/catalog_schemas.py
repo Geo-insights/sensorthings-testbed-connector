@@ -34,14 +34,43 @@ class SearchMeasuresResult(BaseModel):
     last_updated: str | None = None
 
 
+DecidedBy = Literal["single_source", "confidence", "dutch_source", "latest", "median"]
+
+
+class PerformanceValue(BaseModel):
+    """Another sourced value for the same parameter."""
+
+    value_typical: float | None = None
+    value_min: float | None = None
+    value_max: float | None = None
+    confidence: str | None = None
+    region: str | None = Field(default=None, description="Where the value was measured or published (NL, US, ...)")
+    source: str | None = Field(default=None, description="Title of the source; null when it is not certain")
+
+
 class PerformanceParam(BaseModel):
     parameter_key: str
     display_name: str | None = None
-    value_typical: float | None = None
+    value_typical: float | None = Field(
+        default=None, description="The value to quote, and the one the goal scores use. Null when the source gives "
+                                  "only a range")
     value_min: float | None = None
     value_max: float | None = None
     unit: str | None = None
     confidence: str | None = None
+    region: str | None = Field(default=None, description="Where the value was measured or published (NL, US, ...)")
+    source: str | None = Field(
+        default=None, description="Title of the source. Null when the catalogue cannot tie the value to one source "
+                                  "for certain: say the source is not recorded, do not name one")
+    decided_by: DecidedBy = Field(
+        default="single_source",
+        description="Why this value when sources differ: highest confidence, then a Dutch source, then the latest, "
+                    "then the median of what is left",
+    )
+    other_values: list[PerformanceValue] = Field(
+        default_factory=list,
+        description="The other sourced values on record: mention them when they differ much, never average them",
+    )
 
 
 class CostEntry(BaseModel):

@@ -534,7 +534,9 @@ async def get_measure_detail(measure_id_or_slug: MeasureRef, ctx: Context | None
     Returns the description, every goal score with its confidence, performance
     parameters (retention, cooling, infiltration and others) with ranges and units,
     CAPEX and OPEX, site requirements, co-benefits, constraint compatibility and the
-    number of evidence sources. A reference that matches no measure returns
+    number of evidence sources. Each parameter has one value to quote; where sources
+    differ, decided_by says why that one, and other_values lists the rest. Air, surface
+    and indoor cooling are separate parameters: never quote one as another. A reference that matches no measure returns
     measure_not_found.
     """
     return await _run(

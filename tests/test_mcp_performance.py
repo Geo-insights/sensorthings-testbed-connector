@@ -1,0 +1,122 @@
+"""One value per performance parameter (mcp_server/performance.py), on rows as production has them."""
+
+from __future__ import annotations
+
+import itertools
+from typing import Any
+
+import pytest
+
+from mcp_server.performance import classify_cooling, performance_params
+
+KEY = "retention_capacity_mm"
+COOLING = "cooling_effect_deg_c"
+
+
+def row(value: float | None, confidence: str = "medium", *, key: str = KEY, low: float | None = None,
+        high: float | None = None, region: str | None = None, country: str | None = None, title: str | None = None,
+        day: str = "2026-09-17", target: str | None = None, excerpt: str | None = None,
+        rid: str = "") -> dict[str, Any]:
+    conditions = {"region": region, "target": target, "_source_excerpt": excerpt}
+    return {
+        "id": rid or f"{key}-{value}-{confidence}-{day}", "parameter_key": key, "value_typical": value,
+        "value_min": low, "value_max": high, "confidence": confidence, "created_at": f"{day}T09:31:46+00:00",
+        "conditions": {k: v for k, v in conditions.items() if v} or None,
+        "measure_evidence": {"title": title, "country": country} if title or country else None,
+        "parameter_units": {"unit_symbol": "mm" if key == KEY else "°C", "display_name": key},
+    }
+
+
+def test_dutch_source_wins_at_equal_confidence_and_the_other_stays_visible():
+    [p] = performance_params([
+        row(150, low=150, high=300, region="US", country="United States", title="NPDES"),
+        row(20, low=15, high=30, country="NL", title="MVP estimates", day="2026-02-27"),
+    ])
+    assert (p.value_typical, p.value_min, p.value_max, p.decided_by) == (20, 15, 30, "dutch_source")
+    assert (p.region, p.source) == ("NL", "MVP estimates")
+    assert [(o.value_typical, o.region, o.source) for o in p.other_values] == [(150, "US", "NPDES")]
+
+
+def test_confidence_comes_before_region():
+    [p] = performance_params([row(2.0, "medium", country="NL"), row(1.7, "high", region="US")])
+    assert (p.value_typical, p.decided_by) == (1.7, "confidence")
+
+
+def test_latest_day_then_median():
+    [p] = performance_params([row(10, day="2026-09-14"), row(30, day="2026-09-15")])
+    assert (p.value_typical, p.decided_by) == (30, "latest")
+    [p] = performance_params([row(10), row(30), row(80), row(5, "low")])
+    assert (p.value_typical, p.value_min, p.value_max, p.decided_by) == (30, 10, 80, "median")
+    assert sorted(o.value_typical for o in p.other_values) == [5, 10, 30, 80]
+
+
+def test_one_row_is_passed_on_as_it_is():
+    [p] = performance_params([row(None, low=2, high=4)])
+    assert (p.value_typical, p.value_min, p.value_max, p.decided_by) == (None, 2, 4, "single_source")
+    assert p.other_values == []
+
+
+def test_rows_that_say_the_same_give_that_value_once():
+    [p] = performance_params([row(20, low=15, high=30, rid="a"), row(20, low=15, high=30, rid="b")])
+    assert (p.value_typical, p.value_min, p.value_max, p.other_values) == (20, 15, 30, [])
+
+
+def test_rows_without_a_number_are_dropped():
+    assert performance_params([row(None)]) == []
+    [p] = performance_params([row(None, "high"), row(12, "low")])
+    assert (p.value_typical, p.decided_by) == (12, "single_source")
+
+
+def test_green_roof_cooling_is_split_by_what_gets_cooler():
+    # The extensive green roof on production, 2026-12-12: eight rows under one key.
+    roof = "Using Green Roofs to Reduce Heat Islands"
+    rows = [
+        row(1.5, key=COOLING, low=0.5, high=2.5, country="NL", day="2026-02-27", title="MVP estimates"),
+        row(13.33, "high", key=COOLING, country="USA", title=roof,
+            excerpt="The surface temperature of green roofs can be 56°F lower than those of conventional roofs"),
+        row(15, "high", key=COOLING, country="USA", title=roof, excerpt="and lower indoor air temperature by 27°F"),
+        row(17.375, "high", key=COOLING, low=17, high=17.75, region="DE", title="Leitfaden Dachbegrünung"),
+        row(None, "high", key=COOLING, high=11.1, country="USA", title=roof, target="nearby_air"),
+    ]
+    by_key = {p.parameter_key: p for p in performance_params(rows)}
+    assert sorted(by_key) == ["cooling_effect_deg_c", "cooling_effect_deg_c_unverified",
+                              "indoor_temperature_reduction_deg_c", "surface_temperature_reduction_deg_c"]
+    assert by_key[COOLING].value_typical == 1.5
+    assert by_key["surface_temperature_reduction_deg_c"].display_name == "Surface temperature reduction"
+    # 17.4 degrees and "up to 11.1" name no surface: kept apart rather than called air cooling.
+    assert by_key["cooling_effect_deg_c_unverified"].decided_by == "median"
+
+
+@pytest.mark.parametrize(("value", "target", "excerpt", "expected"), [
+    (1.5, None, None, "air"), (6.0, None, None, "air"), (6.1, None, None, "unverified"),
+    (15, "indoor_air", None, "indoor"), (4, "surface", None, "surface"),
+    (3, None, "a lower Surface Temperature", "surface"), (None, None, None, "air"),
+])
+def test_classify_cooling(value, target, excerpt, expected):
+    assert classify_cooling(value, target, excerpt) == expected
+
+
+def test_the_answer_does_not_depend_on_row_order():
+    rows = [row(10, rid="a"), row(30, rid="b"), row(20, "low", rid="c"), row(1.7, "high", key=COOLING, rid="d")]
+    answers = {str(performance_params(p)) for p in itertools.permutations(rows)}
+    assert len(answers) == 1
+
+
+def test_a_mined_row_from_before_the_citation_fix_names_no_source():
+    # 3.9 degrees for grass pavers cites a page without any temperature.
+    mined = row(3.9, key=COOLING, region="US", country="Philadelphia, USA", title="4.2 Porous Surfaces")
+    mined["methodology"] = "measure_miner_llm_extraction"
+    [p] = performance_params([mined])
+    assert (p.value_typical, p.region, p.source) == (3.9, "US", None)
+    del mined["conditions"]  # the country is the citation's too
+    [p] = performance_params([mined])
+    assert p.region is None
+    [p] = performance_params([{**mined, "created_at": "2026-12-20T00:00:00+00:00"}])
+    assert (p.region, p.source) == ("Philadelphia, USA", "4.2 Porous Surfaces")
+
+
+def test_bad_embeds_and_numbers_do_not_break_the_answer():
+    bad = {"parameter_key": KEY, "value_typical": "20.5", "conditions": "x", "measure_evidence": [],
+           "parameter_units": None}
+    [p] = performance_params([bad])
+    assert (p.value_typical, p.unit, p.region, p.source) == (20.5, None, None, None)

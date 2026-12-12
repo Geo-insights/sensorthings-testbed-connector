@@ -2,16 +2,16 @@
 
 Unlike the contract fakes (two measures, one municipality), these serve the production
 catalogue as it was on 2026-12-11 (catalog_snapshot.json, after the measure_miner#37
-recompute) and seed the bad shapes found on production on 2026-12-10 (the policy rows
-predate #36's clean-up and its issuer_level column), so the offline eval meets the same
-problems the live one did:
+recompute; the policy rows after #36's clean-up, with its issuer_level column) and seed
+the bad shapes still on production, so the offline eval meets the same problems the live
+one does:
 
 - measure costs in four unit bases, several capex rows for one measure, no per-m2 price
   for trees (and the owner's tree prices in geometry_template.unit_prices);
 - duplicate performance rows (street-tree cooling 1.7 and 2.0, rain-garden retention 20
   and 150) and a grass-paver cooling of 3.9 C;
-- policy rows: Rotterdam's "EUR 10 per boom" incentive linked to blue-roof and nothing
-  linked to extensive-green-roof; a provincial (prb-) Utrecht rule linked to six measures;
+- policy rows: an Utrecht subsidy condition linked to seven measures and a provincial
+  (prb-) one linked to six;
 - sensors near Amsterdam Centraal at -142.51 C, 656.83 hPa, PM2.5 226.7 and 5 dB(A), a
   "latest" PM2.5 reading eight days old, Samen Meten's copy (LTD_68085) of Sensor.Community
   68085, and production's internal GEO_ prefix on every Thing name; no water-level sensor
@@ -97,30 +97,40 @@ CONSTRAINTS = [
     ("tree-trench", "monument_zone", "conditional", "Tree trenches may require permits in monument zones."),
 ]
 
-# measure_performance rows as on production (parameter, typical, min, max, confidence).
-PERFORMANCE: dict[str, list[tuple[str, float, float | None, float | None, str]]] = {
+# Where the rows below come from: (region in conditions, evidence country, title, created day,
+# mined by the LLM extraction, whose citations do not hold).
+_MVP = (None, "NL", "Original UrbanAdapt MVP catalog estimates", "2026-02-27", False)
+_PHILA = ("US", "Philadelphia, USA", "4.2 Porous Surfaces \u2013 Development Services", "2026-09-17", True)
+_NPDES = ("US", "United States", "NPDES: Stormwater Best Management Practice, Bioretention", "2026-09-17", True)
+_GMB_TREES = ("NL", "NL", "gmb-2024-50428", "2026-11-05", True)
+_GMB_GARDEN = (None, "NL", "gmb-2024-385828", "2026-11-11", True)
+_COEFFICIENT = (None, None, None, "2026-11-07", False)  # computed from the surface mix: no evidence row
+_Source = tuple[str | None, str | None, str | None, str, bool]
+
+# measure_performance rows as on production (parameter, typical, min, max, confidence, source).
+PERFORMANCE: dict[str, list[tuple[str, float, float | None, float | None, str, _Source]]] = {
     "grass-paver-grid": [
-        ("cooling_effect_deg_c", 3.9, None, None, "medium"),
-        ("infiltration_rate_mm_hr", 32.5, None, None, "literature_coefficient"),
-        ("retention_capacity_mm", 15.0, None, None, "literature_coefficient"),
-        ("typical_lifespan_years", 3, None, None, "medium"),
+        ("cooling_effect_deg_c", 3.9, None, None, "medium", _PHILA),
+        ("infiltration_rate_mm_hr", 32.5, None, None, "literature_coefficient", _COEFFICIENT),
+        ("retention_capacity_mm", 15.0, None, None, "literature_coefficient", _COEFFICIENT),
+        ("typical_lifespan_years", 3, None, None, "medium", _PHILA),
     ],
     "rain-garden": [
-        ("cooling_effect_deg_c", 1.7, None, None, "literature_coefficient"),
-        ("infiltration_rate_mm_hr", 16.0, None, None, "literature_coefficient"),
-        ("retention_capacity_mm", 20, 15, 30, "medium"),
-        ("retention_capacity_mm", 150, 150, 300, "medium"),
-        ("typical_lifespan_years", 22, 20, 25, "medium"),
+        ("cooling_effect_deg_c", 1.7, None, None, "literature_coefficient", _COEFFICIENT),
+        ("infiltration_rate_mm_hr", 16.0, None, None, "literature_coefficient", _COEFFICIENT),
+        ("retention_capacity_mm", 20, 15, 30, "medium", _MVP),
+        ("retention_capacity_mm", 150, 150, 300, "medium", _NPDES),
+        ("typical_lifespan_years", 22, 20, 25, "medium", _GMB_GARDEN),
     ],
     "street-trees-large-canopy": [
-        ("cooling_effect_deg_c", 1.7, 0.7, 2.7, "high"),
-        ("cooling_effect_deg_c", 2.0, 1.0, 3.5, "medium"),
-        ("infiltration_rate_mm_hr", 10.0, None, None, "literature_coefficient"),
-        ("retention_capacity_mm", 25.0, None, None, "literature_coefficient"),
-        ("typical_lifespan_years", 12.5, 10, 15, "medium"),
+        ("cooling_effect_deg_c", 1.7, 0.7, 2.7, "high", _GMB_TREES),
+        ("cooling_effect_deg_c", 2.0, 1.0, 3.5, "medium", _MVP),
+        ("infiltration_rate_mm_hr", 10.0, None, None, "literature_coefficient", _COEFFICIENT),
+        ("retention_capacity_mm", 25.0, None, None, "literature_coefficient", _COEFFICIENT),
+        ("typical_lifespan_years", 12.5, 10, 15, "medium", _GMB_TREES),
     ],
     "wadi-infiltration-swale": [
-        ("cooling_effect_deg_c", 1.35, None, None, "literature_coefficient"),
+        ("cooling_effect_deg_c", 1.35, None, None, "literature_coefficient", _COEFFICIENT),
     ],
 }
 _UNITS = {"cooling_effect_deg_c": ("°C", "Cooling effect"), "infiltration_rate_mm_hr": ("mm/h", "Infiltration rate"),
@@ -135,22 +145,31 @@ def _policy(code: str, name: str, rtype: str, text: str, doc: str, date: str, sl
         "document_title": doc, "document_date": date,
         "document_identifier": doc, "source_url": f"https://zoek.officielebekendmakingen.nl/{doc}.html",
         "subsidy_amount": amount, "subsidy_unit": unit, "quantitative_value": None, "quantitative_unit": None,
+        "issuer_level": {"gmb": "gemeente", "prb": "provincie"}[doc.split("-")[0]],
         "valid_until": None, "extracted_at": "2026-11-20T10:00:00+00:00", "slug": slug,
     } for slug in slugs]
 
 
 POLICY_ROWS: list[dict[str, Any]] = [
-    # Rotterdam: the roof incentives of gmb-2021-479044 are all linked to blue-roof, the
-    # tree subsidy included; nothing is linked to the green roofs.
+    # Rotterdam after #36 (2026-12-11): the tree subsidy on the tree measures, the roof one on
+    # the roofs (before, both were linked to blue-roof only).
     *_policy("GM0599", "Rotterdam", "incentive", "€ 10,- per boom, genoemd in de bijlage", "gmb-2021-479044",
-             "2021-12-29", ["blue-roof"], 10.0, "EUR/boom"),
-    *_policy("GM0599", "Rotterdam", "incentive", "Subsidie voor het vergroenen van een dak: € 15 per m2",
-             "gmb-2021-479044", "2021-12-29", ["blue-roof"], 15.0, "EUR/m2"),
-    # Utrecht: a provincial budget line linked to six measures, and one municipal rule.
-    *_policy("GM0344", "Utrecht", "incentive", "Artikel 3.5, onderdeel b, in het jaar 2026: € 1.050.000",
-             "prb-2025-19188", "2025-11-20",
-             ["bioswale-street", "extensive-green-roof", "infiltration-crate-tank", "rain-garden",
-              "street-trees-large-canopy", "underground-water-storage"]),
+             "2021-12-29", ["street-trees-large-canopy", "tree-trench"], 10.0, "EUR/boom"),
+    *_policy("GM0599", "Rotterdam", "incentive",
+             "Subsidie voor groenoppervlak op daken dat minimaal 30 liter water per m2 bergt: € 10 per m2",
+             "gmb-2021-479044", "2021-12-29",
+             ["blue-roof", "extensive-green-roof", "intensive-green-roof", "sedum-moss-roof-lightweight"],
+             10.0, "EUR/m2"),
+    # Utrecht: conditions of a whole subsidy scheme, linked to every measure it pays for (the
+    # city's to seven, the province's green-schoolyard scheme to six), and one roof rule.
+    *_policy("GM0344", "Utrecht", "mandate", "De voorzieningen moeten minimaal 5 jaar in stand worden gehouden",
+             "gmb-2024-522698", "2024-12-17",
+             ["bioswale-street", "extensive-green-roof", "green-bus-stop", "infiltration-crate-tank",
+              "permeable-pavement", "underground-water-storage", "wadi-infiltration-swale"]),
+    *_policy("GM0344", "Utrecht", "recommendation", "de wateropslag is minimaal 35 liter per m2",
+             "prb-2025-1735", "2025-02-10",
+             ["extensive-green-roof", "infiltration-crate-tank", "rainwater-harvesting-tank",
+              "underground-water-storage", "wadi-infiltration-swale", "water-square"]),
     *_policy("GM0344", "Utrecht", "incentive", "Subsidie groene daken: 50% van de kosten, maximaal € 30 per m2",
              "gmb-2024-123456", "2024-03-01", ["extensive-green-roof"], 30.0, "EUR/m2"),
     # Groningen: one hemelwaterverordening, linked to one measure.
@@ -303,8 +322,8 @@ SITE_LAYERS = [
 
 def _postgrest_or(tree: str, row: Mapping[str, Any]) -> bool:
     """PostgREST's or=(col.op.value,...) for the eq and like clauses the server sends (* is the
-    like wildcard). A row without the column (the fakes' policy rows predate issuer_level) never
-    matches an eq clause, as a null does not in PostgREST."""
+    like wildcard). A row without the column, or with it empty, never matches an eq clause, as a
+    null does not in PostgREST."""
     for clause in tree.strip("()").split(","):
         column, op, pattern = clause.split(".", 2)
         if op == "eq":
@@ -395,10 +414,15 @@ def supabase_handler(data: EvalData) -> Callable[[httpx.Request], httpx.Response
             rows = data._costs(slug) if slug else []
             return httpx.Response(200, json=rows if "order" in params else data.unordered(rows))
         if path == "measure_performance":
-            rows = [{"parameter_key": k, "value_typical": v, "value_min": lo, "value_max": hi, "confidence": conf,
-                     "updated_at": "2026-11-05T00:00:00+00:00",
+            rows = [{"id": str(uuid.uuid5(_NS, f"{slug}:{k}:{v}")), "parameter_key": k, "value_typical": v,
+                     "value_min": lo, "value_max": hi, "confidence": conf,
+                     "conditions": {"region": region} if region else None,
+                     "evidence_id": str(uuid.uuid5(_NS, title)) if title else None,
+                     "methodology": "measure_miner_llm_extraction" if mined else None,
+                     "created_at": f"{day}T00:00:00+00:00", "updated_at": "2026-11-05T00:00:00+00:00",
+                     "measure_evidence": {"title": title, "country": country} if title else None,
                      "parameter_units": {"unit_symbol": _UNITS[k][0], "display_name": _UNITS[k][1]}}
-                    for k, v, lo, hi, conf in PERFORMANCE.get(slug or "", [])]
+                    for k, v, lo, hi, conf, (region, country, title, day, mined) in PERFORMANCE.get(slug or "", [])]
             return httpx.Response(200, json=rows if "order" in params else data.unordered(rows))
         if path == "measure_constraints":
             rows = [{"measure_id": measure_id(slug), "constraint_type_code": code, "compatibility": compat,
