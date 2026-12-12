@@ -8,8 +8,8 @@ protects: what the owner decided on 2026-12-12 (the order differs per place) and
 fails_when: a place can remove a measure, a missing value counts as a low need, the goal asked for
             is muted, the surface term becomes a bonus, or a measure enters the catalogue without
             a decision on the surface it needs
-no_claim: that the need and surface choices are right for every street (they are the owner's to
-          sign off: SURFACE_LIST_VERSION), nor that the national models match the site
+no_claim: that the need and surface choices are right for every street (the owner signed them off:
+          SURFACE_LIST_VERSION), nor that the national models match the site
 """
 
 from __future__ import annotations

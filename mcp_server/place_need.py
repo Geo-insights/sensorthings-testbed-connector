@@ -64,10 +64,10 @@ SURFACE_INDICATORS: dict[Surface, str] = {"paved": "paved_pct", "open_ground": "
 # 2026-12-09). Frozen per methodology version, like ranking.REFERENCE_VALUES.
 SURFACE_REFERENCE: dict[Surface, float] = {"paved": 33.0, "open_ground": 52.0}
 
-# Where a measure has to be built. A list of this methodology, to be signed off by the owner; a
+# Where a measure has to be built. A list of this methodology, signed off by the owner; a
 # measure in neither list has no surface term. Every measure the catalogue can rank is named in
 # one of the three (tests/test_mcp_place_need.py), so a new one needs a decision.
-SURFACE_LIST_VERSION = "draft-2026-12-12"
+SURFACE_LIST_VERSION = "2026-12-13"
 MEASURE_SURFACE: dict[str, Surface] = {
     # Replaces paving or stands in the street's paving.
     **dict.fromkeys((

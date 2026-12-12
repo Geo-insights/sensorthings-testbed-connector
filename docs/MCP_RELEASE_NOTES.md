@@ -29,7 +29,7 @@ subsidy scheme does not count against the limit of five measures per rule. Still
     for never weighs less than without the place.
   - *Space.* A measure that has to be built in paving or in open ground loses up to about 10
     points where that is scarcer than in the median buurt. Never a bonus, never a block. Which
-    measure needs which surface is `MEASURE_SURFACE`, a draft for the owner to sign off.
+    measure needs which surface is `MEASURE_SURFACE` (signed off by the owner on 13 Dec 2026).
 - **New in the answer**: `place` (facts, percentiles, sources, what changed), per measure
   `rank_without_place`, `final_score_without_place` and `place_adjustment`, per weight
   `need_multiplier` and `weight_without_place`, and `context_used.place_need`. Nothing was removed.
