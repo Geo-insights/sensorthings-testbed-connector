@@ -1328,6 +1328,19 @@ async def test_a_municipalitys_figures_are_explained_as_means():
     assert garden.place_adjustment is not None
     assert "in the average resident's buurt" in garden.place_adjustment.note
     assert any("not a share of the municipality's whole area" in c for c in result.caveats)
+    assert not any("of the residents; it is unknown" in c for c in result.caveats)
+
+
+@pytest.mark.asyncio
+async def test_a_municipality_says_which_fact_is_known_for_part_of_its_residents():
+    """Diemen: 4 of its 27 inhabited buurten have no cloudburst figure."""
+    rows = _need_rows("gemeente", "GM0384", "Diemen")
+    for row in rows[1:]:
+        row["residents_covered"] = 0.883 if row["indicator"] == "rain_flooded_buildings_pct" else 1.0
+    result = await catalog_tools.rank_measures(_sited_client([], place=rows), "GM0344")
+    assert "The figure for cloudburst flooding covers the buurten of 88% of the residents; it is unknown in the " \
+        "other buurten." in result.caveats
+    assert len([c for c in result.caveats if c.startswith("The figure for")]) == 1
 
 
 @pytest.mark.asyncio

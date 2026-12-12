@@ -248,7 +248,10 @@ class CriterionWeight(BaseModel):
     boosted: bool = Field(default=False, description="True when the goal argument raised this weight 1.5x")
     source: str = Field(description="Where the weight comes from")
     need_multiplier: float = Field(default=1.0, description="What the place's need did to this weight before "
-                                                            "scaling: 0.67 to 1.5; 1 = no effect or no data. Compare "
+                                                            "scaling: 0.67 to 1.5; 1 = the median or no data. For the "
+                                                            "goal asked for it can be raised so that the goal keeps "
+                                                            "its weight (source says so): then it is not the local "
+                                                            "need, also for drought, which has no need data. Compare "
                                                             "weight with weight_without_place for the net effect: "
                                                             "with a multiplier above 1 a weight can still fall when "
                                                             "other needs here are higher")

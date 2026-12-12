@@ -23,8 +23,10 @@ subsidy scheme does not count against the limit of five measures per rule. Still
   - *Need.* Heat, flood and biodiversity weigh 0.67 to 1.5 times as much, by the place's
     percentile among the inhabited Dutch buurten (perceived temperature and urban heat island;
     sealed surface and buildings flooded in a cloudburst; tree canopy), and all weights are scaled
-    to 1 again: the greatest local need gains weight. The median buurt changes nothing, and the goal
-    the caller asks for never weighs less than without the place.
+    to 1 again: a need gains weight when it is above the median and above the other needs here.
+    Drought and cost have no need data and count as the median, so they gain where all three needs
+    are low: with Balanced, even the greatest need loses some weight in 1 of 14 buurten. The median buurt changes nothing, and the goal the caller asks
+    for never weighs less than without the place.
   - *Space.* A measure that has to be built in paving or in open ground loses up to about 10
     points where that is scarcer than in the median buurt. Never a bonus, never a block. Which
     measure needs which surface is `MEASURE_SURFACE`, a draft for the owner to sign off.

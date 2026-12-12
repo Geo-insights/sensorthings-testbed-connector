@@ -6,11 +6,12 @@ same everywhere). Two effects, both bounded and both shown in the answer:
 1. Need. Where it is hotter, floods more or has fewer trees than elsewhere in the country, the
    criterion that answers that need weighs more. n is the place's national percentile as a share
    (0-1); the criterion's weight is multiplied by NEED_FACTOR ** (2n - 1), so by 0.667 to 1.5 and
-   by exactly 1 in the median buurt. All weights are then scaled to 1 again, so it is relative: the
-   highest local need gains weight, a smaller need above the median can still lose some. Drought
-   and cost have no need data (multiplier 1). The criterion of the caller's goal never weighs less
-   than without the place: neither a low local need nor other high needs may mute the question
-   that was asked.
+   by exactly 1 in the median buurt. All weights are then scaled to 1 again, so it is relative: a
+   need gains weight when its multiplier is above the average of all criteria. Drought and cost
+   have no need data and count as the median (multiplier 1), so where every need is below the
+   median, they gain and even the greatest need loses some. The criterion of the caller's goal
+   never weighs less than without the place: its multiplier is raised where needed (also drought's),
+   because neither a low local need nor other high needs may mute the question that was asked.
 2. Space. A measure that has to be built in paving (or in open ground) loses up to SURFACE_POINTS
    where that is scarcer than in the median buurt. It is a deduction only: it never lifts a
    measure and never removes one. SURFACE_POINTS is divided by the same total as the weights;
@@ -37,6 +38,8 @@ from mcp_server.ranking import RankOutcome, Weight, number
 NEED_FACTOR = 1.5
 # The fixed part of score_range is +/- 5, so 10 points is about one tier.
 SURFACE_POINTS = 10.0
+# A municipality's mean says so when its value is known for fewer of the residents than this.
+COVERED_WELL = 0.95
 
 # criterion -> (indicator, whether a high value means a high need). The need is the mean of the
 # percentiles that are known. Two heat maps, because each alone misleads: PET alone puts Zeeland
@@ -97,7 +100,7 @@ class Indicator:
     percentile: float | None  # 0-100 among inhabited buurten; for a municipality the mean over residents
     p10: float | None
     p90: float | None
-    residents_covered: float | None
+    residents_covered: float | None  # 0-1, only for a municipality
     source: str
     dataset_version: str
 
@@ -223,6 +226,13 @@ def surface_terms(place: Place | None, total: float) -> dict[str, SurfaceTerm]:
     return {slug: by_surface[s] for slug, s in MEASURE_SURFACE.items() if s in by_surface}
 
 
+def thinly_covered(place: Place) -> list[Indicator]:
+    """The facts the ranking uses that are unknown for a fair share of a municipality's residents."""
+    used = dict.fromkeys([c for parts in NEED_INDICATORS.values() for c, _ in parts] + [*SURFACE_INDICATORS.values()])
+    return [i for c in used if (i := place.indicators.get(c)) is not None
+            and i.residents_covered is not None and i.residents_covered < COVERED_WELL]
+
+
 def data_status(place: Place | None) -> Literal["used", "partly_used", "no_data"]:
     """Whether every need and every surface share was known."""
     if place is None:
@@ -249,7 +259,7 @@ def effect(here: RankOutcome, plain: RankOutcome, top: int = 10) -> str:
     what = (f"The place changes the top {len(a)}: in: {', '.join(entered)}; out: {', '.join(left)}" if entered else
             f"The top {len(a)} holds the same measures as without the place, in a different order")
     if largest <= 1:
-        return f"{what}; only neighbours swapped, with nearly equal scores"
+        return f"{what}; only neighbours swapped places"
     named = ", ".join(f"{k} from {before[k]} to {now[k]}" for size, k in moves[:2] if size > 1)
-    return f"{what}. Largest moves: {named}"
+    return f"{what}. Largest moves among the measures in either top {len(a)}: {named}"
 

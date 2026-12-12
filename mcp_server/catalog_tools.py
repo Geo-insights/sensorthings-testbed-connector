@@ -636,7 +636,8 @@ _RANK_SCORING = (
     "place's percentile (0-1) among the inhabited Dutch buurten: heat = the mean of perceived temperature and "
     "urban heat island; flood = the mean of sealed surface and buildings flooded by a cloudburst; biodiversity = "
     "few trees (n counts as the median when there is no data). The weights are scaled to 1 again by their total T, "
-    "so what counts is how high a need is against the other needs here; the multiplier of the goal you ask for is "
+    "so a need gains weight when its multiplier is above the average of all criteria; drought and cost have no need "
+    "data and count as the median, so they gain where all needs are low. The multiplier of the goal you ask for is "
     "raised where needed, so that it never weighs less than without the place. A measure that must be built in paving or in open ground loses up to "
     f"{place_need.SURFACE_POINTS:.0f} / T points where that surface is scarcer than in the median buurt "
     f"({place_need.SURFACE_REFERENCE['paved']:.0f}% paved, {place_need.SURFACE_REFERENCE['open_ground']:.0f}% open "
@@ -991,7 +992,7 @@ def _place_caveat(place: place_need.Place) -> str:
         return (f"The order is specific to buurt {name}: what is known of its {facts} weighs in (see place, and "
                 "rank_without_place per measure). Small differences in score are not meaningful: compare tiers.")
     return (f"The order uses the average resident's surroundings in {name}: every fact in place is a mean over its "
-            "buurten, weighted by residents, not a share of the municipality's whole area, and a percentile there is "
+            "buurten that have a value, weighted by residents, not a share of the municipality's whole area, and a percentile there is "
             "the mean of the buurten's percentiles. The buurten can differ a lot (see percentile_range): give lat "
             "and lon, or buurt_code, for the order of one place. Municipalities that look alike get nearly the same "
             "order.")
@@ -1009,6 +1010,8 @@ def _place_gaps(place: place_need.Place, needs: Mapping[str, place_need.Need]) -
     surfaces = [c for c in place_need.SURFACE_INDICATORS.values() if c not in place.indicators]
     if surfaces:
         out.append(f"No data here on {_names(surfaces)}: nothing is deducted for the measures that need it.")
+    out += [f"The figure for {_names((i.code,))} covers the buurten of {100 * (i.residents_covered or 0):.0f}% of the "
+            "residents; it is unknown in the other buurten." for i in place_need.thinly_covered(place)]
     return out
 
 

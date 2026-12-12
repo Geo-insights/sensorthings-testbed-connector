@@ -268,7 +268,7 @@ def test_the_effect_sentence_is_true():
     said = P.effect(_rank(_real("BU03440123")), plain)
     top = [s.measure.key for s in _rank(_real("BU03440123")).ranked][:10], [s.measure.key for s in plain.ranked][:10]
     entered, left = [k for k in top[0] if k not in top[1]], [k for k in top[1] if k not in top[0]]
-    assert entered and f"in: {', '.join(entered)}; out: {', '.join(left)}. Largest moves: " in said
+    assert entered and f"in: {', '.join(entered)}; out: {', '.join(left)}. Largest moves among the measures in either top 10: " in said
 
 
 def test_the_effect_sentence_names_the_largest_moves():
@@ -287,4 +287,23 @@ def test_the_effect_sentence_calls_a_swap_of_neighbours_just_that():
     swapped = R.RankOutcome(ranked=[replace(s) for s in plain.ranked], insufficient=[])
     swapped.ranked[0], swapped.ranked[1] = swapped.ranked[1], swapped.ranked[0]
     swapped.ranked[0].rank, swapped.ranked[1].rank = 1, 2
-    assert "only neighbours swapped" in P.effect(swapped, plain)
+    assert P.effect(swapped, plain).endswith("in a different order; only neighbours swapped places")
+
+
+def test_where_every_need_is_low_the_criteria_without_need_data_gain():
+    """What the release note and the scoring text say: the greatest need does not always gain."""
+    # The needs of BU00141100 (Groningen): heat 31.8, flood 27.3, biodiversity 10.2.
+    low = _neutral(pet_mean_c=(40.0, 31.8), uhi_mean_c=(1.0, 31.8), sealed_pct=(30.0, 27.3),
+                   rain_flooded_buildings_pct=(1.0, 27.3), canopy_pct=(40.0, 89.8))
+    weights, _ = P.localise(R.resolve_weights(PROFILES["Balanced"], None)[0], P.needs(low))
+    assert weights["heat"].multiplier == max(weights[c].multiplier for c in P.NEED_INDICATORS) < 1
+    assert weights["heat"].weight < 0.2 < min(weights["drought"].weight, weights["cost"].weight)  # 0.2 = plain
+
+
+def test_a_municipality_names_the_facts_it_knows_for_part_of_its_residents():
+    """Diemen: 4 of its 27 inhabited buurten have no cloudburst figure."""
+    place = _real("GM0344")
+    assert P.thinly_covered(place) == []
+    rain = replace(place.indicators["rain_flooded_buildings_pct"], residents_covered=0.883)
+    thin = replace(place, indicators={**place.indicators, rain.code: rain})
+    assert P.thinly_covered(thin) == [rain]
