@@ -103,4 +103,4 @@ def test_the_fake_applies_the_issuer_filter_the_server_sends() -> None:
     request = httpx.Request("GET", "http://supabase.test/rest/v1/measure_policy_context",
                             params={"gemeente_code": "eq.GM0344", "or": tree})
     docs = {r["document_identifier"] for r in handle(request).json()}
-    assert docs == {"prb-2025-19188"}
+    assert docs == {"prb-2025-1735"}

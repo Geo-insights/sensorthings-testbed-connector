@@ -32,7 +32,6 @@ from mcp_server.catalog_schemas import (
     MeasureSummary,
     MunicipalityInfo,
     MunicipalityResult,
-    PerformanceParam,
     PolicyRequirement,
     PolicyResult,
     RankContext,
@@ -46,6 +45,7 @@ from mcp_server.catalog_schemas import (
     SiteRequirements,
     UnitPrice,
 )
+from mcp_server.performance import performance_params, range_text
 from mcp_server.supabase_client import SupabaseReadClient
 from mcp_server.validation import (
     CATEGORIES,
@@ -259,14 +259,14 @@ async def _measure_detail(
     # could answer differently from one call to the next.
     perf_rows = await client.get("measure_performance", params={
         "measure_id": f"eq.{measure_id}",
-        "select": "parameter_key,value_typical,value_min,value_max,confidence,updated_at,"
-                  "parameter_units(unit_symbol,display_name)",
-        "order": "parameter_key.asc,value_typical.asc.nullslast",
+        "select": "id,parameter_key,value_typical,value_min,value_max,confidence,conditions,methodology,"
+                  "evidence_id,created_at,updated_at,parameter_units(unit_symbol,display_name),measure_evidence(title,country)",
+        "order": "parameter_key.asc,value_typical.asc.nullslast,id.asc",
     })
     cost_rows = await client.get("measure_costs", params={
         "measure_id": f"eq.{measure_id}",
         "select": "cost_type,value_typical,value_low,value_high,unit_basis,currency,price_year,region,"
-                  "confidence,updated_at",
+                  "confidence,evidence_id,updated_at",
         "order": "cost_type.asc,unit_basis.asc,price_year.desc.nullslast,value_typical.asc.nullslast",
     })
     co_benefit_rows = await client.get("measure_co_benefits", params={
@@ -285,29 +285,10 @@ async def _measure_detail(
                   "max_groundwater_depth_m,requires_structural_check,"
                   "min_sun_hours_day,shade_tolerance",
     })
-    # Count evidence
-    evidence_rows = await client.get("measure_evidence", params={
-        "select": "id",
-        "id": f"in.({','.join(s.get('evidence_id', '') for s in perf_rows + cost_rows if s.get('evidence_id'))})" if any(s.get("evidence_id") for s in perf_rows + cost_rows) else "eq.00000000-0000-0000-0000-000000000000",
-        "limit": "0",
-    })
 
     scores = [
         GoalScore(goal=s["goal"], score=s["score"], confidence=s.get("confidence"))
         for s in measure.get("bgi_measure_scores", [])
-    ]
-
-    performance = [
-        PerformanceParam(
-            parameter_key=p["parameter_key"],
-            display_name=(p.get("parameter_units") or {}).get("display_name"),
-            value_typical=p.get("value_typical"),
-            value_min=p.get("value_min"),
-            value_max=p.get("value_max"),
-            unit=(p.get("parameter_units") or {}).get("unit_symbol"),
-            confidence=p.get("confidence"),
-        )
-        for p in perf_rows
     ]
 
     costs = [
@@ -372,14 +353,14 @@ async def _measure_detail(
         data_completeness=measure.get("data_completeness"),
         wb_nbs_family=measure.get("wb_nbs_family"),
         goal_scores=scores,
-        performance=performance,
+        performance=performance_params(perf_rows),
         costs=costs,
         co_benefits=co_benefits,
         constraints=constraints,
         site_requirements=site_reqs,
         unit_prices=[UnitPrice(label=p.label, capex=p.capex, opex=p.opex)
                      for p in ranking.unit_prices(measure.get("geometry_template"))],
-        evidence_count=len(evidence_rows),
+        evidence_count=len({r["evidence_id"] for r in (*perf_rows, *cost_rows) if r.get("evidence_id")}),
         last_updated=_latest([
             measure.get("updated_at"),
             *((s or {}).get("updated_at") for s in measure.get("bgi_measure_scores") or []),
@@ -1192,19 +1173,18 @@ async def compare_measures(
             continue
 
         stamps.append(detail.last_updated)
-        # Extract key performance params
-        retention = next(
-            (p.value_typical for p in detail.performance
-             if p.parameter_key == "retention_capacity_mm"), None
-        )
-        cooling = next(
-            (p.value_typical for p in detail.performance
-             if p.parameter_key == "cooling_effect_deg_c"), None
-        )
-        infiltration = next(
-            (p.value_typical for p in detail.performance
-             if p.parameter_key == "infiltration_rate_mm_hr"), None
-        )
+        # The three parameters compared, by the same rule as the detail. A source that gives only
+        # a range leaves the value null; the range goes in ranges, so it does not read as no data.
+        facts = {p.parameter_key: p for p in detail.performance}
+        values: dict[str, float | None] = {}
+        ranges: dict[str, str] = {}
+        for field, key in (("retention_mm", "retention_capacity_mm"),
+                           ("cooling_effect_deg_c", "cooling_effect_deg_c"),
+                           ("infiltration_rate_mm_hr", "infiltration_rate_mm_hr")):
+            fact = facts.get(key)
+            values[field] = fact.value_typical if fact else None
+            if fact and (text := range_text(fact)):
+                ranges[field] = text
 
         # Costs by the same rule as rank_measures (mcp_server/ranking.py): one row per
         # cost type, chosen the same way every time, always with its unit. The first row
@@ -1230,9 +1210,10 @@ async def compare_measures(
             price_year=cost.price_year,
             prices=list(detail.unit_prices),
             cost_note=_compare_cost_note(cost),
-            retention_mm=retention,
-            cooling_effect_deg_c=cooling,
-            infiltration_rate_mm_hr=infiltration,
+            retention_mm=values["retention_mm"],
+            cooling_effect_deg_c=values["cooling_effect_deg_c"],
+            infiltration_rate_mm_hr=values["infiltration_rate_mm_hr"],
+            ranges=ranges,
             data_completeness=detail.data_completeness,
         ))
 

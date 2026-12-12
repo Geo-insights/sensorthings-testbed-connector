@@ -202,6 +202,14 @@
               "default": null,
               "title": "Infiltration Rate Mm Hr"
             },
+            "ranges": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "For retention_mm, cooling_effect_deg_c or infiltration_rate_mm_hr that is null because its source gives only a range: that range. Null without a range here means no data",
+              "title": "Ranges",
+              "type": "object"
+            },
             "data_completeness": {
               "anyOf": [
                 {
@@ -1200,7 +1208,7 @@
   {
     "name": "get_measure_detail",
     "title": "Get BGI Measure Detail",
-    "description": "Get the full specification of one BGI measure.\n\n    Returns the description, every goal score with its confidence, performance\n    parameters (retention, cooling, infiltration and others) with ranges and units,\n    CAPEX and OPEX, site requirements, co-benefits, constraint compatibility and the\n    number of evidence sources. A reference that matches no measure returns\n    measure_not_found.\n    ",
+    "description": "Get the full specification of one BGI measure.\n\n    Returns the description, every goal score with its confidence, performance\n    parameters (retention, cooling, infiltration and others) with ranges and units,\n    CAPEX and OPEX, site requirements, co-benefits, constraint compatibility and the\n    number of evidence sources. Each parameter has one value to quote; where sources\n    differ, decided_by says why that one, and other_values lists the rest. Air, surface\n    and indoor cooling are separate parameters: never quote one as another. A reference that matches no measure returns\n    measure_not_found.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1451,6 +1459,7 @@
                 }
               ],
               "default": null,
+              "description": "The value to quote. Null when the source gives only a range: quote value_min and value_max then. Never quote cooling_effect_deg_c_unverified as cooling: its values are too large for outdoor air and no score uses them",
               "title": "Value Typical"
             },
             "value_min": {
@@ -1500,12 +1509,140 @@
               ],
               "default": null,
               "title": "Confidence"
+            },
+            "region": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Where the value was measured or published (NL, US, ...)",
+              "title": "Region"
+            },
+            "source": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Title of the source. Null when the value has several (see other_values) or the catalogue cannot tie it to one for certain: then do not name one",
+              "title": "Source"
+            },
+            "decided_by": {
+              "default": "single_source",
+              "description": "Why this value when sources differ: highest confidence, then a Dutch source, then the one added to the catalogue last (not the newest publication), then the median of what is left",
+              "enum": [
+                "single_source",
+                "confidence",
+                "dutch_source",
+                "latest",
+                "median"
+              ],
+              "title": "Decided By",
+              "type": "string"
+            },
+            "other_values": {
+              "description": "The other sourced values on record: mention them when they differ much, never average them",
+              "items": {
+                "$ref": "#/$defs/PerformanceValue"
+              },
+              "title": "Other Values",
+              "type": "array"
             }
           },
           "required": [
             "parameter_key"
           ],
           "title": "PerformanceParam",
+          "type": "object"
+        },
+        "PerformanceValue": {
+          "description": "Another sourced value for the same parameter.",
+          "properties": {
+            "value_typical": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value Typical"
+            },
+            "value_min": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value Min"
+            },
+            "value_max": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value Max"
+            },
+            "confidence": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Confidence"
+            },
+            "region": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Where the value was measured or published (NL, US, ...)",
+              "title": "Region"
+            },
+            "source": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Title of the source; null when it is not certain",
+              "title": "Source"
+            }
+          },
+          "title": "PerformanceValue",
           "type": "object"
         },
         "SiteRequirements": {

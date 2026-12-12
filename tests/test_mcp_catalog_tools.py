@@ -527,6 +527,55 @@ async def test_detail_and_compare_are_dated_by_their_rows():
 
 
 @pytest.mark.asyncio
+async def test_detail_and_compare_quote_one_value_and_count_the_sources():
+    """Two sources for one fact: the detail gives one value and keeps the other, compare_measures
+    quotes the same one, and evidence_count counts distinct sources (it was always 0)."""
+    async def get(table, *, schema="bgi_catalog", params=None):
+        if table == "bgi_measures":
+            slug = params.get("slug", "").removeprefix("eq.")
+            return [{"id": f"id-{slug}", "name": slug, "slug": slug, "category": "biodiversity"}]
+        if table == "measure_performance":
+            for column in ("conditions", "methodology", "evidence_id", "created_at", "measure_evidence(title,country)"):
+                assert column in params["select"]
+            base = {"parameter_key": "retention_capacity_mm", "confidence": "medium"}
+            return [{**base, "id": "1", "value_typical": 20, "evidence_id": "e1", "measure_evidence": {"country": "NL"}},
+                    {**base, "id": "2", "value_typical": 150, "evidence_id": "e2", "conditions": {"region": "US"}}]
+        if table == "measure_costs":
+            assert "evidence_id" in params["select"]
+            return [{"cost_type": "capex", "value_typical": 10, "evidence_id": "e1"}]
+        return []
+
+    client = AsyncMock()
+    client.get.side_effect = get
+    detail = await catalog_tools.get_measure_detail(client, "a")
+    assert [(p.value_typical, p.decided_by, len(p.other_values)) for p in detail.performance] == [
+        (20, "dutch_source", 1)]
+    assert detail.evidence_count == 2
+    compared = await catalog_tools.compare_measures(client, ["a", "b"])
+    assert [(m.retention_mm, m.ranges) for m in compared.measures] == [(20, {}), (20, {})]
+
+
+@pytest.mark.asyncio
+async def test_compare_shows_a_range_where_the_source_gives_no_single_value():
+    """Intensive green roof on production: the source picked gives 127 to 152.4 mm, no typical value."""
+    async def get(table, *, schema="bgi_catalog", params=None):
+        if table == "bgi_measures":
+            slug = params.get("slug", "").removeprefix("eq.")
+            return [{"id": f"id-{slug}", "name": slug, "slug": slug, "category": "biodiversity"}]
+        if table == "measure_performance" and params["measure_id"] == "eq.id-a":
+            base = {"parameter_key": "retention_capacity_mm", "parameter_units": {"unit_symbol": "mm"}}
+            return [{**base, "id": "1", "value_typical": 35, "confidence": "medium"},
+                    {**base, "id": "2", "value_min": 127, "value_max": 152.4, "confidence": "high"}]
+        return []
+
+    client = AsyncMock()
+    client.get.side_effect = get
+    a, b = (await catalog_tools.compare_measures(client, ["a", "b"])).measures
+    assert (a.retention_mm, a.ranges) == (None, {"retention_mm": "127 to 152.4 mm"})
+    assert (b.retention_mm, b.ranges) == (None, {})  # no data
+
+
+@pytest.mark.asyncio
 async def test_policy_requirements_are_dated_by_extraction():
     client = AsyncMock()
     client.get.return_value = [

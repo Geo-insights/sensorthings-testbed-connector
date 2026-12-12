@@ -26,7 +26,6 @@
 
 issues:
   policy: &policy "https://github.com/Geo-insights/measure_miner/issues/36 (policy data: measure links, duplicates, validity)"
-  scores: &scores "https://github.com/Geo-insights/measure_miner/issues/37 (catalogue scores, heat, prices, duplicates)"
   anchor: &anchor "https://github.com/Geo-insights/measure_miner/issues/37 domain anchor: source to be agreed by Mathis/Iust"
   site: &site "connector follow-up: place-specific order (site context is shown per measure but never scored, owner decision 2026-12-10; the order can differ by place only once the constraint rules are reviewed and national need data per buurt, such as heat stress and paving, is loaded)"
 
@@ -100,11 +99,10 @@ questions:
       - {id: all, tool: get_policy_requirements, args: {gemeente_code_or_name: Rotterdam, limit: 100}}
     checks:
       - {id: q3.green_roof_rules_found, fn: at_least_one, severity: major,
-         params: {call: roof, list_key: requirements}, known_bad: {offline: *policy, live: *policy}}
+         params: {call: roof, list_key: requirements}}
       - {id: q3.tree_subsidy_links_trees_only, fn: unit_links_match, severity: major,
          params: {call: all, unit_pattern: "boom|tree",
-                  allowed_measures: ["Street Trees (Large Canopy)", "Tree Trench"]},
-         known_bad: {offline: *policy, live: *policy}}
+                  allowed_measures: ["Street Trees (Large Canopy)", "Tree Trench"]}}
       - {id: q3.no_unfounded_validity, fn: no_unfounded_validity, severity: major, params: {call: all}}
 
   - id: q4
@@ -140,8 +138,7 @@ questions:
       - {id: q5.costs_carry_units, fn: costs_carry_units, severity: blocker, params: {call: compare}}
       - {id: q5.deterministic, fn: deterministic, severity: blocker, params: {call: compare}}
       - {id: q5.detail_deterministic, fn: deterministic, severity: major, params: {call: detail_again}}
-      - {id: q5.single_value_per_fact, fn: single_value_per_fact, severity: major, params: {call: detail},
-         known_bad: {offline: *scores, live: *scores}}
+      - {id: q5.single_value_per_fact, fn: single_value_per_fact, severity: major, params: {call: detail}}
 
   - id: q6
     question: "Hoe is de luchtkwaliteit rond Amsterdam Centraal?"
