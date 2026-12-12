@@ -45,7 +45,7 @@ from mcp_server.catalog_schemas import (
     SiteRequirements,
     UnitPrice,
 )
-from mcp_server.performance import performance_params
+from mcp_server.performance import performance_params, range_text
 from mcp_server.supabase_client import SupabaseReadClient
 from mcp_server.validation import (
     CATEGORIES,
@@ -1173,19 +1173,18 @@ async def compare_measures(
             continue
 
         stamps.append(detail.last_updated)
-        # Extract key performance params
-        retention = next(
-            (p.value_typical for p in detail.performance
-             if p.parameter_key == "retention_capacity_mm"), None
-        )
-        cooling = next(
-            (p.value_typical for p in detail.performance
-             if p.parameter_key == "cooling_effect_deg_c"), None
-        )
-        infiltration = next(
-            (p.value_typical for p in detail.performance
-             if p.parameter_key == "infiltration_rate_mm_hr"), None
-        )
+        # The three parameters compared, by the same rule as the detail. A source that gives only
+        # a range leaves the value null; the range goes in ranges, so it does not read as no data.
+        facts = {p.parameter_key: p for p in detail.performance}
+        values: dict[str, float | None] = {}
+        ranges: dict[str, str] = {}
+        for field, key in (("retention_mm", "retention_capacity_mm"),
+                           ("cooling_effect_deg_c", "cooling_effect_deg_c"),
+                           ("infiltration_rate_mm_hr", "infiltration_rate_mm_hr")):
+            fact = facts.get(key)
+            values[field] = fact.value_typical if fact else None
+            if fact and (text := range_text(fact)):
+                ranges[field] = text
 
         # Costs by the same rule as rank_measures (mcp_server/ranking.py): one row per
         # cost type, chosen the same way every time, always with its unit. The first row
@@ -1211,9 +1210,10 @@ async def compare_measures(
             price_year=cost.price_year,
             prices=list(detail.unit_prices),
             cost_note=_compare_cost_note(cost),
-            retention_mm=retention,
-            cooling_effect_deg_c=cooling,
-            infiltration_rate_mm_hr=infiltration,
+            retention_mm=values["retention_mm"],
+            cooling_effect_deg_c=values["cooling_effect_deg_c"],
+            infiltration_rate_mm_hr=values["infiltration_rate_mm_hr"],
+            ranges=ranges,
             data_completeness=detail.data_completeness,
         ))
 

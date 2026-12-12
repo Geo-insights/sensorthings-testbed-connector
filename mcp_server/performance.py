@@ -9,7 +9,8 @@ applies the same rule, so the value shown is the value scored:
 1. rows without any number are dropped;
 2. the highest confidence wins (CONFIDENCE_ORDER);
 3. among those, rows measured in the Netherlands win;
-4. among those, the latest rows win (by creation day: one extraction run counts as one date);
+4. among those, the rows added to the catalogue last win (by day: one extraction run counts as
+   one date);
 5. if several rows are left, their median is the value.
 
 The rows that lost stay visible as other_values, with their region and, when it is certain, source.
@@ -24,6 +25,7 @@ Pure functions, no I/O.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from statistics import median
@@ -51,7 +53,7 @@ _OTHER_COOLING = {
     "surface": ("surface_temperature_reduction_deg_c", "Surface temperature reduction"),
     "indoor": ("indoor_temperature_reduction_deg_c", "Indoor temperature reduction"),
     "unverified": ("cooling_effect_deg_c_unverified",
-                   "Cooling, source does not say of what (too large for outdoor air)"),
+                   "Cooling, unverified: too large for outdoor air, not used in any score"),
 }
 
 
@@ -78,6 +80,12 @@ class _Row:
         if self.low is not None and self.high is not None:
             return (self.low + self.high) / 2
         return self.low if self.low is not None else self.high
+
+
+def _number(value: Any) -> float | None:
+    """A finite number, else None: PostgREST sends a numeric NaN as a string float() accepts."""
+    number = ranking.number(value)
+    return number if number is not None and math.isfinite(number) else None
 
 
 def _text(value: Any) -> str | None:
@@ -110,8 +118,8 @@ def _row(raw: Mapping[str, Any]) -> _Row:
     cited = raw.get("methodology") != _MINED or day >= _MINED_CITATIONS_HOLD_FROM
     row = _Row(
         key=raw["parameter_key"], display_name=unit.get("display_name"), unit=unit.get("unit_symbol"),
-        typical=ranking.number(raw.get("value_typical")), low=ranking.number(raw.get("value_min")),
-        high=ranking.number(raw.get("value_max")), confidence=raw.get("confidence"),
+        typical=_number(raw.get("value_typical")), low=_number(raw.get("value_min")),
+        high=_number(raw.get("value_max")), confidence=raw.get("confidence"),
         region=region or (country if cited else None), source=_text(evidence.get("title")) if cited else None,
         dutch=any(label is not None and label.upper() in _NL_LABELS for label in (region, country)),
         day=day, row_id=str(raw.get("id") or ""),
@@ -161,6 +169,19 @@ def _unique(rows: list[_Row]) -> list[PerformanceValue]:
     return values
 
 
+def range_text(param: PerformanceParam) -> str | None:
+    """The range of a parameter without a typical value, in words: '127 to 152.4 mm', 'up to 11.1 °C'."""
+    if param.value_typical is not None:
+        return None
+    low, high = param.value_min, param.value_max
+    unit = f" {param.unit}" if param.unit else ""
+    if low is not None and high is not None:
+        return f"{low:g} to {high:g}{unit}"
+    if high is not None:
+        return f"up to {high:g}{unit}"
+    return f"at least {low:g}{unit}" if low is not None else None
+
+
 def performance_params(raw_rows: Iterable[Mapping[str, Any]]) -> list[PerformanceParam]:
     """One PerformanceParam per parameter, ordered by parameter_key, whatever order the rows have."""
     groups: dict[str, list[_Row]] = {}
@@ -175,20 +196,24 @@ def performance_params(raw_rows: Iterable[Mapping[str, Any]]) -> list[Performanc
         chosen, decided_by = _pick(rows)
         first = chosen[0]
         typical, low, high = first.typical, first.low, first.high
-        others = [r for r in rows if r not in chosen]
+        regions, sources = {r.region for r in chosen}, {r.source for r in chosen}
+        source = first.source if len(sources) == 1 else None
+        # Every row the value does not come from; when the value has several origins, all of them.
+        others = rows if len(sources) > 1 or len(regions) > 1 else [r for r in rows if r not in chosen]
         if len({(r.typical, r.low, r.high) for r in chosen}) > 1:
-            # Sources the rule cannot separate: the middle of them and the range they span, with
-            # each of them still listed.
+            # Values the rule cannot separate: the middle of them and the range they span, with
+            # each of them still listed. No source states that middle, so none is named.
             typical = float(median(r.value for r in chosen if r.value is not None))
             bounds = [b for r in chosen for b in (r.low, r.typical, r.high) if b is not None]
             low, high = min(bounds), max(bounds)
-            others = rows
-        regions, sources = {r.region for r in chosen}, {r.source for r in chosen}
+            others, source = rows, None
         out.append(PerformanceParam(
-            parameter_key=key, display_name=first.display_name, value_typical=typical, value_min=low,
-            value_max=high, unit=first.unit, confidence=first.confidence,
+            parameter_key=key, value_typical=typical, value_min=low, value_max=high,
+            # Literature coefficients carry no unit; another row of the same parameter may.
+            display_name=next((r.display_name for r in (*chosen, *rows) if r.display_name), None),
+            unit=next((r.unit for r in (*chosen, *rows) if r.unit), None), confidence=first.confidence,
             region=first.region if len(regions) == 1 else None,
-            source=first.source if len(sources) == 1 else None,
+            source=source,
             decided_by=decided_by,
             other_values=_unique(others),
         ))

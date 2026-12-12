@@ -552,7 +552,27 @@ async def test_detail_and_compare_quote_one_value_and_count_the_sources():
         (20, "dutch_source", 1)]
     assert detail.evidence_count == 2
     compared = await catalog_tools.compare_measures(client, ["a", "b"])
-    assert [m.retention_mm for m in compared.measures] == [20, 20]
+    assert [(m.retention_mm, m.ranges) for m in compared.measures] == [(20, {}), (20, {})]
+
+
+@pytest.mark.asyncio
+async def test_compare_shows_a_range_where_the_source_gives_no_single_value():
+    """Intensive green roof on production: the source picked gives 127 to 152.4 mm, no typical value."""
+    async def get(table, *, schema="bgi_catalog", params=None):
+        if table == "bgi_measures":
+            slug = params.get("slug", "").removeprefix("eq.")
+            return [{"id": f"id-{slug}", "name": slug, "slug": slug, "category": "biodiversity"}]
+        if table == "measure_performance" and params["measure_id"] == "eq.id-a":
+            base = {"parameter_key": "retention_capacity_mm", "parameter_units": {"unit_symbol": "mm"}}
+            return [{**base, "id": "1", "value_typical": 35, "confidence": "medium"},
+                    {**base, "id": "2", "value_min": 127, "value_max": 152.4, "confidence": "high"}]
+        return []
+
+    client = AsyncMock()
+    client.get.side_effect = get
+    a, b = (await catalog_tools.compare_measures(client, ["a", "b"])).measures
+    assert (a.retention_mm, a.ranges) == (None, {"retention_mm": "127 to 152.4 mm"})
+    assert (b.retention_mm, b.ranges) == (None, {})  # no data
 
 
 @pytest.mark.asyncio

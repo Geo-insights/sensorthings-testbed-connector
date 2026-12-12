@@ -52,20 +52,21 @@ class PerformanceParam(BaseModel):
     parameter_key: str
     display_name: str | None = None
     value_typical: float | None = Field(
-        default=None, description="The value to quote, and the one the goal scores use. Null when the source gives "
-                                  "only a range")
+        default=None, description="The value to quote. Null when the source gives only a range: quote value_min and "
+                                  "value_max then. Never quote cooling_effect_deg_c_unverified as cooling: its "
+                                  "values are too large for outdoor air and no score uses them")
     value_min: float | None = None
     value_max: float | None = None
     unit: str | None = None
     confidence: str | None = None
     region: str | None = Field(default=None, description="Where the value was measured or published (NL, US, ...)")
     source: str | None = Field(
-        default=None, description="Title of the source. Null when the catalogue cannot tie the value to one source "
-                                  "for certain: say the source is not recorded, do not name one")
+        default=None, description="Title of the source. Null when the value has several (see other_values) or the "
+                                  "catalogue cannot tie it to one for certain: then do not name one")
     decided_by: DecidedBy = Field(
         default="single_source",
-        description="Why this value when sources differ: highest confidence, then a Dutch source, then the latest, "
-                    "then the median of what is left",
+        description="Why this value when sources differ: highest confidence, then a Dutch source, then the one "
+                    "added to the catalogue last (not the newest publication), then the median of what is left",
     )
     other_values: list[PerformanceValue] = Field(
         default_factory=list,
@@ -433,6 +434,11 @@ class ComparisonEntry(BaseModel):
     retention_mm: float | None = None
     cooling_effect_deg_c: float | None = None
     infiltration_rate_mm_hr: float | None = None
+    ranges: dict[str, str] = Field(
+        default_factory=dict,
+        description="For retention_mm, cooling_effect_deg_c or infiltration_rate_mm_hr that is null because its "
+                    "source gives only a range: that range. Null without a range here means no data",
+    )
     data_completeness: float | None = Field(default=None, description="How complete the catalog data for this measure is, in percent (0-100)")
 
 

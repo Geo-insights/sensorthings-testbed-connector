@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from mcp_server.performance import classify_cooling, performance_params
+from mcp_server.performance import classify_cooling, performance_params, range_text
 
 KEY = "retention_capacity_mm"
 COOLING = "cooling_effect_deg_c"
@@ -61,6 +61,41 @@ def test_rows_that_say_the_same_give_that_value_once():
     assert (p.value_typical, p.value_min, p.value_max, p.other_values) == (20, 15, 30, [])
 
 
+def test_sources_that_agree_are_both_named():
+    [p] = performance_params([row(20, title="A", country="NL", rid="a"), row(20, title="B", country="NL", rid="b")])
+    assert (p.value_typical, p.region, p.source) == (20, "NL", None)
+    assert [(o.value_typical, o.source) for o in p.other_values] == [(20, "A"), (20, "B")]
+
+
+def test_a_median_names_no_source():
+    # 20 is in neither sentence of source A.
+    [p] = performance_params([row(10, title="A"), row(30, title="A")])
+    assert (p.value_typical, p.source, p.decided_by) == (20, None, "median")
+    assert [o.source for o in p.other_values] == ["A", "A"]
+
+
+def test_the_unit_comes_from_any_row_of_the_parameter():
+    # Tree trench on production: the literature coefficient that wins has no unit.
+    winner = {**row(2.51, "literature_coefficient", key=COOLING), "parameter_units": None}
+    [p] = performance_params([winner, row(1.5, "low", key=COOLING)])
+    assert (p.value_typical, p.unit, p.display_name) == (2.51, "°C", COOLING)
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(["NaN", 5, 7])))
+def test_nan_and_infinity_count_as_missing(order):
+    [p] = performance_params([*(row(v) for v in order), row("Infinity", "high")])  # type: ignore[arg-type]
+    assert (p.value_typical, p.value_min, p.value_max) == (6, 5, 7)
+
+
+@pytest.mark.parametrize(("low", "high", "typical", "text"), [
+    (127, 152.4, None, "127 to 152.4 mm"), (None, 11.1, None, "up to 11.1 mm"), (5, None, None, "at least 5 mm"),
+    (1, 3, 2, None),
+])
+def test_range_text(low, high, typical, text):
+    [p] = performance_params([row(typical, low=low, high=high)])
+    assert range_text(p) == text
+
+
 def test_rows_without_a_number_are_dropped():
     assert performance_params([row(None)]) == []
     [p] = performance_params([row(None, "high"), row(12, "low")])
@@ -83,7 +118,8 @@ def test_green_roof_cooling_is_split_by_what_gets_cooler():
                               "indoor_temperature_reduction_deg_c", "surface_temperature_reduction_deg_c"]
     assert by_key[COOLING].value_typical == 1.5
     assert by_key["surface_temperature_reduction_deg_c"].display_name == "Surface temperature reduction"
-    # 17.4 degrees and "up to 11.1" name no surface: kept apart rather than called air cooling.
+    # 17.4 degrees (of what, it does not say) and "up to 11.1" of nearby air: both too large for
+    # outdoor air, so kept apart rather than called air cooling.
     assert by_key["cooling_effect_deg_c_unverified"].decided_by == "median"
 
 
