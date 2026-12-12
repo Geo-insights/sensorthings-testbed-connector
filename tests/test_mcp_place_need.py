@@ -41,8 +41,8 @@ ALL_CODES = (*CODES, "paved_pct", "open_ground_pct")
 Values = dict[str, tuple[float | None, float | None]]  # indicator -> (value, percentile)
 
 
-def _place(values: Values) -> P.Place | None:
-    head = {"level": "buurt", "area_code": "BU1", "area_name": "X", "buurt_count": 1, "residents": 1000,
+def _place(values: Values, level: str = "buurt") -> P.Place | None:
+    head = {"level": level, "area_code": "BU1", "area_name": "X", "buurt_count": 1, "residents": 1000,
             "indicator": None}
     return P.parse([head] + [{**head, "indicator": k, "value": v, "pct": p} for k, (v, p) in values.items()])
 
@@ -60,7 +60,9 @@ def _random_values(rng: random.Random) -> Values:
 
 
 def _real(code: str) -> P.Place:
-    place = _place({k: (v[0], v[1]) for k, v in PLACES["buurten"][code]["values"].items()})
+    level = "gemeente" if code.startswith("GM") else "buurt"
+    entry = PLACES["gemeenten" if level == "gemeente" else "buurten"][code]
+    place = _place({k: (v[0], v[1]) for k, v in entry["values"].items()}, level)
     assert place is not None
     return place
 
@@ -68,7 +70,7 @@ def _real(code: str) -> P.Place:
 def _rank(place: P.Place | None, profile: str = "Balanced", goal: str | None = None,
           measures: list[R.MeasureInput] | None = None) -> R.RankOutcome:
     weights = R.resolve_weights(PROFILES[profile], goal)[0]
-    weights, total = P.localise(weights, P.needs(place, goal))
+    weights, total = P.localise(weights, P.needs(place), goal)
     return R.rank(measures or MEASURES, weights, {s: t.points for s, t in P.surface_terms(place, total).items()})
 
 
@@ -103,24 +105,52 @@ def test_need_is_a_percentile_and_trees_count_the_other_way():
     hot = P.needs(_neutral(pet_mean_c=(40.0, 90.0), uhi_mean_c=(2.0, 100.0), canopy_pct=(2.0, 10.0)))
     assert hot["heat"].percentile == 95 and hot["biodiversity"].percentile == 90
     assert hot["flood"].multiplier == pytest.approx(1)
+    # Per indicator, so that flipping one direction cannot hide behind the others.
+    for code, criterion, high_is_need in (("pet_mean_c", "heat", True), ("uhi_mean_c", "heat", True),
+                                          ("sealed_pct", "flood", True),
+                                          ("rain_flooded_buildings_pct", "flood", True),
+                                          ("canopy_pct", "biodiversity", False)):
+        for pct in (10.0, 90.0):
+            need = P.needs(_neutral(**{code: (1.0, pct)}))[criterion]
+            assert (need.multiplier > 1) == ((pct > 50) == high_is_need), (code, pct)
     # One of the two heat maps missing: the other one counts alone, not half.
     one = P.needs(_neutral(pet_mean_c=(40.0, 90.0), uhi_mean_c=(None, None)))["heat"]
-    assert one.percentile == 90 and one.based_on == ("pet_mean_c",)
+    assert one.percentile == 90 and one.based_on == ("pet_mean_c",) and one.missing == ("uhi_mean_c",)
     # A missing value is neutral, never a low need.
     missing = P.needs(_neutral(canopy_pct=(None, None)))["biodiversity"]
     assert missing.percentile is None and missing.multiplier == 1
 
 
-def test_the_multipliers_are_bounded_and_a_goal_is_never_lowered():
+def test_the_multipliers_are_bounded():
     low, high = (_neutral(**dict.fromkeys(CODES, (0.0, p))) for p in (0.0, 100.0))
     for place in (low, high):
         for n in P.needs(place).values():
             assert 1 / P.NEED_FACTOR - 1e-9 <= n.multiplier <= P.NEED_FACTOR + 1e-9
     assert P.needs(low)["heat"].multiplier == pytest.approx(1 / P.NEED_FACTOR)
-    asked = P.needs(low, "heat")["heat"]
-    assert asked.multiplier == 1 and asked.raised_to_goal
-    assert P.needs(high, "heat")["heat"].multiplier == pytest.approx(P.NEED_FACTOR)
-    assert not P.needs(high, "heat")["heat"].raised_to_goal
+    assert P.needs(high)["heat"].multiplier == pytest.approx(P.NEED_FACTOR)
+
+
+def test_the_goal_asked_for_never_weighs_less_than_without_the_place():
+    """The weight, not only the multiplier: other high needs may not mute the question either."""
+    rng = random.Random(3)
+    held = 0
+    for profile, goal in itertools.product(PROFILES, R.GOAL_CRITERIA):
+        plain, boosted, _ = R.resolve_weights(PROFILES[profile], goal)
+        for _ in range(40):
+            place = _place(_random_values(rng))
+            local, total = P.localise(plain, P.needs(place), goal if boosted else None)
+            assert sum(w.weight for w in local.values()) == pytest.approx(1)
+            assert 1 / P.NEED_FACTOR - 1e-9 <= total <= P.NEED_FACTOR + 1e-9
+            if not boosted:
+                assert not any(w.goal_held for w in local.values())
+                continue
+            assert local[goal].weight >= plain[goal].weight - 1e-9, (profile, goal)
+            own = P.needs(place)[goal].multiplier if goal in P.NEED_INDICATORS else 1.0
+            assert local[goal].goal_held == (local[goal].multiplier > own)
+            held += local[goal].goal_held
+            if not local[goal].goal_held:
+                assert local[goal].multiplier == own
+    assert held > 50  # the case was exercised
 
 
 def test_the_weights_stay_shares_of_one_and_a_profiles_priority_stands():
@@ -168,11 +198,24 @@ def test_the_surface_term_only_deducts_and_is_bounded():
     assert {t.points for t in plenty.values()} == {0.0}
     half = P.surface_terms(_neutral(paved_pct=(P.SURFACE_REFERENCE["paved"] / 2, 10.0)), 1.0)
     assert half["tree-trench"].points == pytest.approx(-P.SURFACE_POINTS / 2)
-    assert ", scarcer than" in half["tree-trench"].note and half["rain-garden"].points == 0
+    assert half["tree-trench"].note == ("needs paved ground: 16% of the land here, scarcer than in the median Dutch "
+                                        "buurt (33%)")
+    assert half["rain-garden"].points == 0
+    assert ", more than in" in plenty["tree-trench"].note
+    # 32.8% and 33% read the same, so the text must not call one scarcer than the other.
+    close = P.surface_terms(_neutral(paved_pct=(32.768, 50.0)), 1.0)["tree-trench"]
+    assert close.points < 0 and "33% of the land here, about as much as in the median Dutch buurt (33%)" in close.note
     assert "street-trees-large-canopy" not in none  # fits in paving and in a verge
     unknown = P.surface_terms(_neutral(paved_pct=(None, None)), 1.0)
     assert "tree-trench" not in unknown and "rain-garden" in unknown
     assert P.surface_terms(None, 1.0) == {}
+
+
+def test_a_municipalitys_share_is_not_given_as_its_land():
+    """Zandvoort: 29% open ground around the average resident, 91% of the municipality's land."""
+    place = _place({"open_ground_pct": (29.0, 20.0), "paved_pct": (40.0, 70.0)}, "gemeente")
+    note = P.surface_terms(place, 1.0)["rain-garden"].note
+    assert "29% of the land in the average resident's buurt, scarcer than" in note and "land here" not in note
 
 
 def test_a_deduction_never_takes_a_score_below_zero_and_is_never_a_bonus():
@@ -213,13 +256,35 @@ def test_real_places_get_their_own_order():
     # Paving to take out in the city, ground for a pond in the suburb.
     assert city["tree-trench"] < suburb["tree-trench"]
     assert suburb["retention-pond"] < city["retention-pond"]
-    assert P.needs(_real("BU03440123"))["heat"].multiplier > 1 > P.needs(_real("BU03100601"))["heat"].multiplier
+    here, there = P.needs(_real("BU03440123")), P.needs(_real("BU03100601"))
+    assert here["heat"].multiplier > 1 > there["heat"].multiplier
+    assert here["flood"].multiplier > 1.3  # Lombok is sealed and floods
+    assert there["biodiversity"].multiplier < 0.7  # Bilthoven is under trees
 
 
 def test_the_effect_sentence_is_true():
-    plain, here = _plain(), _rank(_real("BU03440123"))
-    assert "the same as without the place" in P.effect(plain, plain)
-    a, b = ([s.measure.key for s in o.ranked][:10] for o in (here, plain))
+    plain = _plain()
+    assert P.effect(plain, plain) == "The top 10 is the same as without the place"
+    said = P.effect(_rank(_real("BU03440123")), plain)
+    top = [s.measure.key for s in _rank(_real("BU03440123")).ranked][:10], [s.measure.key for s in plain.ranked][:10]
+    entered, left = [k for k in top[0] if k not in top[1]], [k for k in top[1] if k not in top[0]]
+    assert entered and f"in: {', '.join(entered)}; out: {', '.join(left)}. Largest moves: " in said
+
+
+def test_the_effect_sentence_names_the_largest_moves():
+    """Amsterdam with biodiversity first: the same ten measures, and pollinator-meadow falls from 3 to 10."""
+    plain, here = _plain("Biodiversity-first"), _rank(_real("GM0363"), "Biodiversity-first")
+    before, now = ({s.measure.key: s.rank for s in o.ranked} for o in (plain, here))
     said = P.effect(here, plain)
-    assert ("in a different order" in said) == (set(a) == set(b) and a != b)
-    assert ("in: " in said) == (set(a) != set(b))
+    assert "in a different order" in said and "neighbours" not in said
+    biggest = max((k for k in now if min(now[k], before[k]) <= 10), key=lambda k: abs(now[k] - before[k]))
+    assert f"{biggest} from {before[biggest]} to {now[biggest]}" in said
+    assert abs(now[biggest] - before[biggest]) > 1
+
+
+def test_the_effect_sentence_calls_a_swap_of_neighbours_just_that():
+    plain = _plain()
+    swapped = R.RankOutcome(ranked=[replace(s) for s in plain.ranked], insufficient=[])
+    swapped.ranked[0], swapped.ranked[1] = swapped.ranked[1], swapped.ranked[0]
+    swapped.ranked[0].rank, swapped.ranked[1].rank = 1, 2
+    assert "only neighbours swapped" in P.effect(swapped, plain)

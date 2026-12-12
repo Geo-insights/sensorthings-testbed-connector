@@ -22,8 +22,9 @@ subsidy scheme does not count against the limit of five measures per rule. Still
   site, else the average resident's surroundings in the municipality. Two effects:
   - *Need.* Heat, flood and biodiversity weigh 0.67 to 1.5 times as much, by the place's
     percentile among the inhabited Dutch buurten (perceived temperature and urban heat island;
-    sealed surface and buildings flooded in a cloudburst; tree canopy). The median buurt changes
-    nothing, and the goal the caller asks for is never lowered.
+    sealed surface and buildings flooded in a cloudburst; tree canopy), and all weights are scaled
+    to 1 again: the greatest local need gains weight. The median buurt changes nothing, and the goal
+    the caller asks for never weighs less than without the place.
   - *Space.* A measure that has to be built in paving or in open ground loses up to about 10
     points where that is scarcer than in the median buurt. Never a bonus, never a block. Which
     measure needs which surface is `MEASURE_SURFACE`, a draft for the owner to sign off.
@@ -31,9 +32,10 @@ subsidy scheme does not count against the limit of five measures per rule. Still
   `rank_without_place`, `final_score_without_place` and `place_adjustment`, per weight
   `need_multiplier` and `weight_without_place`, and `context_used.place_need`. Nothing was removed.
   The contributions plus `place_adjustment.points` add up to `final_score`.
-- **How much it changes**: some. The top of the order changes places, rarely its members: an
-  inner-city buurt and a leafy suburb share 9 of their top 10, in another order (tree trenches
-  first in the city, a retention pond first in the suburb). Most scores lie close together.
+- **How much it changes**: some. Compared with the national order, a place usually changes one or
+  two of the top 10 and moves several others. Two places still look alike: with the Balanced
+  profile an inner-city buurt and a leafy suburb share 9 of their top 10, in another order (tree
+  trenches first in the city, a retention pond first in the suburb). Most scores lie close together.
 - **Not in it, for lack of data per place**: sewers, soil, groundwater depth, cables, and whether
   there is a ditch, canal or bus stop. The answer says so.
 - **`get_policy_requirements`**: each rule has `applies_to` (measures, whole_scheme, project_type,

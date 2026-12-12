@@ -635,8 +635,9 @@ _RANK_SCORING = (
     f"then multiplies the weights of heat, flood and biodiversity by {place_need.NEED_FACTOR} ^ (2n - 1), with n the "
     "place's percentile (0-1) among the inhabited Dutch buurten: heat = the mean of perceived temperature and "
     "urban heat island; flood = the mean of sealed surface and buildings flooded by a cloudburst; biodiversity = "
-    "few trees. The median buurt has no effect, the multiplier of the goal you ask for is never below 1, and the "
-    "weights are scaled to 1 again by their total T. A measure that must be built in paving or in open ground loses up to "
+    "few trees (n counts as the median when there is no data). The weights are scaled to 1 again by their total T, "
+    "so what counts is how high a need is against the other needs here; the multiplier of the goal you ask for is "
+    "raised where needed, so that it never weighs less than without the place. A measure that must be built in paving or in open ground loses up to "
     f"{place_need.SURFACE_POINTS:.0f} / T points where that surface is scarcer than in the median buurt "
     f"({place_need.SURFACE_REFERENCE['paved']:.0f}% paved, {place_need.SURFACE_REFERENCE['open_ground']:.0f}% open "
     "ground). A missing score or a price that is not per m2 uses a fixed reference value of the methodology (imputed: "
@@ -935,7 +936,23 @@ async def _place(
     return place_need.parse(rows if isinstance(rows, list) else [])
 
 
-def _place_used(place: place_need.Place, needs: Mapping[str, place_need.Need], effect: str) -> PlaceUsed:
+def _need_note(need: place_need.Need, weight: ranking.Weight | None) -> str | None:
+    notes = []
+    if need.percentile is None:
+        notes.append("no data: counted as the median buurt")
+    elif need.missing:
+        notes.append(f"no data here on {_names(need.missing)}: based on {_names(need.based_on)} alone")
+    if weight is not None and weight.goal_held:
+        notes.append("multiplier raised so that the goal you asked for weighs as much as without the place")
+    return "; ".join(notes) or None
+
+
+def _names(codes: Iterable[str]) -> str:
+    return " and ".join(place_need.INDICATOR_NAMES[c] for c in codes)
+
+
+def _place_used(place: place_need.Place, needs: Mapping[str, place_need.Need],
+                weights: Mapping[str, ranking.Weight], effect: str) -> PlaceUsed:
     # The facts the method uses, in the database's order; the rest (e.g. green_pct) stays out.
     used = {code for parts in place_need.NEED_INDICATORS.values() for code, _ in parts}
     used |= set(place_need.SURFACE_INDICATORS.values())
@@ -948,10 +965,9 @@ def _place_used(place: place_need.Place, needs: Mapping[str, place_need.Need], e
         residents=place.residents,
         need={c: CriterionNeed(
             need=round(n.percentile, 1) if n.percentile is not None else None,
-            multiplier=round(n.multiplier, 3),
+            multiplier=round(weights[c].multiplier if c in weights else n.multiplier, 3),
             based_on=list(n.based_on),
-            note="no data: counted as the median buurt" if n.percentile is None else
-                 "below the median, but not lowered because it is the goal you asked for" if n.raised_to_goal else None,
+            note=_need_note(n, weights.get(c)),
         ) for c, n in needs.items()},
         indicators=[PlaceIndicator(
             indicator=i.code, label=i.label, value=round(i.value, 2) if i.value is not None else None, unit=i.unit,
@@ -967,12 +983,33 @@ def _place_used(place: place_need.Place, needs: Mapping[str, place_need.Need], e
 def _place_caveat(place: place_need.Place) -> str:
     name = f"{place.area_name} ({place.area_code})" if place.area_name else place.area_code
     if place.level == "buurt":
-        return (f"The order is specific to buurt {name}: its heat, cloudburst flooding, trees and surface weigh in "
-                "(see place, and rank_without_place per measure). Small differences in score are not meaningful: "
-                "compare tiers.")
-    return (f"The order uses the average resident's surroundings in {name}; its buurten can differ a lot (see "
-            "percentile_range). Give lat and lon, or buurt_code, for the order of one place. Municipalities that "
-            "look alike get nearly the same order.")
+        known = [label for label, codes in (
+            ("heat", ("pet_mean_c", "uhi_mean_c")), ("cloudburst flooding", ("rain_flooded_buildings_pct",)),
+            ("trees", ("canopy_pct",)), ("surface", ("sealed_pct", "paved_pct", "open_ground_pct")),
+        ) if any(c in place.indicators for c in codes)]
+        facts = " and ".join([", ".join(known[:-1]), known[-1]] if len(known) > 1 else known)
+        return (f"The order is specific to buurt {name}: what is known of its {facts} weighs in (see place, and "
+                "rank_without_place per measure). Small differences in score are not meaningful: compare tiers.")
+    return (f"The order uses the average resident's surroundings in {name}: every fact in place is a mean over its "
+            "buurten, weighted by residents, not a share of the municipality's whole area, and a percentile there is "
+            "the mean of the buurten's percentiles. The buurten can differ a lot (see percentile_range): give lat "
+            "and lon, or buurt_code, for the order of one place. Municipalities that look alike get nearly the same "
+            "order.")
+
+
+def _place_gaps(place: place_need.Place, needs: Mapping[str, place_need.Need]) -> list[str]:
+    """What is not known here, in words: a gap must not read as a low need or as plenty of space."""
+    out = []
+    unknown = [c for c, n in needs.items() if n.percentile is None]
+    if unknown:
+        out.append(f"No data here on the need for {', '.join(unknown)}: counted as the median buurt, which is not "
+                   "the same as a low need.")
+    out += [f"No data here on {_names(n.missing)}: the need for {c} rests on {_names(n.based_on)} alone."
+            for c, n in needs.items() if n.percentile is not None and n.missing]
+    surfaces = [c for c in place_need.SURFACE_INDICATORS.values() if c not in place.indicators]
+    if surfaces:
+        out.append(f"No data here on {_names(surfaces)}: nothing is deducted for the measures that need it.")
+    return out
 
 
 def _measure_input(row: dict[str, Any]) -> ranking.MeasureInput:
@@ -1076,8 +1113,8 @@ async def rank_measures(
     rows_by_id = {str(m["id"]): m for m in measures_rows}
     inputs = [_measure_input(m) for m in measures_rows]
     plain = ranking.rank(inputs, weights)
-    needs = place_need.needs(place, goal if goal_boosted else None)
-    weights, total = place_need.localise(weights, needs)
+    needs = place_need.needs(place)
+    weights, total = place_need.localise(weights, needs, goal if goal_boosted else None)
     surface = place_need.surface_terms(place, total)
     outcome = ranking.rank(inputs, weights, {slug: term.points for slug, term in surface.items()})
     before = {s.measure.measure_id: s for s in plain.ranked}
@@ -1119,7 +1156,7 @@ async def rank_measures(
                 for v in s.values
             ],
             place_adjustment=PlaceAdjustment(
-                points=round(s.deduction, 1), surface=term.surface, share=round(term.share, 1),
+                points=round(s.deduction, 2) + 0.0, surface=term.surface, share=round(term.share, 1),
                 reference=term.reference, note=term.note) if term else None,
             # The place never changes which measures are ranked, so every one has a plain rank.
             rank_without_place=before[s.measure.measure_id].rank,
@@ -1145,11 +1182,7 @@ async def rank_measures(
     ]
 
     if place is not None and place_status != "no_data":
-        caveats = [_place_caveat(place), _CAVEAT_PLACE_LIMITS, _CAVEAT_SCORES]
-        missing = [c for c, n in needs.items() if n.percentile is None]
-        if missing:
-            caveats.append(f"No data here on the need for {', '.join(missing)}: counted as the median buurt, which is "
-                           "not the same as a low need.")
+        caveats = [_place_caveat(place), *_place_gaps(place, needs), _CAVEAT_PLACE_LIMITS, _CAVEAT_SCORES]
     else:
         caveats = [_CAVEAT_NOT_PLACE_SPECIFIC, _CAVEAT_SCORES]
     if site is not None:
@@ -1188,15 +1221,18 @@ async def rank_measures(
                 profile_weight=w.profile_weight,
                 boosted=w.boosted,
                 source=f"policy_weights of {profile}" + (", x1.5 for the goal argument" if w.boosted else "")
-                       + (f", x{w.multiplier:.2f} for the need of {place.area_code}"
-                          if place is not None and w.multiplier != 1.0 else ""),
+                       + (f", x{w.multiplier:.2f} so that the goal keeps its weight in {place.area_code}"
+                          if place is not None and w.goal_held else
+                          f", x{w.multiplier:.2f} for the need of {place.area_code}"
+                          if place is not None and w.multiplier != 1.0 else "")
+                       + (", then scaled to 1" if w.plain is not None else ""),
                 need_multiplier=round(w.multiplier, 3),
                 weight_without_place=round(w.without_place, 4),
             )
             for c, w in weights.items()
         },
         goal_weights={c: round(w.weight, 3) for c, w in sorted(weights.items(), key=lambda kv: -kv[1].weight)},
-        place=_place_used(place, needs, place_need.effect(outcome, plain))
+        place=_place_used(place, needs, weights, place_need.effect(outcome, plain))
         if place is not None and place_status != "no_data" else None,
         context_used=RankContext(
             place_need=place_status,

@@ -1275,9 +1275,73 @@ async def test_a_failing_place_read_is_an_error_not_another_order():
 
 
 @pytest.mark.asyncio
+async def test_rank_without_place_is_the_rank_the_same_call_gives_without_place_data():
+    """The client explains the place with these fields, so they must be the real other order."""
+    def client(place: object) -> AsyncMock:
+        measures = [
+            # Close together: the garden leads by its scores, and loses the lead to the surface it needs.
+            {"id": "a", "name": "Rain garden", "slug": "rain-garden", "category": "water_retention",
+             "bgi_measure_scores": _full_scores(60), "measure_costs": _m2_costs(100, 6)},
+            {"id": "b", "name": "Salt marsh", "slug": "managed-salt-marsh", "category": "biodiversity",
+             "bgi_measure_scores": _full_scores(58), "measure_costs": _m2_costs(100, 6)},
+        ]
+        base = _rank_client(measures)
+
+        async def rpc(name: str, **kwargs):  # type: ignore[no-untyped-def]
+            if name == "mcp_find_municipalities":
+                return [_UTRECHT]
+            if isinstance(place, Exception):
+                raise place
+            return place
+        base.rpc.side_effect = rpc
+        return base
+
+    here = await catalog_tools.rank_measures(client(_need_rows("gemeente", "GM0344", "Utrecht")), "GM0344")
+    plain = await catalog_tools.rank_measures(client(_missing_function()), "GM0344")
+    assert [m.slug for m in plain.measures] == ["rain-garden", "managed-salt-marsh"]
+    assert [m.slug for m in here.measures] == ["managed-salt-marsh", "rain-garden"]
+    assert {m.slug: (m.rank_without_place, m.final_score_without_place) for m in here.measures} == \
+        {m.slug: (m.rank, m.final_score) for m in plain.measures}
+    assert any(m.final_score != m.final_score_without_place for m in here.measures)
+
+
+@pytest.mark.asyncio
+async def test_a_partly_known_need_says_what_it_rests_on():
+    """526 buurten have no cloudburst figure: the answer may not claim that it weighs in."""
+    place = _need_rows(rain_flooded_buildings_pct=(None, None))
+    result = await catalog_tools.rank_measures(_sited_client([_site()], place=place), "GM0344",
+                                               buurt_code="BU03440123")
+    assert result.context_used.place_need == "partly_used" and result.place is not None
+    assert result.place.need["flood"].based_on == ["sealed_pct"]
+    assert result.place.need["flood"].note == "no data here on cloudburst flooding: based on sealed surface alone"
+    specific = next(c for c in result.caveats if c.startswith("The order is specific to buurt"))
+    assert "its heat, trees and surface weighs in" in specific and "cloudburst" not in specific
+    assert any(c.startswith("No data here on cloudburst flooding: the need for flood rests on sealed surface")
+               for c in result.caveats)
+
+
+@pytest.mark.asyncio
+async def test_a_municipalitys_figures_are_explained_as_means():
+    client = _sited_client([], place=_need_rows("gemeente", "GM0344", "Utrecht"))
+    result = await catalog_tools.rank_measures(client, "GM0344")
+    garden = next(m for m in result.measures if m.slug == "rain-garden")
+    assert garden.place_adjustment is not None
+    assert "in the average resident's buurt" in garden.place_adjustment.note
+    assert any("not a share of the municipality's whole area" in c for c in result.caveats)
+
+
+@pytest.mark.asyncio
 async def test_the_goal_asked_for_is_not_muted_by_a_low_local_need():
     cool = _need_rows(pet_mean_c=(30.0, 2.0), uhi_mean_c=(0.2, 4.0))
     asked, other = [await catalog_tools.rank_measures(_sited_client([_site()], place=cool), "GM0344", goal=goal,
                                                       buurt_code="BU03440123") for goal in ("heat", None)]
-    assert asked.weights["heat"].need_multiplier == 1 and other.weights["heat"].need_multiplier < 0.7
+    heat = asked.weights["heat"]
+    assert heat.weight >= heat.weight_without_place - 0.0001 and other.weights["heat"].need_multiplier < 0.7
+    assert "so that the goal keeps its weight in BU03440123" in heat.source
     assert asked.place is not None and "the goal you asked for" in (asked.place.need["heat"].note or "")
+    assert asked.place.need["heat"].multiplier == heat.need_multiplier
+    # A goal without need data is held as well.
+    dry = await catalog_tools.rank_measures(_sited_client([_site()], place=_need_rows()), "GM0344", goal="drought",
+                                            buurt_code="BU03440123")
+    drought = dry.weights["drought"]
+    assert drought.need_multiplier > 1 and drought.weight >= drought.weight_without_place - 0.0001

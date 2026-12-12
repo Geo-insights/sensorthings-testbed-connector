@@ -248,8 +248,12 @@ class CriterionWeight(BaseModel):
     boosted: bool = Field(default=False, description="True when the goal argument raised this weight 1.5x")
     source: str = Field(description="Where the weight comes from")
     need_multiplier: float = Field(default=1.0, description="What the place's need did to this weight before "
-                                                            "scaling: 0.67 to 1.5; 1 = no effect or no data")
-    weight_without_place: float = Field(description="The same weight without the place's need")
+                                                            "scaling: 0.67 to 1.5; 1 = no effect or no data. Compare "
+                                                            "weight with weight_without_place for the net effect: "
+                                                            "with a multiplier above 1 a weight can still fall when "
+                                                            "other needs here are higher")
+    weight_without_place: float = Field(description="The same weight without the place's need; the goal asked for "
+                                                    "never weighs less than this")
 
 
 class Contribution(BaseModel):
@@ -260,7 +264,7 @@ class Contribution(BaseModel):
     imputed: bool = Field(description="True: the measure has no usable value, so a fixed reference value "
                                       "of the methodology is used. Say so when you present this measure")
     contribution: float = Field(description="weight x value; the contributions plus place_adjustment.points "
-                                            "add up to final_score")
+                                            "add up to final_score, up to rounding")
     note: str | None = Field(default=None, description="Why the value is imputed, or why it is under review")
     under_review: bool = Field(default=False, description="True: the measure's own score is used, but scores "
                                                           "of this criterion are under review (see note); "
@@ -293,7 +297,9 @@ class PlaceAdjustment(BaseModel):
 
     points: float = Field(description="0 or negative, part of final_score; never a reason to drop a measure")
     surface: Literal["paved", "open_ground"] = Field(description="The surface the measure has to be built on")
-    share: float = Field(description="That surface as % of the land at the place")
+    share: float = Field(description="That surface as % of the land in the buurt; for a municipality the mean over "
+                                     "its buurten weighted by residents, so around the average resident: not the "
+                                     "share of the municipality's land, which is often far higher for open ground")
     reference: float = Field(description="The same in the median Dutch buurt; at or above it nothing is deducted")
     note: str
 
@@ -401,17 +407,24 @@ class PlaceIndicator(BaseModel):
     value: float | None = Field(default=None, description="For a municipality: the mean over its buurten, weighted "
                                                           "by residents")
     unit: str
-    percentile: float | None = Field(default=None, description="Place among the inhabited Dutch buurten, 0-100: a high "
-                                                               "percentile is a high value, not always a high need")
+    percentile: float | None = Field(default=None, description="For a buurt: its place among the inhabited Dutch "
+                                                               "buurten, 0-100. For a municipality: the mean of its "
+                                                               "buurten's percentiles, weighted by residents, so not "
+                                                               "the percentile of value. A high percentile is a high "
+                                                               "value, not always a high need")
     percentile_range: list[float] | None = Field(default=None, description="For a municipality: the 10th and 90th "
                                                                            "percentile of its buurten, so how much "
                                                                            "they differ")
 
 
 class CriterionNeed(BaseModel):
-    need: float | None = Field(default=None, description="0-100: higher than in this % of the inhabited Dutch buurten; "
-                                                         "50 is the median. null: no data, counted as the median")
-    multiplier: float = Field(description="What it does to the criterion's weight before scaling, 0.67 to 1.5")
+    need: float | None = Field(default=None, description="0-100: the mean of the national percentiles of the "
+                                                         "indicators in based_on (for trees: 100 minus it), 50 is "
+                                                         "about the median buurt. An index, not a share of buurten: "
+                                                         "do not say 'higher than in N% of neighbourhoods'. null: no "
+                                                         "data, counted as the median")
+    multiplier: float = Field(description="What was done to the criterion's weight before scaling, 0.67 to 1.5 (the "
+                                          "same as need_multiplier in weights)")
     based_on: list[str] = Field(description="The indicators used (a high need is a low canopy_pct, a high value of "
                                             "the others)")
     note: str | None = None

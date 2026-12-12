@@ -224,6 +224,15 @@ def need_raises_weight(calls: Calls, call_low: str, call_high: str, criterion: s
         f"{best} fell from {ranks[0][best]} to {ranks[1][best]}")
 
 
+def goal_keeps_weight(calls: Calls, call: str, criterion: str) -> CheckResult:
+    """The place never makes the goal the caller asked for weigh less (to the 4 shown decimals)."""
+    w = (_first(calls, call).get("weights") or {}).get(criterion) or {}
+    if not w.get("boosted") or w.get("weight_without_place") is None:
+        return _fail(f"{criterion} is not the boosted goal, or its weight without the place is not shown")
+    return _ok() if w["weight"] >= w["weight_without_place"] - 0.0001 else _fail(
+        f"{criterion} weighs {w['weight']}, without the place {w['weight_without_place']}")
+
+
 def insufficient_compact(calls: Calls, call: str, max_reason_chars: int) -> CheckResult:
     """insufficient_data carries one short reason per measure and its count, not the full notes."""
     data = _first(calls, call)
@@ -729,6 +738,7 @@ CHECKS: dict[str, Callable[..., CheckResult]] = {
     fn.__name__: fn for fn in (
         context_resolves, costs_carry_units, feasibility_not_claimed, site_declared,
         clear_only_with_national_coverage, same_order, constraint_applies, place_explained, need_raises_weight,
+        goal_keeps_weight,
         insufficient_compact, own_rules_first,
         any_in_top, ranked_with_cost_not_zeroed,
         differs_or_declares, local_input_declared, outputs_differ, deterministic, rank_not_better,

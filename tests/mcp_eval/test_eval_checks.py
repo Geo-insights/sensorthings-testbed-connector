@@ -371,6 +371,15 @@ def test_need_raises_weight():
     assert not C.need_raises_weight(_calls(a=cool, b=place(0.4, ["tree"])), "a", "b", "heat").passed
 
 
+def test_goal_keeps_weight():
+    def call(**w: Any) -> dict[str, list[Outcome]]:
+        return _calls(r=_rank(["a"], weights={"heat": {"boosted": True, "weight_without_place": 0.3, **w}}))
+    assert C.goal_keeps_weight(call(weight=0.3), "r", "heat").passed
+    assert not C.goal_keeps_weight(call(weight=0.27), "r", "heat").passed
+    assert not C.goal_keeps_weight(call(weight=0.3, boosted=False), "r", "heat").passed
+    assert not C.goal_keeps_weight(call(weight=0.3, weight_without_place=None), "r", "heat").passed
+
+
 def test_insufficient_compact():
     ok = _rank([], insufficient_data=[{"slug": "b", "name": "B", "reason": "no score for heat"}],
                insufficient_count=1)

@@ -79,6 +79,8 @@ questions:
       - {id: q1.place_explained, fn: place_explained, severity: blocker, params: {call: rank, level: gemeente}}
       - {id: q1.site_place_explained, fn: place_explained, severity: blocker,
          params: {call: rank_site, level: buurt}}
+      - {id: q1.goal_keeps_its_weight, fn: goal_keeps_weight, severity: blocker,
+         params: {call: rank_site, criterion: heat}}
       - {id: q1.site_contributions_add_up, fn: contributions_sum, severity: major,
          params: {call: rank_site, tolerance: 0.5}}
       - {id: q1.issuer_and_validity, fn: requirements_have_issuer_and_validity, severity: major,
@@ -206,11 +208,20 @@ questions:
          args: {gemeente_code: GM0344, policy_profile: Heat-focused, goal: heat, limit: 50}}
       - {id: rank_cooler, tool: rank_measures, mutate: {slug: street-trees-large-canopy, goal: heat, score_delta: 20},
          args: {gemeente_code: GM0344, policy_profile: Heat-focused, goal: heat, limit: 50}}
-      # The same city as cool and as hot as Dutch buurten get.
-      - {id: rank_cool_place, tool: rank_measures, mutate: {heat_percentile: 0},
+      # The same city as cool and as hot as Dutch buurten get, and as dry and as flood-prone.
+      - {id: rank_cool_place, tool: rank_measures, mutate: {percentiles: {pet_mean_c: 0, uhi_mean_c: 0}},
          args: {gemeente_code: GM0344, policy_profile: Balanced, limit: 50}}
-      - {id: rank_hot_place, tool: rank_measures, mutate: {heat_percentile: 100},
+      - {id: rank_hot_place, tool: rank_measures, mutate: {percentiles: {pet_mean_c: 100, uhi_mean_c: 100}},
          args: {gemeente_code: GM0344, policy_profile: Balanced, limit: 50}}
+      - {id: rank_dry_place, tool: rank_measures,
+         mutate: {percentiles: {sealed_pct: 0, rain_flooded_buildings_pct: 0}},
+         args: {gemeente_code: GM0344, policy_profile: Balanced, limit: 50}}
+      - {id: rank_flooding_place, tool: rank_measures,
+         mutate: {percentiles: {sealed_pct: 100, rain_flooded_buildings_pct: 100}},
+         args: {gemeente_code: GM0344, policy_profile: Balanced, limit: 50}}
+      # The question is about heat: a cool place may not turn the answer into one about something else.
+      - {id: rank_cool_goal, tool: rank_measures, mutate: {percentiles: {pet_mean_c: 0, uhi_mean_c: 0}},
+         args: {gemeente_code: GM0344, policy_profile: Balanced, goal: heat, limit: 50}}
       - {id: detail, tool: get_measure_detail, each: {list: [street-trees-large-canopy, grass-paver-grid],
                                                       arg: measure_id_or_slug}}
     checks:
@@ -222,6 +233,10 @@ questions:
          params: {call_base: rank, call_changed: rank_cooler, slug: street-trees-large-canopy}}
       - {id: q8.heat_counts_more_where_it_is_hot, fn: need_raises_weight, severity: blocker, modes: [offline],
          params: {call_low: rank_cool_place, call_high: rank_hot_place, criterion: heat}}
+      - {id: q8.flood_counts_more_where_it_floods, fn: need_raises_weight, severity: blocker, modes: [offline],
+         params: {call_low: rank_dry_place, call_high: rank_flooding_place, criterion: flood}}
+      - {id: q8.goal_keeps_its_weight, fn: goal_keeps_weight, severity: blocker, modes: [offline],
+         params: {call: rank_cool_goal, criterion: heat}}
       # Until 2026-12-11 heat was under review and had to be flagged (owner decision 2026-12-10);
       # the measure_miner#37 recompute redefined it as outdoor thermal comfort, so a flag now
       # would be stale.

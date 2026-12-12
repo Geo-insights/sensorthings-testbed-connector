@@ -6,9 +6,11 @@ same everywhere). Two effects, both bounded and both shown in the answer:
 1. Need. Where it is hotter, floods more or has fewer trees than elsewhere in the country, the
    criterion that answers that need weighs more. n is the place's national percentile as a share
    (0-1); the criterion's weight is multiplied by NEED_FACTOR ** (2n - 1), so by 0.667 to 1.5 and
-   by exactly 1 in the median buurt. All weights are then scaled to 1 again. Drought and cost have
-   no need data and keep their weight. The criterion of the caller's goal is never lowered: a low
-   local need must not mute the question that was asked.
+   by exactly 1 in the median buurt. All weights are then scaled to 1 again, so it is relative: the
+   highest local need gains weight, a smaller need above the median can still lose some. Drought
+   and cost have no need data (multiplier 1). The criterion of the caller's goal never weighs less
+   than without the place: neither a low local need nor other high needs may mute the question
+   that was asked.
 2. Space. A measure that has to be built in paving (or in open ground) loses up to SURFACE_POINTS
    where that is scarcer than in the median buurt. It is a deduction only: it never lifts a
    measure and never removes one. SURFACE_POINTS is divided by the same total as the weights;
@@ -44,6 +46,13 @@ NEED_INDICATORS: dict[str, tuple[tuple[str, bool], ...]] = {
     "heat": (("pet_mean_c", True), ("uhi_mean_c", True)),
     "flood": (("sealed_pct", True), ("rain_flooded_buildings_pct", True)),
     "biodiversity": (("canopy_pct", False),),
+}
+
+# How the answer names an indicator the place has no value for.
+INDICATOR_NAMES: dict[str, str] = {
+    "pet_mean_c": "perceived temperature", "uhi_mean_c": "the urban heat island", "sealed_pct": "sealed surface",
+    "rain_flooded_buildings_pct": "cloudburst flooding", "canopy_pct": "trees", "paved_pct": "paved ground",
+    "open_ground_pct": "open ground",
 }
 
 Surface = Literal["paved", "open_ground"]
@@ -105,27 +114,32 @@ class Place:
 
 @dataclass(frozen=True)
 class Need:
-    """The place's need for one criterion: percentile 0-100 (50 = the median buurt), None = no data."""
+    """The place's need for one criterion, 0-100: the mean of the percentiles of its indicators
+    (50 = the median buurt); None = no data. A mean of percentiles is not itself a percentile."""
 
     criterion: str
     percentile: float | None
     based_on: tuple[str, ...]
+    missing: tuple[str, ...]  # indicators without a value here
     multiplier: float
-    raised_to_goal: bool = False  # the need is below the median, but it is the caller's goal
 
 
 @dataclass(frozen=True)
 class SurfaceTerm:
     surface: Surface
-    share: float  # % of the land in this place
+    share: float  # % of the land; for a municipality the mean over its buurten, weighted by residents
     reference: float
     points: float  # 0 or negative
+    level: Literal["buurt", "gemeente"] = "buurt"
 
     @property
     def note(self) -> str:
         kind = "paved ground" if self.surface == "paved" else "open ground (not paved, not built on)"
-        scarce = "scarcer than" if self.points < 0 else "no scarcer than"
-        return (f"needs {kind}: {self.share:.0f}% of the land here, {scarce} in the median Dutch buurt "
+        # A municipality's own share of open land can be far higher (fields, dunes, water's edge).
+        where = "of the land here" if self.level == "buurt" else "of the land in the average resident's buurt"
+        gap = self.share - self.reference
+        compared = "about as much as" if abs(gap) <= 0.5 else "scarcer than" if gap < 0 else "more than"
+        return (f"needs {kind}: {self.share:.0f}% {where}, {compared} in the median Dutch buurt "
                 f"({self.reference:.0f}%)")
 
 
@@ -153,7 +167,7 @@ def parse(rows: Iterable[Mapping[str, Any]]) -> Place | None:
                  indicators)
 
 
-def needs(place: Place | None, goal: str | None = None) -> dict[str, Need]:
+def needs(place: Place | None) -> dict[str, Need]:
     """The need per criterion that has need data at all; a missing value is neutral, not low."""
     out: dict[str, Need] = {}
     for criterion, parts in NEED_INDICATORS.items():
@@ -163,23 +177,33 @@ def needs(place: Place | None, goal: str | None = None) -> dict[str, Need]:
             if indicator is not None and indicator.percentile is not None:
                 pct = min(100.0, max(0.0, indicator.percentile))
                 known.append((code, pct if high_is_need else 100.0 - pct))
-        if not known:
-            out[criterion] = Need(criterion, None, (), 1.0)
-            continue
-        percentile = sum(p for _, p in known) / len(known)
-        multiplier = NEED_FACTOR ** (2 * percentile / 100 - 1)
-        raised = criterion == goal and multiplier < 1
-        out[criterion] = Need(criterion, percentile, tuple(c for c, _ in known), 1.0 if raised else multiplier, raised)
+        based_on = tuple(c for c, _ in known)
+        missing = tuple(c for c, _ in parts if c not in based_on)
+        percentile = sum(p for _, p in known) / len(known) if known else None
+        multiplier = NEED_FACTOR ** (2 * percentile / 100 - 1) if percentile is not None else 1.0
+        out[criterion] = Need(criterion, percentile, based_on, missing, multiplier)
     return out
 
 
-def localise(weights: Mapping[str, Weight], local: Mapping[str, Need]) -> tuple[dict[str, Weight], float]:
-    """(the weights of this place, the total they were divided by). No need data: the weights as they were."""
+def localise(weights: Mapping[str, Weight], local: Mapping[str, Need], goal: str | None = None,
+             ) -> tuple[dict[str, Weight], float]:
+    """(the weights of this place, the total they were divided by). No need data: the weights as they were.
+
+    goal: the criterion the caller asked for. Its multiplier is at least the average of the others',
+    which is exactly what keeps its share of the total from falling.
+    """
     factors = {c: local[c].multiplier if c in local else 1.0 for c in weights}
     if all(f == 1.0 for f in factors.values()):
         return dict(weights), 1.0
+    held = False
+    others = sum(w.weight for c, w in weights.items() if c != goal)
+    if goal in factors and others > 0:
+        average = sum(w.weight * factors[c] for c, w in weights.items() if c != goal) / others
+        if factors[goal] < average:
+            factors[goal], held = average, True
     total = sum(w.weight * factors[c] for c, w in weights.items())
-    return {c: replace(w, weight=w.weight * factors[c] / total, plain=w.weight, multiplier=factors[c])
+    return {c: replace(w, weight=w.weight * factors[c] / total, plain=w.weight, multiplier=factors[c],
+                       goal_held=held and c == goal)
             for c, w in weights.items()}, total
 
 
@@ -195,7 +219,7 @@ def surface_terms(place: Place | None, total: float) -> dict[str, SurfaceTerm]:
         reference = SURFACE_REFERENCE[surface]
         scarcity = 1.0 - min(1.0, max(0.0, indicator.value) / reference)
         by_surface[surface] = SurfaceTerm(surface, indicator.value, reference,
-                                          -SURFACE_POINTS / total * scarcity if scarcity else 0.0)
+                                          -SURFACE_POINTS / total * scarcity if scarcity else 0.0, place.level)
     return {slug: by_surface[s] for slug, s in MEASURE_SURFACE.items() if s in by_surface}
 
 
@@ -215,12 +239,17 @@ def data_status(place: Place | None) -> Literal["used", "partly_used", "no_data"
 def effect(here: RankOutcome, plain: RankOutcome, top: int = 10) -> str:
     """One sentence on what the place changed in the top of the order."""
     a, b = [s.measure.key for s in here.ranked][:top], [s.measure.key for s in plain.ranked][:top]
+    if a == b:
+        return f"The top {len(a)} is the same as without the place"
     entered, left = [k for k in a if k not in b], [k for k in b if k not in a]
-    if entered:
-        return (f"The place changes the top {len(a)}: in: {', '.join(entered)}; out: {', '.join(left)}. "
-                "rank_without_place shows how far each measure moved")
-    if a != b:
-        return (f"The top {len(a)} holds the same measures as without the place, in a different order; "
-                "neighbours with nearly equal scores may have swapped")
-    return f"The top {len(a)} is the same as without the place"
+    before = {s.measure.key: s.rank for s in plain.ranked}
+    now = {s.measure.key: s.rank for s in here.ranked}
+    moves = sorted(((abs(now[k] - before[k]), k) for k in dict.fromkeys(a + b)), key=lambda m: (-m[0], now[m[1]]))
+    largest = moves[0][0]
+    what = (f"The place changes the top {len(a)}: in: {', '.join(entered)}; out: {', '.join(left)}" if entered else
+            f"The top {len(a)} holds the same measures as without the place, in a different order")
+    if largest <= 1:
+        return f"{what}; only neighbours swapped, with nearly equal scores"
+    named = ", ".join(f"{k} from {before[k]} to {now[k]}" for size, k in moves[:2] if size > 1)
+    return f"{what}. Largest moves: {named}"
 

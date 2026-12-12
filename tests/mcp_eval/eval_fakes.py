@@ -305,7 +305,7 @@ class EvalData:
         self.capex_factor: dict[str, float] = {}
         self.score_delta: dict[tuple[str, str], float] = {}
         self.protected_area: str | None = None  # a whitelisted layer that applies at every site
-        self.heat_percentile: float | None = None  # overrides both heat percentiles of every place
+        self.percentiles: dict[str, float] = {}  # indicator -> percentile, at every place
 
     def unordered(self, rows: list[Any]) -> list[Any]:
         """Rows in a different order on every request, as PostgREST may return them."""
@@ -317,11 +317,11 @@ class EvalData:
     @contextmanager
     def mutated(self, spec: dict[str, Any] | None) -> Iterator[None]:
         """Apply one mutation for the duration: capex_factor or score_delta for a slug, a
-        protected_area at the site, or the place's heat_percentile."""
+        protected_area at the site, or percentiles of the place (indicator -> 0-100)."""
         if not spec:
             yield
             return
-        self.protected_area, self.heat_percentile = spec.get("protected_area"), spec.get("heat_percentile")
+        self.protected_area, self.percentiles = spec.get("protected_area"), spec.get("percentiles") or {}
         slug = spec.get("slug", "")
         if "capex_factor" in spec:
             self.capex_factor[slug] = float(spec["capex_factor"])
@@ -330,7 +330,7 @@ class EvalData:
         try:
             yield
         finally:
-            self.protected_area = self.heat_percentile = None
+            self.protected_area, self.percentiles = None, {}
             self.capex_factor.pop(slug, None)
             self.score_delta.pop((slug, spec.get("goal", "")), None)
 
@@ -406,10 +406,7 @@ def _place_need(data: EvalData, args: Mapping[str, Any]) -> list[dict[str, Any]]
             buurt = min(BUURTEN, key=lambda b: _km(float(args["p_lat"]), float(args["p_lon"]), b[0], b[1]))[2]
         gemeente = next(m for m in MUNICIPALITIES if m["cbs_code"] == buurt["gemeente_code"])
         rows = place_need_rows("buurt", buurt["buurt_code"], buurt["buurt_name"], gemeente)
-    if data.heat_percentile is not None:
-        rows = [{**r, "pct": data.heat_percentile} if r["indicator"] in ("pet_mean_c", "uhi_mean_c") else r
-                for r in rows]
-    return rows
+    return [{**r, "pct": data.percentiles[r["indicator"]]} if r["indicator"] in data.percentiles else r for r in rows]
 
 
 def _keyword(params: dict[str, str]) -> str | None:

@@ -178,6 +178,7 @@ class Weight:
     # Set by place_need.localise: the weight before the place's need, and the need's multiplier.
     plain: float | None = None
     multiplier: float = 1.0
+    goal_held: bool = False  # the multiplier was raised so that the caller's goal keeps its weight
 
     @property
     def without_place(self) -> float:

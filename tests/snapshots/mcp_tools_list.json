@@ -3258,7 +3258,7 @@
               "type": "boolean"
             },
             "contribution": {
-              "description": "weight x value; the contributions plus place_adjustment.points add up to final_score",
+              "description": "weight x value; the contributions plus place_adjustment.points add up to final_score, up to rounding",
               "title": "Contribution",
               "type": "number"
             },
@@ -3304,11 +3304,11 @@
                 }
               ],
               "default": null,
-              "description": "0-100: higher than in this % of the inhabited Dutch buurten; 50 is the median. null: no data, counted as the median",
+              "description": "0-100: the mean of the national percentiles of the indicators in based_on (for trees: 100 minus it), 50 is about the median buurt. An index, not a share of buurten: do not say 'higher than in N% of neighbourhoods'. null: no data, counted as the median",
               "title": "Need"
             },
             "multiplier": {
-              "description": "What it does to the criterion's weight before scaling, 0.67 to 1.5",
+              "description": "What was done to the criterion's weight before scaling, 0.67 to 1.5 (the same as need_multiplier in weights)",
               "title": "Multiplier",
               "type": "number"
             },
@@ -3365,12 +3365,12 @@
             },
             "need_multiplier": {
               "default": 1.0,
-              "description": "What the place's need did to this weight before scaling: 0.67 to 1.5; 1 = no effect or no data",
+              "description": "What the place's need did to this weight before scaling: 0.67 to 1.5; 1 = no effect or no data. Compare weight with weight_without_place for the net effect: with a multiplier above 1 a weight can still fall when other needs here are higher",
               "title": "Need Multiplier",
               "type": "number"
             },
             "weight_without_place": {
-              "description": "The same weight without the place's need",
+              "description": "The same weight without the place's need; the goal asked for never weighs less than this",
               "title": "Weight Without Place",
               "type": "number"
             }
@@ -3427,7 +3427,7 @@
               "type": "string"
             },
             "share": {
-              "description": "That surface as % of the land at the place",
+              "description": "That surface as % of the land in the buurt; for a municipality the mean over its buurten weighted by residents, so around the average resident: not the share of the municipality's land, which is often far higher for open ground",
               "title": "Share",
               "type": "number"
             },
@@ -3488,7 +3488,7 @@
                 }
               ],
               "default": null,
-              "description": "Place among the inhabited Dutch buurten, 0-100: a high percentile is a high value, not always a high need",
+              "description": "For a buurt: its place among the inhabited Dutch buurten, 0-100. For a municipality: the mean of its buurten's percentiles, weighted by residents, so not the percentile of value. A high percentile is a high value, not always a high need",
               "title": "Percentile"
             },
             "percentile_range": {
