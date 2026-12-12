@@ -147,6 +147,11 @@ class MeasureDetail(BaseModel):
     last_updated: str | None = None
 
 
+# What a municipal rule is about (measure_policy_context.applies_to; Geo-insights/measure_miner
+# reports/policy_scope: looked up per rule in the article of the regulation it stands in).
+AppliesTo = Literal["measures", "whole_scheme", "project_type", "other_activity"]
+APPLIES_TO: tuple[str, ...] = get_args(AppliesTo)
+
 IssuerLevel = Literal["gemeente", "provincie", "waterschap", "rijk", "unknown"]
 ISSUER_LEVELS: tuple[str, ...] = get_args(IssuerLevel)
 
@@ -157,8 +162,22 @@ class PolicyRequirement(BaseModel):
     measure_name: str | None = Field(default=None, description="The first of measure_names")
     measure_names: list[str] = Field(
         default_factory=list,
-        description="Every measure this rule is linked to (one rule can cover several measures)",
+        description="Every measure this rule is linked to (one rule can cover several measures). Read it with "
+                    "applies_to: for whole_scheme and project_type these are the measures the scheme covers, not "
+                    "measures the rule is specifically about; empty for other_activity",
     )
+    applies_to: AppliesTo | None = Field(
+        default=None,
+        description=(
+            "measures: a rule about the measures in measure_names; whole_scheme: a condition of the whole "
+            "subsidy scheme or plan, whatever the measure; project_type: a rule for one kind of project (see "
+            "activity); other_activity: about something that is not a measure of this catalogue (see activity), "
+            "so never present it as a rule for a measure; null: not reviewed yet, check the source before "
+            "you tie it to a measure"
+        ),
+    )
+    activity: str | None = Field(
+        default=None, description="What the rule is about according to its article in the source, in Dutch")
     gemeente_name: str
     document_title: str
     document_date: str | None = None
@@ -223,10 +242,14 @@ class MunicipalityResult(BaseModel):
 
 
 class CriterionWeight(BaseModel):
-    weight: float = Field(description="Share of final_score, after the goal boost; all weights sum to 1")
+    weight: float = Field(description="Share of final_score, after the goal boost and the place's need; all "
+                                      "weights sum to 1")
     profile_weight: float = Field(description="The raw weight in the policy profile (policy_weights)")
     boosted: bool = Field(default=False, description="True when the goal argument raised this weight 1.5x")
     source: str = Field(description="Where the weight comes from")
+    need_multiplier: float = Field(default=1.0, description="What the place's need did to this weight before "
+                                                            "scaling: 0.67 to 1.5; 1 = no effect or no data")
+    weight_without_place: float = Field(description="The same weight without the place's need")
 
 
 class Contribution(BaseModel):
@@ -236,7 +259,8 @@ class Contribution(BaseModel):
                                      "for cost: cheaper)")
     imputed: bool = Field(description="True: the measure has no usable value, so a fixed reference value "
                                       "of the methodology is used. Say so when you present this measure")
-    contribution: float = Field(description="weight x value; the contributions add up to final_score")
+    contribution: float = Field(description="weight x value; the contributions plus place_adjustment.points "
+                                            "add up to final_score")
     note: str | None = Field(default=None, description="Why the value is imputed, or why it is under review")
     under_review: bool = Field(default=False, description="True: the measure's own score is used, but scores "
                                                           "of this criterion are under review (see note); "
@@ -264,6 +288,16 @@ class RankCost(BaseModel):
     note: str | None = None
 
 
+class PlaceAdjustment(BaseModel):
+    """Points a measure loses because the surface it must be built on is scarce at the place."""
+
+    points: float = Field(description="0 or negative, part of final_score; never a reason to drop a measure")
+    surface: Literal["paved", "open_ground"] = Field(description="The surface the measure has to be built on")
+    share: float = Field(description="That surface as % of the land at the place")
+    reference: float = Field(description="The same in the median Dutch buurt; at or above it nothing is deducted")
+    note: str
+
+
 class RankedMeasure(BaseModel):
     rank: int
     tier: int = Field(description="Measures whose score_range overlaps that of the tier's first measure share "
@@ -273,13 +307,18 @@ class RankedMeasure(BaseModel):
     name_nl: str | None = None
     slug: str | None = None
     category: str
-    final_score: float = Field(description="Sum of the contributions, 0-100")
+    final_score: float = Field(description="Sum of the contributions plus place_adjustment.points, 0-100")
     score_range: list[float] = Field(description="[low, high]: final_score +/- (5 + 30 x (1 - completeness)), "
                                                  "a heuristic band, not a confidence interval")
     completeness: float = Field(description="Share of the weight that rests on the measure's own values (0-1)")
     goal_completeness: float = Field(description="The same share over the goal criteria only; below 0.6 a "
                                                  "measure is listed under insufficient_data instead")
     contributions: list[Contribution]
+    place_adjustment: PlaceAdjustment | None = Field(
+        default=None, description="None: the measure needs no particular surface, or its share is not known here")
+    rank_without_place: int = Field(description="The rank in the order without the place's heat, rain, trees and "
+                                                "surface: the difference with rank is what the place did")
+    final_score_without_place: float
     weakest_criterion: str = Field(description="The criterion that costs this measure the most points "
                                                "(largest weight x (100 - value))")
     cost: RankCost
@@ -352,10 +391,52 @@ class SiteDetail(BaseModel):
                                                                         "Dutch buurten, 0-100")
     urbanity: str | None = Field(default=None, description="CBS urbanity class from address_density")
     layers: list[SiteLayerStatus] = Field(default_factory=list, description="Every constraint layer checked")
-    used_for: str = Field(default="information only: shown per measure, never changes a score or the order")
+    used_for: str = Field(default="information only: protected areas and urban form are shown per measure and never "
+                                  "change a score or the order")
+
+
+class PlaceIndicator(BaseModel):
+    indicator: str
+    label: str
+    value: float | None = Field(default=None, description="For a municipality: the mean over its buurten, weighted "
+                                                          "by residents")
+    unit: str
+    percentile: float | None = Field(default=None, description="Place among the inhabited Dutch buurten, 0-100: a high "
+                                                               "percentile is a high value, not always a high need")
+    percentile_range: list[float] | None = Field(default=None, description="For a municipality: the 10th and 90th "
+                                                                           "percentile of its buurten, so how much "
+                                                                           "they differ")
+
+
+class CriterionNeed(BaseModel):
+    need: float | None = Field(default=None, description="0-100: higher than in this % of the inhabited Dutch buurten; "
+                                                         "50 is the median. null: no data, counted as the median")
+    multiplier: float = Field(description="What it does to the criterion's weight before scaling, 0.67 to 1.5")
+    based_on: list[str] = Field(description="The indicators used (a high need is a low canopy_pct, a high value of "
+                                            "the others)")
+    note: str | None = None
+
+
+class PlaceUsed(BaseModel):
+    """The place whose facts shaped the order."""
+
+    level: Literal["buurt", "gemeente"]
+    area_code: str
+    area_name: str | None = None
+    buurt_count: int | None = Field(default=None, description="For a municipality: its inhabited buurten")
+    residents: int | None = None
+    need: dict[str, CriterionNeed] = Field(description="Local need per criterion; drought and cost have no need data")
+    indicators: list[PlaceIndicator] = Field(description="The facts behind the need and the surface deduction")
+    sources: list[str] = Field(description="Source and licence of the indicators: cite them when you show the facts")
+    dataset_versions: list[str] = Field(default_factory=list)
+    effect: str = Field(description="What the place changed in the top of the order, compared with the order without it")
 
 
 class RankContext(BaseModel):
+    place_need: Literal["used", "partly_used", "no_data"] = Field(
+        default="no_data",
+        description="Whether the place's heat, rain, trees and surface shaped the order (see place); no_data: the "
+                    "order is the policy profile's own, the same for every municipality")
     municipality_policy: Literal["not_used"] = Field(
         default="not_used", description="Municipal policy and subsidies are not part of the score")
     site: Literal["point", "buurt", "not_evaluated", "unavailable"] = Field(
@@ -382,6 +463,8 @@ class RankResult(BaseModel):
         default_factory=dict,
         description="Deprecated, will be removed in the next release: the same weights as `weights`, as numbers",
     )
+    place: PlaceUsed | None = Field(default=None, description="The place whose facts shaped the order, and how; "
+                                                              "None: no data for it")
     context_used: RankContext = Field(default_factory=RankContext,
                                       description="Which local inputs the ranking used")
     caveats: list[str] = Field(default_factory=list, description="Limits of this ranking: tell the user")

@@ -1,9 +1,13 @@
-"""rank-v2: the arithmetic behind rank_measures, with no I/O.
+"""rank-v3: the arithmetic behind rank_measures, with no I/O.
 
 Why a module of its own: the ranking must be explainable term by term and testable
-without a database. Everything here is a pure function of one measure, the weights and
-the frozen constants below, so a measure's score never depends on which other measures
-are in the catalogue (adding or removing one cannot reorder the rest).
+without a database. Everything here is a pure function of one measure, the weights, the
+place and the frozen constants below, so a measure's score never depends on which other
+measures are in the catalogue (adding or removing one cannot reorder the rest).
+
+Place. Since rank-v3 the weights are those of the place and a measure can lose points where
+the surface it needs is scarce; mcp_server/place_need.py works both out. This module only
+applies them. Without place data the scores and the order are exactly rank-v2.1's.
 
 Lineage. The MVP's V3 engine (Geo-Insights-MVP backend/services/ranking_engine.py)
 ranks with VIKOR. With its reference points pinned at 1 (best) and 0 (worst), V3's group
@@ -41,7 +45,8 @@ from typing import Any
 # rank-v2.1 (2026-12-11): rank-v2's formula with the reference values re-derived from the
 # catalogue after measure_miner#37. A new reference snapshot is a new version: the same
 # measure can get a different imputed value, so answers of different versions do not compare.
-METHODOLOGY_VERSION = "rank-v2.1"
+# rank-v3 (2026-12-12): the order differs per place (owner decision; mcp_server/place_need.py).
+METHODOLOGY_VERSION = "rank-v3"
 
 GOAL_CRITERIA: tuple[str, ...] = ("heat", "flood", "drought", "biodiversity")
 COST_CRITERION = "cost"
@@ -170,6 +175,13 @@ class Weight:
     weight: float  # normalised, all weights sum to 1
     profile_weight: float  # as stored in policy_weights
     boosted: bool
+    # Set by place_need.localise: the weight before the place's need, and the need's multiplier.
+    plain: float | None = None
+    multiplier: float = 1.0
+
+    @property
+    def without_place(self) -> float:
+        return self.weight if self.plain is None else self.plain
 
 
 # -- Weights ------------------------------------------------------------------------
@@ -364,6 +376,7 @@ class Scored:
     weakest: str
     cost: CostAssessment
     goal_score: float
+    deduction: float = 0.0  # 0 or negative: the place's surface term as applied (final never drops below 0)
     rank: int = 0
     tier: int = 0
 
@@ -409,8 +422,12 @@ def _goal_value(measure: MeasureInput, goal: str) -> tuple[float, bool, str | No
     return float(raw), False, UNDER_REVIEW_CRITERIA.get(goal)
 
 
-def score_measure(measure: MeasureInput, weights: Mapping[str, Weight]) -> Scored | Insufficient:
-    """One measure's score, or the reason it cannot be ranked. Depends on nothing else."""
+def score_measure(measure: MeasureInput, weights: Mapping[str, Weight],
+                  deductions: Mapping[str, float] | None = None) -> Scored | Insufficient:
+    """One measure's score, or the reason it cannot be ranked. Depends on nothing else.
+
+    deductions: points (0 or negative) per slug, from the place's surface (place_need.surface_terms).
+    """
     values: list[CriterionValue] = []
     cost = assess_cost(measure.costs, measure.unit_prices, measure.catalogue_capex, measure.catalogue_updated)
     for criterion in CRITERIA:
@@ -427,13 +444,18 @@ def score_measure(measure: MeasureInput, weights: Mapping[str, Weight]) -> Score
 
     goal_values = [v for v in values if v.criterion in GOAL_CRITERIA]
     goal_weight = sum(v.weight for v in goal_values)
-    goal_completeness = (sum(v.weight for v in goal_values if not v.imputed) / goal_weight) if goal_weight else 1.0
+    # With the weights before the place's need, so a place never changes which measures are ranked.
+    plain_weight = sum(weights[v.criterion].without_place for v in goal_values)
+    goal_completeness = (sum(weights[v.criterion].without_place for v in goal_values if not v.imputed)
+                         / plain_weight) if plain_weight else 1.0
     if goal_completeness < MIN_GOAL_COMPLETENESS:
         missing = [v.criterion for v in goal_values if v.imputed]
         return Insufficient(measure, goal_completeness, missing,
                             [f"{v.criterion}: {v.note}" for v in goal_values if v.imputed])
 
-    final = sum(v.contribution for v in values)
+    total = sum(v.contribution for v in values)
+    deduction = max(-total, min(0.0, (deductions or {}).get(measure.slug or "", 0.0)))
+    final = total + deduction
     completeness = sum(v.weight for v in values if not v.imputed)
     under_review = sum(v.weight for v in values if v.under_review)
     band = BAND_FLOOR + BAND_PER_MISSING * (1.0 - completeness) + BAND_PER_UNDER_REVIEW * under_review
@@ -441,10 +463,11 @@ def score_measure(measure: MeasureInput, weights: Mapping[str, Weight]) -> Score
     weakest = max(values, key=lambda v: v.weight * (100.0 - v.value)).criterion
     goal_score = (sum(v.contribution for v in goal_values) / goal_weight) if goal_weight else 0.0
     return Scored(measure, values, final, completeness, goal_completeness,
-                  max(0.0, final - band), min(100.0, final + band), weakest, cost, goal_score)
+                  max(0.0, final - band), min(100.0, final + band), weakest, cost, goal_score, deduction)
 
 
-def rank(measures: Iterable[MeasureInput], weights: Mapping[str, Weight]) -> RankOutcome:
+def rank(measures: Iterable[MeasureInput], weights: Mapping[str, Weight],
+         deductions: Mapping[str, float] | None = None) -> RankOutcome:
     """Score every measure, order them and group them into tiers.
 
     Order: final score, then completeness (more real data first), then slug, so equal
@@ -454,7 +477,7 @@ def rank(measures: Iterable[MeasureInput], weights: Mapping[str, Weight]) -> Ran
     """
     outcome = RankOutcome()
     for measure in measures:
-        result = score_measure(measure, weights)
+        result = score_measure(measure, weights, deductions)
         if isinstance(result, Scored):
             outcome.ranked.append(result)
         else:
@@ -479,7 +502,8 @@ def rank(measures: Iterable[MeasureInput], weights: Mapping[str, Weight]) -> Ran
 # measure or lowers its score, until each catalogue rule has been reviewed. The catalogue's
 # rules say "incompatible" for street trees in any monument zone, which would drop trees from
 # most city centres. Urban-form fit is shown the same way: as information, not as a screen.
-# Nothing in this section feeds score_measure, so a site can never change the order.
+# Nothing in this section feeds score_measure, so a protected area can never change the order
+# (the place's heat, rain, trees and surface do, since rank-v3: mcp_server/place_need.py).
 
 SITE_LIST_VERSION = "owner-decision-2026-12-10"
 

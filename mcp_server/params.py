@@ -139,7 +139,8 @@ RankLimit = Annotated[int, _limit(MAX_RANK_LIMIT, "measures")]
 _CS, _CN, _CW, _CE = COVERAGE["context"]
 SiteLat = Annotated[float | None, _param(
     "Latitude of the site, WGS84, with lon (e.g. 52.0905 for Lombok, Utrecht). The point must lie in the "
-    "municipality. Checks constraints and urban form at the point; information only, never changes the order",
+    "municipality. The order is then that of the buurt around the point (its heat, flooding, trees and surface); "
+    "protected areas and urban form at the point are shown as information only",
     minimum=_CS, maximum=_CN,
 )]
 SiteLon = Annotated[float | None, _param(
@@ -148,9 +149,8 @@ SiteLon = Annotated[float | None, _param(
 )]
 BuurtCode = Annotated[str | None, _param(
     "CBS neighbourhood code (BU + 4 digits of the municipality + 4 characters, e.g. BU03440123) instead of "
-    "lat/lon; get_context_summary gives it for a point. Checks constraints and urban form for the whole "
-    "buurt; information only. Amsterdam's lettered codes (BU0363AD01) are not accepted by the site check yet: "
-    "give lat/lon of a point in the buurt instead",
+    "lat/lon; get_context_summary gives it for a point. The order is then that of this buurt; protected areas "
+    "and urban form are checked for the whole buurt, as information only",
     pattern=r"^BU\d{4}[0-9A-Za-z]{4}$",
 )]
 IssuerLevelFilter = Annotated[str | None, _param(

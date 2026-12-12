@@ -14,7 +14,7 @@
 #
 # Fields per call: id, tool, args (start_hours_ago becomes an ISO start time), repeat (call
 # it n times; offline the caches are cleared in between), each (one call per item of an
-# earlier result), mutate (offline only: change the fake catalogue for this call).
+# earlier result), mutate (offline only: change the fake catalogue or place for this call).
 # Fields per check: id, fn, severity (blocker / major / minor), params, modes (default both),
 # known_bad {offline, live}, anchor (a domain anchor; see below).
 #
@@ -25,9 +25,9 @@
 # same reason, so its fix shows up as an XPASS.
 
 issues:
-  policy: &policy "https://github.com/Geo-insights/measure_miner/issues/36 (policy data: measure links, duplicates, validity)"
   anchor: &anchor "https://github.com/Geo-insights/measure_miner/issues/37 domain anchor: source to be agreed by Mathis/Iust"
-  site: &site "connector follow-up: place-specific order (site context is shown per measure but never scored, owner decision 2026-12-10; the order can differ by place only once the constraint rules are reviewed and national need data per buurt, such as heat stress and paving, is loaded)"
+  scope: &scope "https://github.com/Geo-insights/measure_miner/issues/36 (the reviewed labels are ready: measure_miner reports/policy_scope/apply_policy_scope.sql has to be run on production)"
+  place: &place "connector follow-up: platform migration 074 (mcp_place_need and its data) has to be applied on production; until then the order is the same everywhere, and the answer says so"
 
 bounds:
   # Physical bounds for readings near Amsterdam Centraal (Q6), with their sources.
@@ -54,8 +54,10 @@ questions:
     calls:
       - {id: context, tool: get_context_summary, args: {lat: 52.0905, lon: 5.0960}}
       - {id: rank, tool: rank_measures, args: {gemeente_code: GM0344, goal: heat}}
-      # The same ranking for the point in Lombok: what applies there, as information.
+      # The same question for the point in Lombok: its own heat, trees and surface, and what applies there.
       - {id: rank_site, tool: rank_measures, args: {gemeente_code: GM0344, goal: heat, lat: 52.0905, lon: 5.0960}}
+      - {id: rank_site_protected, tool: rank_measures, mutate: {protected_area: natura2000},
+         args: {gemeente_code: GM0344, goal: heat, lat: 52.0905, lon: 5.0960}}
       - {id: detail, tool: get_measure_detail, each: {call: rank, list: measures, field: slug, take: 5, arg: measure_id_or_slug}}
       - {id: policy, tool: get_policy_requirements, args: {gemeente_code_or_name: GM0344}}
     checks:
@@ -66,8 +68,19 @@ questions:
       - {id: q1.site_declared, fn: site_declared, severity: blocker, params: {call: rank_site}}
       - {id: q1.clear_only_with_national_coverage, fn: clear_only_with_national_coverage, severity: blocker,
          params: {call: rank_site}}
-      # Owner decision 2026-12-10: a constraint never excludes a measure or lowers its score.
-      - {id: q1.site_never_reorders, fn: same_order, severity: blocker, params: {call_a: rank, call_b: rank_site}}
+      # Owner decision 2026-12-10, kept on 2026-12-12: a protected area never excludes a measure or
+      # lowers its score. The same buurt with and without one (until rank-v3: with and without a site,
+      # but a site now brings its own heat, trees and surface).
+      - {id: q1.protected_area_applies, fn: constraint_applies, severity: major, modes: [offline],
+         params: {call: rank_site_protected, code: natura2000}}
+      - {id: q1.protected_area_never_reorders, fn: same_order, severity: blocker, modes: [offline],
+         params: {call_a: rank_site, call_b: rank_site_protected}}
+      # Owner decision 2026-12-12: the order follows the place, and the answer shows how.
+      - {id: q1.place_explained, fn: place_explained, severity: blocker, params: {call: rank, level: gemeente}}
+      - {id: q1.site_place_explained, fn: place_explained, severity: blocker,
+         params: {call: rank_site, level: buurt}}
+      - {id: q1.site_contributions_add_up, fn: contributions_sum, severity: major,
+         params: {call: rank_site, tolerance: 0.5}}
       - {id: q1.issuer_and_validity, fn: requirements_have_issuer_and_validity, severity: major,
          params: {call: policy}}
       # Claude Code caps an MCP tool result at 25,000 tokens by default (MAX_MCP_OUTPUT_TOKENS);
@@ -82,14 +95,20 @@ questions:
     calls:
       - {id: utrecht, tool: rank_measures, args: {gemeente_code: GM0344}, repeat: 2}
       - {id: groningen, tool: rank_measures, args: {gemeente_code: GM0014}}
+      # Two buurten that differ as much as Dutch neighbourhoods do: 19th-century streets and a leafy suburb.
+      - {id: lombok, tool: rank_measures, args: {gemeente_code: GM0344, buurt_code: BU03440123}}
+      - {id: bilthoven, tool: rank_measures, args: {gemeente_code: GM0310, buurt_code: BU03100601}}
     checks:
       - {id: q2.differs_or_declares, fn: differs_or_declares, severity: blocker,
          params: {call_a: utrecht, call_b: groningen}}
       - {id: q2.local_input_declared, fn: local_input_declared, severity: blocker,
          params: {call_a: utrecht, call_b: groningen}}
       - {id: q2.deterministic, fn: deterministic, severity: blocker, params: {call: utrecht}}
+      # Owner decision 2026-12-12: the ranking should differ per place.
       - {id: q2.place_specific, fn: outputs_differ, severity: major,
-         params: {call_a: utrecht, call_b: groningen}, known_bad: {offline: *site, live: *site}}
+         params: {call_a: utrecht, call_b: groningen}, known_bad: {live: *place}}
+      - {id: q2.buurt_specific, fn: outputs_differ, severity: blocker,
+         params: {call_a: lombok, call_b: bilthoven}, known_bad: {live: *place}}
 
   - id: q3
     question: "Is er subsidie voor een groen dak in Rotterdam?"
@@ -122,10 +141,11 @@ questions:
       # and at least one does: a filter that matches nothing must not pass by being empty.
       - {id: q4.provincial_filter, fn: issuer_labelled, severity: major,
          params: {call: provincial, url_pattern: ".", level: provincie, at_least: 1}}
-      # A single rule rarely applies to more than about five distinct measure types; more
-      # links point at generic over-linking in the extraction.
+      # A rule about specific measures rarely applies to more than about five distinct types; more
+      # links point at generic over-linking in the extraction. Owner decision 2026-12-12: a condition
+      # of a whole scheme does not count against the cap, it carries its own label (applies_to).
       - {id: q4.link_cap, fn: link_cap, severity: major, params: {call: policy, max_links: 5},
-         known_bad: {offline: *policy, live: *policy}}
+         known_bad: {live: *scope}}
 
   - id: q5
     question: "Vergelijk een wadi, een regentuin en grastegels."
@@ -186,6 +206,11 @@ questions:
          args: {gemeente_code: GM0344, policy_profile: Heat-focused, goal: heat, limit: 50}}
       - {id: rank_cooler, tool: rank_measures, mutate: {slug: street-trees-large-canopy, goal: heat, score_delta: 20},
          args: {gemeente_code: GM0344, policy_profile: Heat-focused, goal: heat, limit: 50}}
+      # The same city as cool and as hot as Dutch buurten get.
+      - {id: rank_cool_place, tool: rank_measures, mutate: {heat_percentile: 0},
+         args: {gemeente_code: GM0344, policy_profile: Balanced, limit: 50}}
+      - {id: rank_hot_place, tool: rank_measures, mutate: {heat_percentile: 100},
+         args: {gemeente_code: GM0344, policy_profile: Balanced, limit: 50}}
       - {id: detail, tool: get_measure_detail, each: {list: [street-trees-large-canopy, grass-paver-grid],
                                                       arg: measure_id_or_slug}}
     checks:
@@ -195,6 +220,8 @@ questions:
          params: {call_base: rank, call_changed: rank_dearer, slug: retention-pond}}
       - {id: q8.better_score_never_ranks_lower, fn: rank_not_worse, severity: blocker, modes: [offline],
          params: {call_base: rank, call_changed: rank_cooler, slug: street-trees-large-canopy}}
+      - {id: q8.heat_counts_more_where_it_is_hot, fn: need_raises_weight, severity: blocker, modes: [offline],
+         params: {call_low: rank_cool_place, call_high: rank_hot_place, criterion: heat}}
       # Until 2026-12-11 heat was under review and had to be flagged (owner decision 2026-12-10);
       # the measure_miner#37 recompute redefined it as outdoor thermal comfort, so a flag now
       # would be stale.

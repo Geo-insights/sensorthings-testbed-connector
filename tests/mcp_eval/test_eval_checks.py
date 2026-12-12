@@ -132,6 +132,11 @@ def test_contributions_sum():
     off["measures"][0]["final_score"] = 11.0
     assert not C.contributions_sum(_calls(r=off), "r").passed
     assert not C.contributions_sum(_calls(r={"measures": [{"slug": "a", "final_score": 3}]}), "r").passed
+    deducted = _rank(["a"])
+    deducted["measures"][0].update(final_score=7.0, place_adjustment={"points": -3.0})
+    assert C.contributions_sum(_calls(r=deducted), "r").passed
+    deducted["measures"][0]["place_adjustment"] = None
+    assert not C.contributions_sum(_calls(r=deducted), "r").passed
 
 
 def test_criterion_under_review():
@@ -201,6 +206,14 @@ def test_policy_checks():
     wide = _req(measure_names=[str(i) for i in range(6)])
     assert not C.link_cap(_calls(p={"requirements": [wide]}), "p", 5).passed
     assert C.link_cap(calls, "p", 5).passed
+    # A wider label lifts the cap only when it says what the rule is about.
+    assert not C.link_cap(_calls(p={"requirements": [{**wide, "applies_to": "measures"}]}), "p", 5).passed
+    scheme = {**wide, "applies_to": "whole_scheme", "activity": "Verplichtingen"}
+    assert C.link_cap(_calls(p={"requirements": [scheme]}), "p", 5).passed
+    assert not C.link_cap(_calls(p={"requirements": [{**scheme, "activity": None}]}), "p", 5).passed
+    other = _req(applies_to="other_activity", activity="Een groene erfafscheiding")
+    assert not C.link_cap(_calls(p={"requirements": [other]}), "p", 5).passed  # still names a measure
+    assert C.link_cap(_calls(p={"requirements": [{**other, "measure_names": []}]}), "p", 5).passed
 
 
 def test_first_match():
@@ -301,6 +314,61 @@ def test_same_order():
     rescored = _rank(["x", "y"])
     rescored["measures"][1]["final_score"] = 9.0
     assert not C.same_order(_calls(a=_rank(["x", "y"]), b=rescored), "a", "b").passed
+
+
+def test_constraint_applies():
+    named = _sited("permit_or_assessment_needed", constraints=[{"code": "natura2000"}])
+    assert C.constraint_applies(_calls(r=named), "r", "natura2000").passed
+    assert not C.constraint_applies(_calls(r=_sited()), "r", "natura2000").passed
+    assert not C.constraint_applies(_calls(r=_rank([])), "r", "natura2000").passed
+
+
+def _placed(slugs: list[str], level: str = "buurt", **extra: Any) -> dict[str, Any]:
+    data = _rank(slugs, context_used={"site": "not_evaluated", "place_need": "used"}, caveats=[], **extra)
+    data["place"] = {"level": level, "area_code": "BU1", "need": {"heat": {}}, "indicators": [{}], "sources": ["x"],
+                     "effect": "The top 2 is the same as without the place"}
+    for m in data["measures"]:
+        m["rank_without_place"] = m["rank"]
+    return data
+
+
+def test_place_explained():
+    assert C.place_explained(_calls(r=_placed(["a"])), "r", "buurt").passed
+    assert not C.place_explained(_calls(r=_placed(["a"])), "r", "gemeente").passed
+    assert not C.place_explained(_calls(r={**_placed(["a"]), "place": None}), "r", "buurt").passed
+    unsourced = _placed(["a"])
+    unsourced["place"]["sources"] = []
+    assert not C.place_explained(_calls(r=unsourced), "r", "buurt").passed
+    silent = _placed(["a"])
+    del silent["measures"][0]["rank_without_place"]
+    assert not C.place_explained(_calls(r=silent), "r", "buurt").passed
+    none = _rank(["a"], context_used={"place_need": "no_data"})
+    assert C.place_explained(_calls(r=none), "r", "buurt").passed
+    assert not C.place_explained(_calls(r={**none, "caveats": []}), "r", "buurt").passed
+    assert not C.place_explained(_calls(r=_rank(["a"])), "r", "buurt").passed  # says nothing about the place
+
+
+def test_places_that_look_alike_may_share_an_order():
+    alike = _calls(a=_placed(["x", "y"]), b=_placed(["x", "y"]))
+    assert C.differs_or_declares(alike, "a", "b").passed
+    assert C.local_input_declared(alike, "a", "b").passed
+    assert C.local_input_declared(_calls(a=_placed(["x", "y"]), b=_placed(["y", "x"])), "a", "b").passed
+    one_sided = _calls(a=_placed(["x"]), b=_rank(["x"], caveats=[]))
+    assert not C.differs_or_declares(one_sided, "a", "b").passed
+
+
+def test_need_raises_weight():
+    def place(heat: float, slugs: list[str]) -> dict[str, Any]:
+        data = _rank(slugs, weights={"heat": {"weight": heat}, "cost": {"weight": 1 - heat}})
+        for m in data["measures"]:
+            m["contributions"][0]["value"] = 90.0 if m["slug"] == "tree" else 10.0
+        return data
+    cool, hot = place(0.2, ["x", "tree"]), place(0.4, ["tree", "x"])
+    assert C.need_raises_weight(_calls(a=cool, b=hot), "a", "b", "heat").passed
+    assert not C.need_raises_weight(_calls(a=hot, b=cool), "a", "b", "heat").passed
+    assert not C.need_raises_weight(_calls(a=place(0.2, ["tree", "x"]), b=place(0.4, ["x", "tree"])), "a", "b",
+                                    "heat").passed
+    assert not C.need_raises_weight(_calls(a=cool, b=place(0.4, ["tree"])), "a", "b", "heat").passed
 
 
 def test_insufficient_compact():

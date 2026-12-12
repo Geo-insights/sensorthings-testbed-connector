@@ -12,6 +12,41 @@ under "After the #52 review", which change the login model of Phase 1.
 | `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
 | `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
 
+## 1.6.0: the order follows the place, policy rules say what they are about (12 Dec 2026)
+
+Owner decisions of 12 Dec 2026: the ranking should differ per place, and a condition of a whole
+subsidy scheme does not count against the limit of five measures per rule. Still in force from
+10 Dec: a protected area never blocks a measure or lowers its score.
+
+- **`rank_measures` is now rank-v3** (`mcp_server/place_need.py`). The place is the buurt of a
+  site, else the average resident's surroundings in the municipality. Two effects:
+  - *Need.* Heat, flood and biodiversity weigh 0.67 to 1.5 times as much, by the place's
+    percentile among the inhabited Dutch buurten (perceived temperature and urban heat island;
+    sealed surface and buildings flooded in a cloudburst; tree canopy). The median buurt changes
+    nothing, and the goal the caller asks for is never lowered.
+  - *Space.* A measure that has to be built in paving or in open ground loses up to about 10
+    points where that is scarcer than in the median buurt. Never a bonus, never a block. Which
+    measure needs which surface is `MEASURE_SURFACE`, a draft for the owner to sign off.
+- **New in the answer**: `place` (facts, percentiles, sources, what changed), per measure
+  `rank_without_place`, `final_score_without_place` and `place_adjustment`, per weight
+  `need_multiplier` and `weight_without_place`, and `context_used.place_need`. Nothing was removed.
+  The contributions plus `place_adjustment.points` add up to `final_score`.
+- **How much it changes**: some. The top of the order changes places, rarely its members: an
+  inner-city buurt and a leafy suburb share 9 of their top 10, in another order (tree trenches
+  first in the city, a retention pond first in the suburb). Most scores lie close together.
+- **Not in it, for lack of data per place**: sewers, soil, groundwater depth, cables, and whether
+  there is a ditch, canal or bus stop. The answer says so.
+- **`get_policy_requirements`**: each rule has `applies_to` (measures, whole_scheme, project_type,
+  other_activity; null = not reviewed) and `activity`, the Dutch name of what it is about. A rule
+  about something that is no measure names no measures and is left out under `measure_slug`.
+- Amsterdam's lettered buurt codes (BU0363AD01) work in the site check; the text said they did not.
+
+**Order of work.** The server can be deployed first: without the database parts the order is the
+national one and says so (`place_need: no_data`), and `applies_to` is null. To switch them on, the
+owner runs, in any order: platform migration 074 and its data load (`mcp_place_need`), and
+measure_miner `reports/policy_scope/apply_policy_scope.sql`. Answers are cached for a few minutes.
+Then drop the live `known_bad` markers of q2 and q4 in `tests/mcp_eval/questions.yaml`.
+
 ## #54: the MCP server as its own OAuth server (stacked on #52)
 
 Why: Supabase's Auth API accepts tokens of Supabase's OAuth server (`GET /auth/v1/user` gave
