@@ -362,11 +362,37 @@ CONSTRAINT_ROWS = [
 ]
 
 
+# Whether the groundwater layer covers SITE_BUURT; off gives the same buurt without it.
+LAYER_APPLIES = True
+
+# bgi_catalog.mcp_place_need (platform migration 074): value, percentile and unit of an inner-city
+# buurt, made up; real figures are in tests/mcp_eval/place_need_snapshot.json.
+_PLACE_VALUES: dict[str, tuple[float, float, str]] = {
+    "pet_mean_c": (38.9, 80.0, "°C"), "uhi_mean_c": (2.0, 97.0, "°C"), "sealed_pct": (85.0, 97.0, "% of land area"),
+    "open_ground_pct": (15.0, 3.0, "% of land area"), "paved_pct": (50.0, 92.0, "% of land area"),
+    "canopy_pct": (9.0, 35.0, "% of land area"), "green_pct": (16.0, 4.0, "% of land area"),
+    "rain_flooded_buildings_pct": (12.0, 75.0, "% of buildings"),
+}
+
+
+def _place_rows(args: dict[str, Any]) -> list[dict[str, Any]]:
+    gemeente = args.get("p_gemeente_code")
+    area = {"level": "gemeente" if gemeente else "buurt", "area_code": gemeente or args.get("p_buurt_code"),
+            "area_name": "Rotterdam" if gemeente else "Stadsdriehoek", "gemeente_code": "GM0599",
+            "gemeente_name": "Rotterdam", "buurt_count": 90 if gemeente else 1, "residents": 18000}
+    return [{**area, "indicator": None}] + [
+        {**area, "residents_covered": 1.0 if gemeente else None, "indicator": code, "label": code, "value": value,
+         "unit": unit, "pct": pct, "pct_p10": max(0.0, pct - 30) if gemeente else None,
+         "pct_p90": min(100.0, pct + 3) if gemeente else None, "source": "Klimaateffectatlas Buurtdashboard (CAS)",
+         "source_year": "2025", "licence": "CC BY 4.0", "dataset_version": "fake"}
+        for code, (value, pct, unit) in _PLACE_VALUES.items()]
+
+
 def _site_rows(args: dict[str, Any]) -> httpx.Response:
     """mcp_site_context as migration 071 answers, including the errors it raises on purpose."""
     buurt = args.get("p_buurt_code")
     if buurt is not None:
-        if not re.fullmatch(r"BU[0-9]{8}", str(buurt)):
+        if not re.fullmatch(r"BU[0-9]{4}[0-9A-Z]{4}", str(buurt)):
             return httpx.Response(400, json={"code": "22023", "details": None,
                                              "hint": "A CBS buurt code is BU followed by 8 digits, e.g. BU03440000.",
                                              "message": f"mcp_site_context: buurt_code {buurt} is not a CBS buurt code"})
@@ -383,6 +409,8 @@ def _site_rows(args: dict[str, Any]) -> httpx.Response:
         # Stadsdriehoek, Rotterdam, as production answered on 2026-12-10: no whitelisted
         # constraint layer applies, so only the row carrying the buurt fields.
         return httpx.Response(200, json=[_STADSDRIEHOEK])
+    if not LAYER_APPLIES:
+        return httpx.Response(200, json=[_SYNTHETIC])
     return httpx.Response(200, json=[_SYNTHETIC, {
         **_SYNTHETIC, "constraint_code": "groundwater_protection", "constraint_label": "Groundwater protection area",
         "at_point": at_point, "buurt_share": 0.25, "layer_coverage": "national",
@@ -449,6 +477,8 @@ def _supabase_handler(request: httpx.Request) -> httpx.Response:
             }])
         if fn == "mcp_site_context":
             return _site_rows(args)
+        if fn == "mcp_place_need":
+            return httpx.Response(200, json=_place_rows(args))
         if fn == "mcp_site_context_layers":
             return httpx.Response(200, json=SITE_LAYERS)
         if fn == "resolve_mcp_access":

@@ -14,9 +14,11 @@ from typing import Any, Literal, cast
 import httpx
 from mcp.server.mcpserver.exceptions import ToolError
 
-from mcp_server import ranking
+from mcp_server import place_need, ranking
 from mcp_server.catalog_schemas import (
+    APPLIES_TO,
     ISSUER_LEVELS,
+    AppliesTo,
     CoBenefit,
     CompareResult,
     ComparisonEntry,
@@ -24,6 +26,7 @@ from mcp_server.catalog_schemas import (
     ContextSummary,
     Contribution,
     CostEntry,
+    CriterionNeed,
     CriterionWeight,
     GoalScore,
     InsufficientMeasure,
@@ -32,6 +35,9 @@ from mcp_server.catalog_schemas import (
     MeasureSummary,
     MunicipalityInfo,
     MunicipalityResult,
+    PlaceAdjustment,
+    PlaceIndicator,
+    PlaceUsed,
     PolicyRequirement,
     PolicyResult,
     RankContext,
@@ -402,6 +408,12 @@ def row_issuer_level(row: Mapping[str, Any]) -> IssuerLevel:
     return issuer_level(row.get("document_identifier"), row.get("source_url"))
 
 
+def _applies_to(row: Mapping[str, Any]) -> AppliesTo | None:
+    """What the rule is about, as reviewed; None when it was not (or the column is not there yet)."""
+    stored = row.get("applies_to")
+    return cast("AppliesTo", stored) if isinstance(stored, str) and stored in APPLIES_TO else None
+
+
 def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
     if not valid_until:
         return "unknown"
@@ -469,6 +481,7 @@ async def get_policy_requirements(
         "limit": str(_POLICY_ROW_CAP + 1),
     }
 
+    slug: str | None = None
     if measure_slug and measure_slug.strip():
         slug = check_slug(measure_slug)
         if slug is None:
@@ -502,7 +515,12 @@ async def get_policy_requirements(
     today = datetime.date.today()
     grouped: dict[tuple[Any, ...], PolicyRequirement] = {}
     for r in rows:
-        measure = (r.get("bgi_measures") or {}).get("name")
+        applies_to = _applies_to(r)
+        # A rule about something that is no measure (e.g. a green fence) keeps a link in the
+        # table, because a rule exists only through its links; it is never shown as a measure's rule.
+        if applies_to == "other_activity" and slug is not None:
+            continue
+        measure = None if applies_to == "other_activity" else (r.get("bgi_measures") or {}).get("name")
         key = (r.get("requirement_type"), r.get("requirement_text"), r.get("document_title"),
                r.get("document_date"), r.get("source_url"))
         if key in grouped:
@@ -515,6 +533,8 @@ async def get_policy_requirements(
             requirement_text=r["requirement_text"],
             measure_name=measure,
             measure_names=[measure] if measure else [],
+            applies_to=applies_to,
+            activity=r.get("activity") or None,
             gemeente_name=r.get("gemeente_name") or gemeente_name,
             document_title=r["document_title"],
             document_date=r.get("document_date"),
@@ -603,19 +623,28 @@ async def lookup_municipality(
 
 
 _RANK_SCORING = (
-    f"{ranking.METHODOLOGY_VERSION}. final_score = the sum over criteria of weight x value (each value 0-100); "
-    "the contributions list shows every term. heat, flood, drought and biodiversity are the catalogue's "
-    "goal scores, computed by measure_miner's pick rule (per parameter: highest confidence, then Dutch, then "
+    f"{ranking.METHODOLOGY_VERSION}. final_score = the sum over criteria of weight x value (each value 0-100), minus "
+    "a deduction where the surface a measure needs is scarce; contributions and place_adjustment show every term. "
+    "heat, flood, drought and biodiversity are the catalogue's goal scores, computed by measure_miner's pick rule (per parameter: highest confidence, then Dutch, then "
     "latest, then median); heat is outdoor thermal comfort for people on the street (shade counts only where "
     "recorded; surface and indoor cooling are not counted as air cooling). cost = 100 x (ln 2000 - ln c) / "
     "(ln 2000 - ln 50), clamped to 0-100, with c = build cost + 10 x yearly maintenance cost in EUR per m2 "
     "(from the Dutch price with the latest price year, the median when there are several; lump sums are never "
     "used). The weights are the policy profile's policy_weights (its 'cost' weight is the weight of the cost "
-    "criterion); a goal argument raises that goal's weight 1.5x before all weights are scaled to sum to 1. A "
-    "missing score or a price that is not per m2 uses a fixed reference value of the methodology (imputed: "
+    "criterion); a goal argument raises that goal's weight 1.5x before all weights are scaled to sum to 1. The place "
+    f"then multiplies the weights of heat, flood and biodiversity by {place_need.NEED_FACTOR} ^ (2n - 1), with n the "
+    "place's percentile (0-1) among the inhabited Dutch buurten: heat = the mean of perceived temperature and "
+    "urban heat island; flood = the mean of sealed surface and buildings flooded by a cloudburst; biodiversity = "
+    "few trees (n counts as the median when there is no data). The weights are scaled to 1 again by their total T, "
+    "so a need gains weight when its multiplier is above the average of all criteria; drought and cost have no need "
+    "data and count as the median, so they gain where all needs are low. The multiplier of the goal you ask for is "
+    "raised where needed, so that it never weighs less than without the place. A measure that must be built in paving or in open ground loses up to "
+    f"{place_need.SURFACE_POINTS:.0f} / T points where that surface is scarcer than in the median buurt "
+    f"({place_need.SURFACE_REFERENCE['paved']:.0f}% paved, {place_need.SURFACE_REFERENCE['open_ground']:.0f}% open "
+    "ground). A missing score or a price that is not per m2 uses a fixed reference value of the methodology (imputed: "
     "true). completeness is the share of the weight on the measure's own values; a measure with less than 60% "
-    "of its goal weight on real scores is listed under insufficient_data instead of ranked. score_range = "
-    "final_score +/- (5 + 30 x (1 - completeness) + 15 x the weight on a criterion marked under_review), a "
+    "of its goal weight (before the place) on real scores is listed under insufficient_data instead of ranked. "
+    "score_range = final_score +/- (5 + 30 x (1 - completeness) + 15 x the weight on a criterion marked under_review), a "
     "heuristic band; measures whose range overlaps the tier's first measure share its tier."
 )
 
@@ -627,13 +656,19 @@ def _rank_scoring() -> str:
 
 
 _CAVEAT_NOT_PLACE_SPECIFIC = (
-    "This ranking is not place-specific: it ranks the national catalogue with the policy profile only, "
-    "so it is the same for every municipality. The municipality is used for its name."
+    "This ranking is not place-specific: there is no heat, rain, tree or surface data for this place on this "
+    "server, so it ranks the national catalogue with the policy profile only and the order is the same for "
+    "every municipality."
+)
+_CAVEAT_PLACE_LIMITS = (
+    "Not known per place, so not in the order: sewers, soil, groundwater depth, cables, and whether there is a "
+    "ditch, canal or bus stop to work on. The heat and flood figures are national models, not measurements at "
+    "the site, and which measure needs which surface is a list of this method."
 )
 _CAVEAT_SITE_INFO_ONLY = (
-    "The order is the same for every municipality and every site: the site check is information only and "
-    "never changes a score or the order (owner decision 2026-12-10, until each constraint rule has been "
-    "reviewed). Use feasibility, constraints and urban_form_fit per measure to discuss the site."
+    "Protected areas and urban form are information only: they never change a score or the order (owner decision "
+    "2026-12-10, until each constraint rule has been reviewed). Use feasibility, constraints and urban_form_fit "
+    "per measure to discuss the site."
 )
 _CAVEAT_SCORES = (
     "The goal scores come from the catalogue's performance data (measure_miner's pick rule). Heat is outdoor "
@@ -671,9 +706,6 @@ _SITE_NO_SUCH_BUURT = "P0002"
 # BU + the municipality's 4 digits + wijk and buurt. Usually digits, but Amsterdam's 517
 # buurten use letters (BU0363AD01), so the last four may be letters or digits.
 _BUURT_CODE_RE = re.compile(r"^BU\d{4}[0-9A-Z]{4}$")
-# What migration 071 accepts as a buurt_code (digits only). Amsterdam's lettered codes exist
-# in the database, but the function refuses them; a point inside the buurt works.
-_NUMERIC_BUURT_CODE_RE = re.compile(r"^BU\d{8}$")
 
 
 def _site_caveat(site: ranking.Site) -> str:
@@ -772,17 +804,11 @@ def _site_refusal(client: SupabaseReadClient, exc: httpx.HTTPStatusError, buurt:
             "get_context_summary gives the buurt_code of a point; codes follow the CBS 2024 boundaries",
         ))
     if code == _SITE_BAD_ARGUMENT:
-        if buurt is not None and not _NUMERIC_BUURT_CODE_RE.match(buurt):
-            return ToolError(_error_json(
-                "invalid_buurt_code",
-                f"The site check does not accept lettered buurt codes such as {buurt} yet",
-                "Give lat and lon of a point inside the buurt instead; the check finds the buurt from the point",
-            ))
         # Every other argument is checked before the call, so this is a mismatch between the
         # server's checks and the database's: say so rather than blame the caller.
         return ToolError(_error_json(
             "invalid_site", "The site check refused the site arguments",
-            "Give lat and lon inside the Netherlands, or a CBS buurt_code (BU and 8 digits)",
+            "Give lat and lon inside the Netherlands, or a CBS buurt_code (BU and 8 characters)",
         ))
     return None
 
@@ -879,6 +905,116 @@ def _site_detail(site: ranking.Site) -> SiteDetail:
     )
 
 
+async def _place(
+    client: SupabaseReadClient, site: ranking.Site | None, mode: str | None, lat: float | None, lon: float | None,
+    buurt: str | None, gemeente_code: str,
+) -> place_need.Place | None:
+    """The place's climate facts: of the buurt when a site is given, else of the municipality.
+
+    None when the database has none (before platform migration 074 and its data load, or for a
+    point in no buurt). Any other failure is raised: ranking without the facts would silently
+    answer the same question with another order.
+    """
+    args: dict[str, Any] = {"p_lat": None, "p_lon": None, "p_buurt_code": None, "p_gemeente_code": None}
+    if site is not None:
+        args["p_buurt_code"] = site.buurt_code  # the buurt the site check found, so both describe one place
+    elif mode == "point":
+        args.update(p_lat=lat, p_lon=lon)
+    elif mode == "buurt":
+        args["p_buurt_code"] = buurt
+    else:
+        args["p_gemeente_code"] = gemeente_code
+    try:
+        rows = await client.rpc("mcp_place_need", params=args)
+    except httpx.HTTPStatusError as exc:
+        if _function_missing(exc):
+            logger.warning("rank_measures: mcp_place_need is missing; ranking without the place")
+            return None
+        refusal = _site_refusal(client, exc, buurt) if mode == "buurt" else None
+        if refusal is not None:
+            raise refusal from None
+        raise
+    return place_need.parse(rows if isinstance(rows, list) else [])
+
+
+def _need_note(need: place_need.Need, weight: ranking.Weight | None) -> str | None:
+    notes = []
+    if need.percentile is None:
+        notes.append("no data: counted as the median buurt")
+    elif need.missing:
+        notes.append(f"no data here on {_names(need.missing)}: based on {_names(need.based_on)} alone")
+    if weight is not None and weight.goal_held:
+        notes.append("multiplier raised so that the goal you asked for weighs as much as without the place")
+    return "; ".join(notes) or None
+
+
+def _names(codes: Iterable[str]) -> str:
+    return " and ".join(place_need.INDICATOR_NAMES[c] for c in codes)
+
+
+def _place_used(place: place_need.Place, needs: Mapping[str, place_need.Need],
+                weights: Mapping[str, ranking.Weight], effect: str) -> PlaceUsed:
+    # The facts the method uses, in the database's order; the rest (e.g. green_pct) stays out.
+    used = {code for parts in place_need.NEED_INDICATORS.values() for code, _ in parts}
+    used |= set(place_need.SURFACE_INDICATORS.values())
+    shown = [i for i in place.indicators.values() if i.code in used]
+    return PlaceUsed(
+        level=place.level,
+        area_code=place.area_code,
+        area_name=place.area_name,
+        buurt_count=place.buurt_count if place.level == "gemeente" else None,
+        residents=place.residents,
+        need={c: CriterionNeed(
+            need=round(n.percentile, 1) if n.percentile is not None else None,
+            multiplier=round(weights[c].multiplier if c in weights else n.multiplier, 3),
+            based_on=list(n.based_on),
+            note=_need_note(n, weights.get(c)),
+        ) for c, n in needs.items()},
+        indicators=[PlaceIndicator(
+            indicator=i.code, label=i.label, value=round(i.value, 2) if i.value is not None else None, unit=i.unit,
+            percentile=round(i.percentile, 1) if i.percentile is not None else None,
+            percentile_range=[round(i.p10, 1), round(i.p90, 1)] if i.p10 is not None and i.p90 is not None else None,
+        ) for i in shown],
+        sources=list(dict.fromkeys(i.source for i in shown if i.source)),
+        dataset_versions=list(dict.fromkeys(i.dataset_version for i in shown if i.dataset_version)),
+        effect=effect,
+    )
+
+
+def _place_caveat(place: place_need.Place) -> str:
+    name = f"{place.area_name} ({place.area_code})" if place.area_name else place.area_code
+    if place.level == "buurt":
+        known = [label for label, codes in (
+            ("heat", ("pet_mean_c", "uhi_mean_c")), ("cloudburst flooding", ("rain_flooded_buildings_pct",)),
+            ("trees", ("canopy_pct",)), ("surface", ("sealed_pct", "paved_pct", "open_ground_pct")),
+        ) if any(c in place.indicators for c in codes)]
+        facts = " and ".join([", ".join(known[:-1]), known[-1]] if len(known) > 1 else known)
+        return (f"The order is specific to buurt {name}: what is known of its {facts} weighs in (see place, and "
+                "rank_without_place per measure). Small differences in score are not meaningful: compare tiers.")
+    return (f"The order uses the average resident's surroundings in {name}: every fact in place is a mean over its "
+            "buurten that have a value, weighted by residents, not a share of the municipality's whole area, and a percentile there is "
+            "the mean of the buurten's percentiles. The buurten can differ a lot (see percentile_range): give lat "
+            "and lon, or buurt_code, for the order of one place. Municipalities that look alike get nearly the same "
+            "order.")
+
+
+def _place_gaps(place: place_need.Place, needs: Mapping[str, place_need.Need]) -> list[str]:
+    """What is not known here, in words: a gap must not read as a low need or as plenty of space."""
+    out = []
+    unknown = [c for c, n in needs.items() if n.percentile is None]
+    if unknown:
+        out.append(f"No data here on the need for {', '.join(unknown)}: counted as the median buurt, which is not "
+                   "the same as a low need.")
+    out += [f"No data here on {_names(n.missing)}: the need for {c} rests on {_names(n.based_on)} alone."
+            for c, n in needs.items() if n.percentile is not None and n.missing]
+    surfaces = [c for c in place_need.SURFACE_INDICATORS.values() if c not in place.indicators]
+    if surfaces:
+        out.append(f"No data here on {_names(surfaces)}: nothing is deducted for the measures that need it.")
+    out += [f"The figure for {_names((i.code,))} covers the buurten of {100 * (i.residents_covered or 0):.0f}% of the "
+            "residents; it is unknown in the other buurten." for i in place_need.thinly_covered(place)]
+    return out
+
+
 def _measure_input(row: dict[str, Any]) -> ranking.MeasureInput:
     return ranking.MeasureInput(
         measure_id=str(row["id"]),
@@ -917,10 +1053,12 @@ async def rank_measures(
     lon: float | None = None,
     buurt_code: str | None = None,
 ) -> RankResult:
-    """Rank the BGI catalogue with a policy profile (methodology rank-v2.1, mcp_server/ranking.py).
+    """Rank the BGI catalogue with a policy profile for a place (rank-v3: mcp_server/ranking.py, place_need.py).
 
-    With a site (lat and lon, or buurt_code), each measure also says which protected areas
-    apply there and whether it fits the buurt's urban form: information only, never a score.
+    The place (the buurt of a site, else the municipality) shapes the order through its heat,
+    cloudburst flooding, trees and surface. With a site (lat and lon, or buurt_code), each
+    measure also says which protected areas apply there and whether it fits the buurt's urban
+    form: information only, never a score.
     """
     limit = _check_limit(limit, 50)
     goal = _check_goal(goal)
@@ -937,6 +1075,7 @@ async def rank_measures(
         ))
     gemeente_name = muni_rows[0]["name"]
     site = await _site_context(client, mode, lat, lon, buurt, gemeente_code, gemeente_name) if mode else None
+    place = await _place(client, site, mode, lat, lon, buurt, gemeente_code)
 
     # Get policy weights. An unknown profile used to fall back to Balanced silently while
     # the result still named the requested profile; now it is refused above, and a known
@@ -975,13 +1114,21 @@ async def rank_measures(
         "limit": _ALL_ACTIVE,
     })
     rows_by_id = {str(m["id"]): m for m in measures_rows}
-    outcome = ranking.rank((_measure_input(m) for m in measures_rows), weights)
+    inputs = [_measure_input(m) for m in measures_rows]
+    plain = ranking.rank(inputs, weights)
+    needs = place_need.needs(place)
+    weights, total = place_need.localise(weights, needs, goal if goal_boosted else None)
+    surface = place_need.surface_terms(place, total)
+    outcome = ranking.rank(inputs, weights, {slug: term.points for slug, term in surface.items()})
+    before = {s.measure.measure_id: s for s in plain.ranked}
+    place_status = place_need.data_status(place)
     rules = await _constraint_rules(client, site) if site else {}
 
     ranked: list[RankedMeasure] = []
     for s in outcome.ranked[:limit]:
         row = rows_by_id[s.measure.measure_id]
-        # The site is read after the scores and only labels them: nothing below feeds the order.
+        term = surface.get(s.measure.slug or "")
+        # The site check is read after the scores and only labels them: nothing below feeds the order.
         feasibility: str = "not_evaluated"
         constraints: list[SiteConstraint] = []
         fit: str | None = None
@@ -1011,6 +1158,12 @@ async def rank_measures(
                              under_review=v.under_review)
                 for v in s.values
             ],
+            place_adjustment=PlaceAdjustment(
+                points=round(s.deduction, 2) + 0.0, surface=term.surface, share=round(term.share, 1),
+                reference=term.reference, note=term.note) if term else None,
+            # The place never changes which measures are ranked, so every one has a plain rank.
+            rank_without_place=before[s.measure.measure_id].rank,
+            final_score_without_place=round(before[s.measure.measure_id].final, 1),
             weakest_criterion=s.weakest,
             cost=_rank_cost(s.cost),
             feasibility=feasibility,  # type: ignore[arg-type]
@@ -1031,17 +1184,21 @@ async def rank_measures(
         for i in outcome.insufficient
     ]
 
-    if site is not None:
-        caveats = [_CAVEAT_SITE_INFO_ONLY, _CAVEAT_SCORES, _site_caveat(site), _CAVEAT_URBAN_FORM]
-    elif mode is not None:
-        caveats = [_CAVEAT_NOT_PLACE_SPECIFIC, _CAVEAT_SCORES, _CAVEAT_SITE_UNAVAILABLE]
+    if place is not None and place_status != "no_data":
+        caveats = [_place_caveat(place), *_place_gaps(place, needs), _CAVEAT_PLACE_LIMITS, _CAVEAT_SCORES]
     else:
-        caveats = [_CAVEAT_NOT_PLACE_SPECIFIC, _CAVEAT_SCORES, _CAVEAT_NO_SITE]
+        caveats = [_CAVEAT_NOT_PLACE_SPECIFIC, _CAVEAT_SCORES]
+    if site is not None:
+        caveats += [_CAVEAT_SITE_INFO_ONLY, _site_caveat(site), _CAVEAT_URBAN_FORM]
+    elif mode is not None:
+        caveats.append(_CAVEAT_SITE_UNAVAILABLE)
+    else:
+        caveats.append(_CAVEAT_NO_SITE)
     caveats += _CAVEATS_AFTER
     if goal and not goal_boosted:
         caveats.append(f"The goal '{goal}' has no weight in this ranking (it is not a criterion of "
-                       f"{ranking.METHODOLOGY_VERSION} or the profile does not weigh it): the order is the "
-                       "profile's own.")
+                       f"{ranking.METHODOLOGY_VERSION} or the profile does not weigh it): the order "
+                       "follows the profile's own weights.")
     for criterion, note in ranking.UNDER_REVIEW_CRITERIA.items():
         # The order is driven by a criterion under review (none since measure_miner#37), so
         # say what that means here.
@@ -1066,12 +1223,22 @@ async def rank_measures(
                 weight=round(w.weight, 4),
                 profile_weight=w.profile_weight,
                 boosted=w.boosted,
-                source=f"policy_weights of {profile}" + (", x1.5 for the goal argument" if w.boosted else ""),
+                source=f"policy_weights of {profile}" + (", x1.5 for the goal argument" if w.boosted else "")
+                       + (f", x{w.multiplier:.2f} so that the goal keeps its weight in {place.area_code}"
+                          if place is not None and w.goal_held else
+                          f", x{w.multiplier:.2f} for the need of {place.area_code}"
+                          if place is not None and w.multiplier != 1.0 else "")
+                       + (", then scaled to 1" if w.plain is not None else ""),
+                need_multiplier=round(w.multiplier, 3),
+                weight_without_place=round(w.without_place, 4),
             )
             for c, w in weights.items()
         },
         goal_weights={c: round(w.weight, 3) for c, w in sorted(weights.items(), key=lambda kv: -kv[1].weight)},
+        place=_place_used(place, needs, weights, place_need.effect(outcome, plain))
+        if place is not None and place_status != "no_data" else None,
         context_used=RankContext(
+            place_need=place_status,
             site=site.mode if site else ("unavailable" if mode else "not_evaluated"),  # type: ignore[arg-type]
             site_detail=_site_detail(site) if site else None,
         ),

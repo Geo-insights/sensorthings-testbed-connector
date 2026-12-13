@@ -7,6 +7,7 @@ no_claim: FROST query correctness (mocked), real network behavior
 
 from __future__ import annotations
 
+import datetime
 from unittest.mock import AsyncMock
 
 import pytest
@@ -411,16 +412,19 @@ async def test_get_readings_history_cut_keeps_the_newest_readings():
     assert result.truncated is True
 
 
+def _days_ago(days: int) -> str:
+    """A start for a call without an end: a fixed date falls out of the 30-day window one day."""
+    return (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)).isoformat()
+
+
 @pytest.mark.asyncio
 async def test_get_readings_history_end_defaults_to_now():
     """protects=end default; fails_when=end not approximately now; no_claim=none"""
-    import datetime
-
     mock_client = AsyncMock()
     mock_client.get_datastreams.return_value = {"value": []}
     result = await tool_impls.get_readings_history(
         mock_client, lat=51.92, lon=4.47, parameter="temperature",
-        start="2026-11-13T00:00:00Z",
+        start=_days_ago(5),
     )
     assert isinstance(result, HistoryResult)
     # period_end should be close to now
@@ -484,7 +488,7 @@ async def test_radius_out_of_range_is_an_error(radius):
         await tool_impls.get_latest_readings(mock_client, *ROTTERDAM, radius_km=radius)
     with pytest.raises(ToolError, match="invalid_radius"):
         await tool_impls.get_readings_history(mock_client, *ROTTERDAM, parameter="pm25",
-                                              start="2026-12-01T00:00:00Z", radius_km=radius)
+                                              start=_days_ago(5), radius_km=radius)
     mock_client.get_datastreams.assert_not_called()
 
 
@@ -496,7 +500,7 @@ async def test_limit_below_one_is_an_error(limit):
         await tool_impls.get_latest_readings(mock_client, *ROTTERDAM, limit=limit)
     with pytest.raises(ToolError, match="invalid_limit"):
         await tool_impls.get_readings_history(mock_client, *ROTTERDAM, parameter="pm25",
-                                              start="2026-12-01T00:00:00Z", limit=limit)
+                                              start=_days_ago(5), limit=limit)
 
 
 @pytest.mark.asyncio
@@ -893,7 +897,7 @@ async def test_history_rejects_bad_aggregate_or_station_count(kw, error):
     mock_client = AsyncMock()
     with pytest.raises(ToolError, match=error):
         await tool_impls.get_readings_history(mock_client, *ROTTERDAM, parameter="pm25",
-                                              start="2026-12-04T00:00:00Z", **kw)
+                                              start=_days_ago(5), **kw)
     mock_client.get_datastreams.assert_not_called()
 
 
@@ -903,7 +907,7 @@ async def test_history_station_count_is_capped_and_says_so():
     mock_client = AsyncMock()
     mock_client.get_datastreams.side_effect = [{"value": candidates}, {"value": []}]
     result = await tool_impls.get_readings_history(mock_client, *ROTTERDAM, parameter="pm25",
-                                                   start="2026-12-04T00:00:00Z", max_stations=3)
+                                                   start=_days_ago(5), max_stations=3)
     ids = mock_client.get_datastreams.call_args_list[1].kwargs["filter_"]
     assert ids == "id in (1,2,3)"
     assert result.truncated is True and "nearest 3 station(s) are returned of 8" in (result.truncation_note or "")

@@ -40,6 +40,8 @@ from urllib.parse import parse_qs, unquote_plus, urlparse
 import httpx
 
 SNAPSHOT_PATH = Path(__file__).with_name("catalog_snapshot.json")
+PLACE_NEED: dict[str, Any] = json.loads(
+    Path(__file__).with_name("place_need_snapshot.json").read_text(encoding="utf-8"))
 SUPABASE_URL = "http://supabase.eval"
 FROST_BASE = "http://frost.eval/FROST-Server/v1.1"
 
@@ -61,6 +63,7 @@ MUNICIPALITIES = [
     {"cbs_code": "GM0599", "name": "Rotterdam", "province": "Zuid-Holland", "population": 670610, "area_km2": 324.1},
     {"cbs_code": "GM0363", "name": "Amsterdam", "province": "Noord-Holland", "population": 931000, "area_km2": 219.3},
     {"cbs_code": "GM0193", "name": "Zwolle", "province": "Overijssel", "population": 132000, "area_km2": 119.3},
+    {"cbs_code": "GM0310", "name": "De Bilt", "province": "Utrecht", "population": 43700, "area_km2": 67.1},
 ]
 
 # (lat, lon, row) of buurten the eval questions ask about; mcp_context_at answers with the
@@ -74,15 +77,56 @@ BUURTEN = [
                        "gemeente_code": "GM0599", "gemeente_name": "Rotterdam", "population_density": 9000.0}),
     (52.3791, 4.9003, {"buurt_code": "BU03630000", "buurt_name": "Burgwallen-Oude Zijde", "wijk_code": "WK036300",
                        "gemeente_code": "GM0363", "gemeente_name": "Amsterdam", "population_density": 7000.0}),
+    # A leafy suburb, the contrast to Lombok: half of it is under trees.
+    (52.1400, 5.2050, {"buurt_code": "BU03100601", "buurt_name": "Bilthoven Noord I", "wijk_code": "WK031006",
+                       "gemeente_code": "GM0310", "gemeente_name": "De Bilt", "population_density": 1800.0}),
 ]
 
 # bgi_catalog.mcp_site_context (platform migration 071) for the buurten above, with the
-# address density and its national percentile as production held them on 2026-12-10. None
+# address density and its national percentile as production held them on 2026-12-10 (Bilthoven's
+# is an estimate). None
 # of these points or buurten lies in a whitelisted layer on production (natura2000,
 # groundwater protection, the RCE protected townscapes), so each answers with the one row
 # carrying the buurt fields.
 SITE_FIGURES = {"BU03440123": (4517.0, 96.6), "BU00140000": (7001.0, 98.7), "BU05990110": (7013.0, 98.7),
-                "BU03630000": (6777.0, 98.5)}
+                "BU03630000": (6777.0, 98.5), "BU03100601": (900.0, 45.0)}
+
+# bgi_catalog.mcp_place_need (platform migration 074): indicator -> (label, unit, source, licence,
+# dataset version), in its order; the values are in place_need_snapshot.json. The fake buurt
+# BU03630000 (no such CBS code) has none, which is how the function answers without data.
+_DASHBOARD = ("Klimaateffectatlas Buurtdashboard (CAS)", "CC BY 4.0", "Buurt2024BuurtdashboardDataset20261209")
+PLACE_INDICATORS: dict[str, tuple[str, str, str, str, str]] = {
+    "pet_mean_c": ("Perceived temperature (PET) on a hot summer afternoon, buurt mean", "°C",
+                   "Klimaateffectatlas (CAS), Gevoelstemperatuur buurtniveau 2022", "CC BY 4.0",
+                   "kea_public:GevoelstemperatuurBuurt_2022"),
+    "uhi_mean_c": ("Urban heat island, summer mean, buurt mean", "°C", "RIVM, Stedelijk hitte-eiland effect",
+                   "Public Domain Mark 1.0", "ank__Stedelijk_hitte_eiland_effect_01062022_v2"),
+    "sealed_pct": ("Sealed surface: paving and buildings together", "% of land area", *_DASHBOARD),
+    "open_ground_pct": ("Open ground: land that is not paved or built on", "% of land area", *_DASHBOARD),
+    "paved_pct": ("Paved surface, buildings not included", "% of land area", *_DASHBOARD),
+    "canopy_pct": ("Tree canopy: vegetation higher than 3 m", "% of land area", *_DASHBOARD),
+    "green_pct": ("Green: tree canopy, shrubs and grass", "% of land area", *_DASHBOARD),
+    "rain_flooded_buildings_pct": ("Buildings with more than 20 cm of water against the facade in a cloudburst",
+                                   "% of buildings", *_DASHBOARD),
+}
+
+
+def place_need_rows(level: str, code: str, name: str, gemeente: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The rows of mcp_place_need: one with the area, then one per indicator (NULL values without data)."""
+    entry = PLACE_NEED["buurten" if level == "buurt" else "gemeenten"].get(code) or {}
+    area = {"level": level, "area_code": code, "area_name": name, "gemeente_code": gemeente["cbs_code"],
+            "gemeente_name": gemeente["name"], "buurt_count": 1 if level == "buurt" else entry.get("buurt_count"),
+            "residents": entry.get("residents")}
+    empty = dict.fromkeys(("residents_covered", "indicator", "label", "value", "unit", "pct", "pct_p10", "pct_p90",
+                           "source", "source_year", "licence", "dataset_version"))
+    rows = [{**area, **empty}]
+    for indicator, (label, unit, source, licence, version) in PLACE_INDICATORS.items():
+        value, pct, p10, p90, covered = [*(entry.get("values", {}).get(indicator) or []), *[None] * 5][:5]
+        rows.append({**area, "residents_covered": covered, "indicator": indicator, "label": label, "value": value,
+                     "unit": unit, "pct": pct, "pct_p10": p10, "pct_p90": p90, "source": source,
+                     "source_year": "2025", "licence": licence, "dataset_version": version})
+    return rows
+
 
 # measure_constraints rows on production (2026-12-10) for the whitelisted layers, as
 # (slug, constraint code, compatibility, explanation).
@@ -138,7 +182,8 @@ _UNITS = {"cooling_effect_deg_c": ("°C", "Cooling effect"), "infiltration_rate_
 
 
 def _policy(code: str, name: str, rtype: str, text: str, doc: str, date: str, slugs: list[str],
-            amount: float | None = None, unit: str | None = None) -> list[dict[str, Any]]:
+            amount: float | None = None, unit: str | None = None, applies_to: str | None = None,
+            activity: str | None = None) -> list[dict[str, Any]]:
     """One rule as PostgREST returns it: one row per linked measure."""
     return [{
         "gemeente_code": code, "gemeente_name": name, "requirement_type": rtype, "requirement_text": text,
@@ -146,6 +191,7 @@ def _policy(code: str, name: str, rtype: str, text: str, doc: str, date: str, sl
         "document_identifier": doc, "source_url": f"https://zoek.officielebekendmakingen.nl/{doc}.html",
         "subsidy_amount": amount, "subsidy_unit": unit, "quantitative_value": None, "quantitative_unit": None,
         "issuer_level": {"gmb": "gemeente", "prb": "provincie"}[doc.split("-")[0]],
+        "applies_to": applies_to, "activity": activity,
         "valid_until": None, "extracted_at": "2026-11-20T10:00:00+00:00", "slug": slug,
     } for slug in slugs]
 
@@ -160,16 +206,23 @@ POLICY_ROWS: list[dict[str, Any]] = [
              "gmb-2021-479044", "2021-12-29",
              ["blue-roof", "extensive-green-roof", "intensive-green-roof", "sedum-moss-roof-lightweight"],
              10.0, "EUR/m2"),
-    # Utrecht: conditions of a whole subsidy scheme, linked to every measure it pays for (the
-    # city's to seven, the province's green-schoolyard scheme to six), and one roof rule.
+    # Utrecht after the scope review (measure_miner reports/policy_scope): a condition of the whole
+    # city scheme, still linked to the seven measures it pays for; a rule for something that is no
+    # measure, which keeps its old links in the table; the province's roof rule, now on the roof
+    # only (before, on six measures); and one roof rule nobody reviewed.
     *_policy("GM0344", "Utrecht", "mandate", "De voorzieningen moeten minimaal 5 jaar in stand worden gehouden",
              "gmb-2024-522698", "2024-12-17",
              ["bioswale-street", "extensive-green-roof", "green-bus-stop", "infiltration-crate-tank",
-              "permeable-pavement", "underground-water-storage", "wadi-infiltration-swale"]),
+              "permeable-pavement", "underground-water-storage", "wadi-infiltration-swale"],
+             applies_to="whole_scheme", activity="Verplichtingen van de subsidieontvanger"),
+    *_policy("GM0344", "Utrecht", "incentive", "€ 20,00 per m2 voor het afkoppelen van dakvlakken en het "
+             "transporteren van het regenwater naar een bestaande bergingsvoorziening", "gmb-2024-522698", "2024-12-17",
+             ["bioswale-street", "extensive-green-roof", "green-bus-stop", "infiltration-crate-tank",
+              "permeable-pavement", "underground-water-storage", "wadi-infiltration-swale"], 20.0, "EUR/m2",
+             applies_to="other_activity", activity="Dakvlakken afkoppelen naar een bestaande bergingsvoorziening"),
     *_policy("GM0344", "Utrecht", "recommendation", "de wateropslag is minimaal 35 liter per m2",
-             "prb-2025-1735", "2025-02-10",
-             ["extensive-green-roof", "infiltration-crate-tank", "rainwater-harvesting-tank",
-              "underground-water-storage", "wadi-infiltration-swale", "water-square"]),
+             "prb-2025-1735", "2025-02-10", ["extensive-green-roof"],
+             applies_to="measures", activity="De aanleg van een biodivers groen dak"),
     *_policy("GM0344", "Utrecht", "incentive", "Subsidie groene daken: 50% van de kosten, maximaal € 30 per m2",
              "gmb-2024-123456", "2024-03-01", ["extensive-green-roof"], 30.0, "EUR/m2"),
     # Groningen: one hemelwaterverordening, linked to one measure.
@@ -251,6 +304,8 @@ class EvalData:
         self._counter = itertools.count()
         self.capex_factor: dict[str, float] = {}
         self.score_delta: dict[tuple[str, str], float] = {}
+        self.protected_area: str | None = None  # a whitelisted layer that applies at every site
+        self.percentiles: dict[str, float] = {}  # indicator -> percentile, at every place
 
     def unordered(self, rows: list[Any]) -> list[Any]:
         """Rows in a different order on every request, as PostgREST may return them."""
@@ -261,11 +316,13 @@ class EvalData:
 
     @contextmanager
     def mutated(self, spec: dict[str, Any] | None) -> Iterator[None]:
-        """Apply one mutation (capex_factor or score_delta for a slug) for the duration."""
+        """Apply one mutation for the duration: capex_factor or score_delta for a slug, a
+        protected_area at the site, or percentiles of the place (indicator -> 0-100)."""
         if not spec:
             yield
             return
-        slug = spec["slug"]
+        self.protected_area, self.percentiles = spec.get("protected_area"), spec.get("percentiles") or {}
+        slug = spec.get("slug", "")
         if "capex_factor" in spec:
             self.capex_factor[slug] = float(spec["capex_factor"])
         if "score_delta" in spec:
@@ -273,6 +330,7 @@ class EvalData:
         try:
             yield
         finally:
+            self.protected_area, self.percentiles = None, {}
             self.capex_factor.pop(slug, None)
             self.score_delta.pop((slug, spec.get("goal", "")), None)
 
@@ -337,6 +395,20 @@ def _postgrest_or(tree: str, row: Mapping[str, Any]) -> bool:
     return False
 
 
+def _place_need(data: EvalData, args: Mapping[str, Any]) -> list[dict[str, Any]]:
+    if args.get("p_gemeente_code"):
+        gemeente = next(m for m in MUNICIPALITIES if m["cbs_code"] == args["p_gemeente_code"])
+        rows = place_need_rows("gemeente", gemeente["cbs_code"], gemeente["name"], gemeente)
+    else:
+        if args.get("p_buurt_code"):
+            buurt = next(b[2] for b in BUURTEN if b[2]["buurt_code"] == args["p_buurt_code"])
+        else:
+            buurt = min(BUURTEN, key=lambda b: _km(float(args["p_lat"]), float(args["p_lon"]), b[0], b[1]))[2]
+        gemeente = next(m for m in MUNICIPALITIES if m["cbs_code"] == buurt["gemeente_code"])
+        rows = place_need_rows("buurt", buurt["buurt_code"], buurt["buurt_name"], gemeente)
+    return [{**r, "pct": data.percentiles[r["indicator"]]} if r["indicator"] in data.percentiles else r for r in rows]
+
+
 def _keyword(params: dict[str, str]) -> str | None:
     tree = params.get("or")
     m = re.search(r'ilike\."\*(.*?)\*"', tree or "")
@@ -367,13 +439,15 @@ def supabase_handler(data: EvalData) -> Callable[[httpx.Request], httpx.Response
                 best = min(BUURTEN, key=lambda b: _km(lat, lon, b[0], b[1]))
                 found = _km(lat, lon, best[0], best[1]) <= 2.0
                 return httpx.Response(200, json=[{**best[2], "match": "contains"}] if found else [])
+            if fn == "mcp_place_need":
+                return httpx.Response(200, json=_place_need(data, args))
             if fn == "mcp_site_context_layers":
                 return httpx.Response(200, json=SITE_LAYERS)
             if fn == "mcp_site_context":
                 if args.get("p_buurt_code"):
                     # As 071 raises them: 22023 (HTTP 400) for a code it does not accept, P0002
                     # (HTTP 500) for a well-formed code that does not exist.
-                    if not re.fullmatch(r"BU[0-9]{8}", str(args["p_buurt_code"])):
+                    if not re.fullmatch(r"BU[0-9]{4}[0-9A-Z]{4}", str(args["p_buurt_code"])):
                         return httpx.Response(400, json={"code": "22023", "message": "not a CBS buurt code"})
                     match = [b[2] for b in BUURTEN if b[2]["buurt_code"] == args["p_buurt_code"]]
                     if not match:
@@ -390,6 +464,11 @@ def supabase_handler(data: EvalData) -> Callable[[httpx.Request], httpx.Response
                                  "address_density": density, "address_density_pct": pct, "constraint_code": None,
                                  "constraint_label": None, "at_point": None, "buurt_share": None,
                                  "layer_coverage": None, "source": None})
+                    if data.protected_area:
+                        layer = next(x for x in SITE_LAYERS if x["constraint_code"] == data.protected_area)
+                        rows.append({**rows[-1], **{k: layer[k] for k in ("constraint_code", "constraint_label",
+                                                                          "layer_coverage", "source")},
+                                     "at_point": True, "buurt_share": 0.5})
                 return httpx.Response(200, json=rows)
             return httpx.Response(404, json={"code": "PGRST202", "message": f"no fake for rpc {fn}"})
 

@@ -169,11 +169,68 @@ def clear_only_with_national_coverage(calls: Calls, call: str) -> CheckResult:
 
 
 def same_order(calls: Calls, call_a: str, call_b: str) -> CheckResult:
-    """Owner decision 2026-12-10: site context is information only, so it changes no rank and no score."""
+    """Owner decision 2026-12-10: a protected area is information only, so it changes no rank and no score."""
     a, b = _first(calls, call_a), _first(calls, call_b)
     key = [(m.get("slug"), m.get("final_score")) for m in a.get("measures") or []]
     other = [(m.get("slug"), m.get("final_score")) for m in b.get("measures") or []]
     return _ok() if key == other else _fail(f"order or scores differ: {key[:3]} vs {other[:3]}")
+
+
+def constraint_applies(calls: Calls, call: str, code: str) -> CheckResult:
+    """The layer applies at the site (so that same_order really compares with and without it)."""
+    data = _first(calls, call)
+    measures = data.get("measures") or []
+    without = [m.get("slug") for m in measures if code not in [c.get("code") for c in m.get("constraints") or []]]
+    return _ok() if measures and not without else _fail(f"{code} not named for {without[:3] or 'any measure'}")
+
+
+def place_explained(calls: Calls, call: str, level: str) -> CheckResult:
+    """A ranking shaped by the place names it, gives its facts with their sources, and shows per
+    measure what the place did; without place data it says the order is the same everywhere."""
+    data = _first(calls, call)
+    status, place = (data.get("context_used") or {}).get("place_need"), data.get("place")
+    if status == "no_data":
+        caveats = " ".join(data.get("caveats") or []).casefold()
+        return _ok("no place data, declared") if "same for every municipality" in caveats and not place else _fail(
+            "no place data, but the answer does not say the order is the same for every municipality")
+    if not place:
+        return _fail(f"context_used.place_need is {status!r} but there is no place")
+    if place.get("level") != level:
+        return _fail(f"place.level is {place.get('level')!r}, expected {level}")
+    missing = [k for k in ("area_code", "need", "indicators", "sources", "effect") if not place.get(k)]
+    silent = [m.get("slug") for m in data.get("measures") or [] if m.get("rank_without_place") is None]
+    if missing or silent:
+        return _fail(f"place without {missing}; no rank_without_place for {silent[:3]}")
+    return _ok(str(place["effect"]))
+
+
+def need_raises_weight(calls: Calls, call_low: str, call_high: str, criterion: str) -> CheckResult:
+    """With a higher local need the criterion weighs more, every other criterion less, and the
+    measure that does best on it never ranks lower. The same measures stay ranked."""
+    low, high = _first(calls, call_low), _first(calls, call_high)
+    a, b = ({c: float(w["weight"]) for c, w in (d.get("weights") or {}).items()} for d in (low, high))
+    if a.keys() != b.keys() or criterion not in a:
+        return _fail(f"the weights do not compare: {sorted(a)} and {sorted(b)}")
+    wrong = [c for c in a if (b[c] <= a[c] if c == criterion else b[c] >= a[c])]
+    if wrong:
+        return _fail(f"weights that moved the wrong way: {wrong}")
+    ranks = [{str(m["slug"]): int(m["rank"]) for m in d.get("measures") or []} for d in (low, high)]
+    if ranks[0].keys() != ranks[1].keys():
+        return _fail("the place changed which measures are ranked")
+    values = {str(m["slug"]): next(float(c["value"]) for c in m["contributions"] if c["criterion"] == criterion)
+              for m in low["measures"]}
+    best = max(values, key=lambda s: values[s])
+    return _ok(f"{criterion} {a[criterion]:.3f} -> {b[criterion]:.3f}") if ranks[1][best] <= ranks[0][best] else _fail(
+        f"{best} fell from {ranks[0][best]} to {ranks[1][best]}")
+
+
+def goal_keeps_weight(calls: Calls, call: str, criterion: str) -> CheckResult:
+    """The place never makes the goal the caller asked for weigh less (to the 4 shown decimals)."""
+    w = (_first(calls, call).get("weights") or {}).get(criterion) or {}
+    if not w.get("boosted") or w.get("weight_without_place") is None:
+        return _fail(f"{criterion} is not the boosted goal, or its weight without the place is not shown")
+    return _ok() if w["weight"] >= w["weight_without_place"] - 0.0001 else _fail(
+        f"{criterion} weighs {w['weight']}, without the place {w['weight_without_place']}")
 
 
 def insufficient_compact(calls: Calls, call: str, max_reason_chars: int) -> CheckResult:
@@ -213,10 +270,14 @@ def ranked_with_cost_not_zeroed(calls: Calls, call: str, slug: str) -> CheckResu
 
 
 def differs_or_declares(calls: Calls, call_a: str, call_b: str) -> CheckResult:
-    """Two places get different rankings, or the response says plainly that no place input was used."""
+    """Two places get different rankings, or the response says plainly that no place input was used
+    (two places that look alike may get the same order from their own facts)."""
     a, b = _first(calls, call_a), _first(calls, call_b)
     if _ranked_slugs(a) != _ranked_slugs(b):
         return _ok("the rankings differ")
+    if all((d.get("context_used") or {}).get("place_need") in ("used", "partly_used") and d.get("place")
+           for d in (a, b)):
+        return _ok("identical, each from its own place facts")
     for data in (a, b):
         used = data.get("context_used") or {}
         if used.get("municipality_policy") != "not_used" or used.get("site") != "not_evaluated":
@@ -234,7 +295,8 @@ def local_input_declared(calls: Calls, call_a: str, call_b: str) -> CheckResult:
         return _ok("identical rankings")
     for data in (a, b):
         used = data.get("context_used") or {}
-        if used.get("municipality_policy") in (None, "not_used") and used.get("site") in (None, "not_evaluated"):
+        # The site check is no reason: protected areas never change the order.
+        if used.get("municipality_policy") in (None, "not_used") and used.get("place_need") in (None, "no_data"):
             return _fail(f"the rankings differ but context_used declares no local input: {used}")
     return _ok()
 
@@ -336,6 +398,7 @@ def criterion_not_under_review(calls: Calls, call: str, criterion: str) -> Check
 
 
 def contributions_sum(calls: Calls, call: str, tolerance: float = 0.5) -> CheckResult:
+    """Every point of final_score is accounted for: the contributions plus what the place deducts."""
     data = _first(calls, call)
     bad = []
     for m in data.get("measures") or []:
@@ -343,6 +406,7 @@ def contributions_sum(calls: Calls, call: str, tolerance: float = 0.5) -> CheckR
         if parts is None:
             return _fail(f"{m.get('slug')}: no contributions")
         total = sum(float(c.get("contribution", 0)) for c in parts)
+        total += float((m.get("place_adjustment") or {}).get("points", 0))
         if abs(total - float(m.get("final_score", 0))) > tolerance:
             bad.append(f"{m.get('slug')}: {total:.2f} vs {m.get('final_score')}")
     return _fail("; ".join(bad)) if bad else _ok()
@@ -448,9 +512,19 @@ def own_rules_first(calls: Calls, call: str) -> CheckResult:
 
 
 def link_cap(calls: Calls, call: str, max_links: int) -> CheckResult:
+    """A rule about specific measures names at most max_links. A condition of a whole scheme or a
+    kind of project may name all the scheme covers (owner decision 2026-12-12), but then says what
+    it is about; a rule nobody reviewed counts as one about measures."""
     data = _first(calls, call)
-    bad = [(r.get("document_title"), len(r.get("measure_names") or [])) for r in data.get("requirements") or []
-           if len(r.get("measure_names") or []) > max_links]
+    bad, unexplained = [], []
+    for r in data.get("requirements") or []:
+        if r.get("applies_to") in (None, "measures"):
+            if len(r.get("measure_names") or []) > max_links:
+                bad.append((r.get("document_title"), len(r.get("measure_names") or [])))
+        elif not r.get("activity") or (r["applies_to"] == "other_activity" and r.get("measure_names")):
+            unexplained.append((r.get("document_title"), r["applies_to"]))
+    if unexplained:
+        return _fail(f"a wider label without its activity, or with measures it is not about: {unexplained[:3]}")
     return _fail(f"rules linked to more than {max_links} measures: {bad}") if bad else _ok()
 
 
@@ -663,7 +737,9 @@ def total_size(calls: Calls, calls_ids: Sequence[str], max_bytes: int) -> CheckR
 CHECKS: dict[str, Callable[..., CheckResult]] = {
     fn.__name__: fn for fn in (
         context_resolves, costs_carry_units, feasibility_not_claimed, site_declared,
-        clear_only_with_national_coverage, same_order, insufficient_compact, own_rules_first,
+        clear_only_with_national_coverage, same_order, constraint_applies, place_explained, need_raises_weight,
+        goal_keeps_weight,
+        insufficient_compact, own_rules_first,
         any_in_top, ranked_with_cost_not_zeroed,
         differs_or_declares, local_input_declared, outputs_differ, deterministic, rank_not_better,
         rank_not_worse, weights_have_data, criterion_under_review, criterion_not_under_review,

@@ -1,4 +1,4 @@
-"""rank-v2 arithmetic (mcp_server/ranking.py), without I/O.
+"""The ranking's arithmetic (mcp_server/ranking.py), without I/O; the place: test_mcp_place_need.py.
 
 protects: the weights (the profile's cost row weighs the cost criterion, the goal boost,
           scaled to 1); imputation from frozen reference values; per-m2-only cost
@@ -577,7 +577,7 @@ def test_an_applying_constraint_needs_a_permit_whatever_the_catalogue_rule():
     assert without_rule[0] == "permit_or_assessment_needed" and without_rule[1][0].compatibility is None
 
 
-def test_a_site_never_changes_a_score():
+def test_a_protected_area_never_changes_a_score():
     """Nothing in the site section feeds score_measure: the same measure scores the same."""
     import inspect
 

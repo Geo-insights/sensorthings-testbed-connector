@@ -317,6 +317,44 @@ async def test_policy_without_end_date_is_never_open(valid_until: str | None, va
 
 
 @pytest.mark.asyncio
+async def test_a_rule_says_what_it_is_about():
+    """Owner decision 2026-12-12: a condition of a whole scheme carries its own label."""
+    client = AsyncMock()
+    client.get.return_value = [
+        _policy_row("Minimaal 5 jaar in stand", "Blue roof", applies_to="whole_scheme", activity="Verplichtingen"),
+        _policy_row("Minimaal 5 jaar in stand", "Rain garden", applies_to="whole_scheme", activity="Verplichtingen"),
+        _policy_row("Groene erfafscheiding", "Rain garden", applies_to="other_activity", activity="Erfafscheiding"),
+        _policy_row("Groene erfafscheiding", "Blue roof", applies_to="other_activity", activity="Erfafscheiding"),
+        _policy_row("Groen dak", "Blue roof", applies_to="measures"),
+        _policy_row("Nieuwe regel", "Blue roof", applies_to=None),
+        _policy_row("Onbekend label", "Blue roof", applies_to="something_new"),
+    ]
+    rules = {r.requirement_text: r for r in
+             (await catalog_tools.get_policy_requirements(client, "GM0599")).requirements}
+    scheme = rules["Minimaal 5 jaar in stand"]
+    assert (scheme.applies_to, scheme.activity) == ("whole_scheme", "Verplichtingen")
+    assert scheme.measure_names == ["Blue roof", "Rain garden"]
+    # No rule for a measure, so it names none, although the table keeps its links.
+    fence = rules["Groene erfafscheiding"]
+    assert (fence.applies_to, fence.measure_name, fence.measure_names) == ("other_activity", None, [])
+    assert rules["Groen dak"].applies_to == "measures"
+    assert rules["Nieuwe regel"].applies_to is None and rules["Onbekend label"].applies_to is None
+
+
+@pytest.mark.asyncio
+async def test_a_rule_about_something_else_is_not_given_for_a_measure():
+    client = AsyncMock()
+    client.get.return_value = [
+        _policy_row("Groene erfafscheiding", "Rain garden", applies_to="other_activity", activity="Erfafscheiding"),
+        _policy_row("Regentuin", "Rain garden", applies_to="measures"),
+        _policy_row("Minimaal 5 jaar in stand", "Rain garden", applies_to="whole_scheme", activity="Verplichtingen"),
+    ]
+    result = await catalog_tools.get_policy_requirements(client, "GM0599", "rain-garden")
+    assert sorted(r.requirement_text for r in result.requirements) == ["Minimaal 5 jaar in stand", "Regentuin"]
+    assert result.count == 2
+
+
+@pytest.mark.asyncio
 async def test_policy_query_asks_for_every_column():
     """"*" so valid_until shows up once the migration adds it, without breaking before."""
     client = AsyncMock()
@@ -371,9 +409,10 @@ async def test_rank_measures_resolves_the_code_through_the_catalog_function():
 
     client.get.side_effect = get
     result = await catalog_tools.rank_measures(client, " gm0599 ")
-    assert client.rpc.call_args.args == ("mcp_find_municipalities",)
-    assert client.rpc.call_args.kwargs["params"]["p_code"] == "GM0599"
-    assert client.rpc.call_args.kwargs["params"]["p_limit"] == 1
+    lookup = client.rpc.call_args_list[0]
+    assert lookup.args == ("mcp_find_municipalities",)
+    assert lookup.kwargs["params"]["p_code"] == "GM0599"
+    assert lookup.kwargs["params"]["p_limit"] == 1
     assert (result.gemeente_code, result.gemeente_name) == ("GM0599", "Rotterdam")
 
 
@@ -394,7 +433,7 @@ async def test_rank_measures_shows_its_weights_and_formula():
     assert result.goal_weights == {"heat": 0.6, "flood": 0.4}  # 1.5 : 1 after the boost
     assert result.weights["heat"].boosted and not result.weights["flood"].boosted
     assert result.weights["heat"].weight == pytest.approx(0.6)
-    assert result.methodology_version == "rank-v2.1"
+    assert result.methodology_version == "rank-v3"
     assert "weight x value" in result.scoring
 
 
@@ -887,7 +926,7 @@ _LAYERS_071 = [
 
 
 def _sited_client(site_rows: object, rules: list[dict] | None = None, context_at: list[dict] | None = None,
-                  layers: object = None) -> AsyncMock:
+                  layers: object = None, place: object = ()) -> AsyncMock:
     measures = [
         {"id": "a", "name": "Rain garden", "slug": "rain-garden", "category": "water_retention",
          "scale": "site", "urban_form_suitability": "{urban,suburban}",
@@ -907,6 +946,10 @@ def _sited_client(site_rows: object, rules: list[dict] | None = None, context_at
             if isinstance(layers, Exception):
                 raise layers
             return _LAYERS_071 if layers is None else layers
+        if name == "mcp_place_need":
+            if isinstance(place, Exception):
+                raise place
+            return list(place)  # type: ignore[call-overload]
         if isinstance(site_rows, Exception):
             raise site_rows
         return site_rows
@@ -925,7 +968,7 @@ def _sited_client(site_rows: object, rules: list[dict] | None = None, context_at
 
 
 @pytest.mark.asyncio
-async def test_a_site_labels_each_measure_and_never_changes_the_order():
+async def test_a_protected_area_labels_each_measure_and_never_changes_the_order():
     rules = [{"measure_id": "a", "constraint_type_code": "groundwater_protection", "compatibility": "incompatible",
               "explanation": "Infiltration measures are not allowed in groundwater protection zones"}]
     client = _sited_client([_site(), _site("groundwater_protection", at_point=True, buurt_share=0.3,
@@ -949,7 +992,7 @@ async def test_a_site_labels_each_measure_and_never_changes_the_order():
         [("groundwater_protection", True, 0.3, "incompatible")]
     assert marsh.constraints[0].compatibility is None  # the catalogue has no rule for it
     assert (garden.urban_form_fit, marsh.urban_form_fit) == ("fits", "unknown")
-    assert any("same for every municipality and every site" in c for c in sited.caveats)
+    assert any("Protected areas and urban form are information only" in c for c in sited.caveats)
     assert any("groundwater protection area" in c and "not that a measure is impossible" in c
                for c in sited.caveats)
     params = next(c.kwargs["params"] for c in client.get.call_args_list if c.args[0] == "measure_constraints")
@@ -1109,11 +1152,209 @@ async def test_site_arguments_are_checked_before_any_query(kwargs: dict, code: s
 
 
 @pytest.mark.asyncio
-async def test_amsterdams_lettered_buurt_codes_are_sent_and_a_refusal_points_to_a_point():
-    """517 Amsterdam buurten have codes like BU0363AD01. 071 refuses them (22023); a point in the buurt works."""
-    client = _sited_client(_bad_argument())
-    with pytest.raises(ToolError, match="invalid_buurt_code") as info:
-        await catalog_tools.rank_measures(client, "GM0344", buurt_code="BU0363AD01")
-    assert "lat and lon" in json.loads(str(info.value))["fix"]
+async def test_amsterdams_lettered_buurt_codes_are_sent():
+    """517 Amsterdam buurten have codes like BU0363AD01; migration 071 accepts them."""
+    client = _sited_client([_site(buurt_code="BU0363AD01")])
+    result = await catalog_tools.rank_measures(client, "GM0344", buurt_code="BU0363AD01")
+    assert result.context_used.site == "buurt"
     site_call = next(c for c in client.rpc.call_args_list if c.args[0] == "mcp_site_context")
     assert site_call.kwargs["params"]["p_buurt_code"] == "BU0363AD01"
+
+
+# -- rank_measures: the place's own facts (rank-v3, platform migration 074) -----------------
+
+
+def _need_rows(level: str = "buurt", code: str = "BU03440123", name: str = "Lombok-West",
+               **values: tuple[float | None, float | None]) -> list[dict]:
+    """What mcp_place_need returns for a hot, sealed buurt; values: indicator -> (value, percentile)."""
+    area = {"level": level, "area_code": code, "area_name": name, "gemeente_code": "GM0344",
+            "gemeente_name": "Utrecht", "buurt_count": 1 if level == "buurt" else 101, "residents": 5000}
+    default: dict[str, tuple[float | None, float | None]] = {
+        "pet_mean_c": (39.0, 90.0), "uhi_mean_c": (1.8, 94.0), "sealed_pct": (80.0, 95.0),
+        "open_ground_pct": (20.0, 5.0), "paved_pct": (45.0, 85.0), "canopy_pct": (8.0, 30.0),
+        "green_pct": (20.0, 6.0), "rain_flooded_buildings_pct": (10.0, 70.0)}
+    spread = level == "gemeente"
+    return [{**area, "indicator": None}] + [
+        {**area, "indicator": k, "label": k, "value": v, "unit": "%", "pct": p,
+         "pct_p10": max(0.0, p - 20) if spread and p is not None else None,
+         "pct_p90": min(100.0, p + 5) if spread and p is not None else None,
+         "source": "Klimaateffectatlas", "licence": "CC BY 4.0", "dataset_version": "v1"}
+        for k, (v, p) in {**default, **values}.items()]
+
+
+_NOTHING_KNOWN: dict[str, tuple[None, None]] = {str(r["indicator"]): (None, None) for r in _need_rows()[1:]}
+
+
+def _place_call(client: AsyncMock) -> dict:
+    return next(c for c in client.rpc.call_args_list if c.args[0] == "mcp_place_need").kwargs["params"]
+
+
+@pytest.mark.asyncio
+async def test_the_place_shapes_the_order_and_every_point_is_shown():
+    client = _sited_client([_site()], place=_need_rows())
+    result = await catalog_tools.rank_measures(client, "GM0344", buurt_code="BU03440123")
+    assert result.context_used.place_need == "used"
+    place = result.place
+    assert place is not None and (place.level, place.area_code, place.buurt_count) == ("buurt", "BU03440123", None)
+    assert place.need["heat"].need == 92.0 and place.need["heat"].multiplier > 1.3
+    assert place.need["biodiversity"].need == 70.0  # 100 - the canopy percentile
+    assert "green_pct" not in {i.indicator for i in place.indicators}  # no part of the method
+    assert place.sources == ["Klimaateffectatlas, CC BY 4.0"]
+    weights = result.weights
+    assert sum(w.weight for w in weights.values()) == pytest.approx(1, abs=0.001)
+    assert weights["heat"].weight > weights["heat"].weight_without_place == 0.2
+    assert weights["cost"].need_multiplier == 1 and weights["cost"].weight < 0.2
+    assert "for the need of BU03440123" in weights["heat"].source
+
+    garden = next(m for m in result.measures if m.slug == "rain-garden")
+    assert garden.place_adjustment is not None
+    assert garden.place_adjustment.surface == "open_ground" and garden.place_adjustment.points < 0
+    assert sum(c.contribution for c in garden.contributions) + garden.place_adjustment.points == \
+        pytest.approx(garden.final_score, abs=0.5)
+    assert next(m for m in result.measures if m.slug == "managed-salt-marsh").place_adjustment is None
+    assert sorted(m.rank_without_place for m in result.measures) == [1, 2]
+    assert any("specific to buurt Lombok-West (BU03440123)" in c for c in result.caveats)
+    assert not any("same for every municipality" in c for c in result.caveats)
+    assert _place_call(client) == {"p_lat": None, "p_lon": None, "p_buurt_code": "BU03440123",
+                                   "p_gemeente_code": None}
+
+
+@pytest.mark.asyncio
+async def test_a_point_is_ranked_for_the_buurt_the_site_check_found():
+    """So the protected areas and the local facts in one answer are about the same buurt."""
+    client = _sited_client([_site()], place=_need_rows())
+    await catalog_tools.rank_measures(client, "GM0344", lat=52.0905, lon=5.096)
+    assert _place_call(client)["p_buurt_code"] == "BU03440123" and _place_call(client)["p_lat"] is None
+
+
+@pytest.mark.asyncio
+async def test_without_a_site_the_place_is_the_municipality():
+    client = _sited_client([], place=_need_rows("gemeente", "GM0344", "Utrecht"))
+    result = await catalog_tools.rank_measures(client, "gm0344")
+    assert _place_call(client)["p_gemeente_code"] == "GM0344" and _place_call(client)["p_buurt_code"] is None
+    assert result.place is not None and (result.place.level, result.place.buurt_count) == ("gemeente", 101)
+    heat = next(i for i in result.place.indicators if i.indicator == "pet_mean_c")
+    assert heat.percentile_range == [70.0, 95.0]
+    assert any("average resident's surroundings in Utrecht (GM0344)" in c for c in result.caveats)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("place", [_missing_function(), [], [{"level": "none", "indicator": None}],
+                                   _need_rows(**_NOTHING_KNOWN)],
+                         ids=["no function yet", "no rows", "no place", "no values"])
+async def test_without_place_data_the_order_is_the_national_one_and_says_so(place: object):
+    """Also the state between this release and the owner running migration 074."""
+    result = await catalog_tools.rank_measures(_sited_client([_site()], place=place), "GM0344",
+                                               buurt_code="BU03440123")
+    assert result.context_used.place_need == "no_data" and result.place is None
+    assert result.measures
+    assert all(m.rank == m.rank_without_place and m.final_score == m.final_score_without_place
+               and m.place_adjustment is None for m in result.measures)
+    assert all(w.need_multiplier == 1 for w in result.weights.values())
+    assert any("same for every municipality" in c for c in result.caveats)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_fact_is_named_and_counts_as_the_median():
+    place = _need_rows(pet_mean_c=(None, None), uhi_mean_c=(None, None))
+    result = await catalog_tools.rank_measures(_sited_client([_site()], place=place), "GM0344",
+                                               buurt_code="BU03440123")
+    assert result.context_used.place_need == "partly_used" and result.place is not None
+    assert result.place.need["heat"].need is None and result.place.need["heat"].multiplier == 1
+    assert any("No data here on the need for heat" in c for c in result.caveats)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_place_read_is_an_error_not_another_order():
+    """Falling back silently would answer the same question with two different orders."""
+    import httpx
+
+    client = _sited_client([_site()], place=_postgrest_error(503, {"message": "unavailable"}))
+    with pytest.raises(httpx.HTTPStatusError):
+        await catalog_tools.rank_measures(client, "GM0344", buurt_code="BU03440123")
+
+
+@pytest.mark.asyncio
+async def test_rank_without_place_is_the_rank_the_same_call_gives_without_place_data():
+    """The client explains the place with these fields, so they must be the real other order."""
+    def client(place: object) -> AsyncMock:
+        measures = [
+            # Close together: the garden leads by its scores, and loses the lead to the surface it needs.
+            {"id": "a", "name": "Rain garden", "slug": "rain-garden", "category": "water_retention",
+             "bgi_measure_scores": _full_scores(60), "measure_costs": _m2_costs(100, 6)},
+            {"id": "b", "name": "Salt marsh", "slug": "managed-salt-marsh", "category": "biodiversity",
+             "bgi_measure_scores": _full_scores(58), "measure_costs": _m2_costs(100, 6)},
+        ]
+        base = _rank_client(measures)
+
+        async def rpc(name: str, **kwargs):  # type: ignore[no-untyped-def]
+            if name == "mcp_find_municipalities":
+                return [_UTRECHT]
+            if isinstance(place, Exception):
+                raise place
+            return place
+        base.rpc.side_effect = rpc
+        return base
+
+    here = await catalog_tools.rank_measures(client(_need_rows("gemeente", "GM0344", "Utrecht")), "GM0344")
+    plain = await catalog_tools.rank_measures(client(_missing_function()), "GM0344")
+    assert [m.slug for m in plain.measures] == ["rain-garden", "managed-salt-marsh"]
+    assert [m.slug for m in here.measures] == ["managed-salt-marsh", "rain-garden"]
+    assert {m.slug: (m.rank_without_place, m.final_score_without_place) for m in here.measures} == \
+        {m.slug: (m.rank, m.final_score) for m in plain.measures}
+    assert any(m.final_score != m.final_score_without_place for m in here.measures)
+
+
+@pytest.mark.asyncio
+async def test_a_partly_known_need_says_what_it_rests_on():
+    """526 buurten have no cloudburst figure: the answer may not claim that it weighs in."""
+    place = _need_rows(rain_flooded_buildings_pct=(None, None))
+    result = await catalog_tools.rank_measures(_sited_client([_site()], place=place), "GM0344",
+                                               buurt_code="BU03440123")
+    assert result.context_used.place_need == "partly_used" and result.place is not None
+    assert result.place.need["flood"].based_on == ["sealed_pct"]
+    assert result.place.need["flood"].note == "no data here on cloudburst flooding: based on sealed surface alone"
+    specific = next(c for c in result.caveats if c.startswith("The order is specific to buurt"))
+    assert "its heat, trees and surface weighs in" in specific and "cloudburst" not in specific
+    assert any(c.startswith("No data here on cloudburst flooding: the need for flood rests on sealed surface")
+               for c in result.caveats)
+
+
+@pytest.mark.asyncio
+async def test_a_municipalitys_figures_are_explained_as_means():
+    client = _sited_client([], place=_need_rows("gemeente", "GM0344", "Utrecht"))
+    result = await catalog_tools.rank_measures(client, "GM0344")
+    garden = next(m for m in result.measures if m.slug == "rain-garden")
+    assert garden.place_adjustment is not None
+    assert "in the average resident's buurt" in garden.place_adjustment.note
+    assert any("not a share of the municipality's whole area" in c for c in result.caveats)
+    assert not any("of the residents; it is unknown" in c for c in result.caveats)
+
+
+@pytest.mark.asyncio
+async def test_a_municipality_says_which_fact_is_known_for_part_of_its_residents():
+    """Diemen: 4 of its 27 inhabited buurten have no cloudburst figure."""
+    rows = _need_rows("gemeente", "GM0384", "Diemen")
+    for row in rows[1:]:
+        row["residents_covered"] = 0.883 if row["indicator"] == "rain_flooded_buildings_pct" else 1.0
+    result = await catalog_tools.rank_measures(_sited_client([], place=rows), "GM0344")
+    assert "The figure for cloudburst flooding covers the buurten of 88% of the residents; it is unknown in the " \
+        "other buurten." in result.caveats
+    assert len([c for c in result.caveats if c.startswith("The figure for")]) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_goal_asked_for_is_not_muted_by_a_low_local_need():
+    cool = _need_rows(pet_mean_c=(30.0, 2.0), uhi_mean_c=(0.2, 4.0))
+    asked, other = [await catalog_tools.rank_measures(_sited_client([_site()], place=cool), "GM0344", goal=goal,
+                                                      buurt_code="BU03440123") for goal in ("heat", None)]
+    heat = asked.weights["heat"]
+    assert heat.weight >= heat.weight_without_place - 0.0001 and other.weights["heat"].need_multiplier < 0.7
+    assert "so that the goal keeps its weight in BU03440123" in heat.source
+    assert asked.place is not None and "the goal you asked for" in (asked.place.need["heat"].note or "")
+    assert asked.place.need["heat"].multiplier == heat.need_multiplier
+    # A goal without need data is held as well.
+    dry = await catalog_tools.rank_measures(_sited_client([_site()], place=_need_rows()), "GM0344", goal="drought",
+                                            buurt_code="BU03440123")
+    drought = dry.weights["drought"]
+    assert drought.need_multiplier > 1 and drought.weight >= drought.weight_without_place - 0.0001

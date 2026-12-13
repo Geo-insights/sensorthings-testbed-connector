@@ -2081,7 +2081,7 @@
   {
     "name": "get_policy_requirements",
     "title": "Get Municipality Policy Requirements",
-    "description": "Get the BGI policy requirements published for a Dutch municipality.\n\n    Extracted from Officiele Bekendmakingen (official government publications): what is\n    required, recommended or subsidized, with document titles, dates, amounts and source\n    URLs. Each rule has an issuer_level: the municipality's own rules (gemeente) come first,\n    then those of the province, water board or state; issuer_counts gives the split. Within\n    each, by type and newest document first. truncated=true means more are on record: raise\n    limit, filter by measure_slug or by issuer_level.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "description": "Get the BGI policy requirements published for a Dutch municipality.\n\n    Extracted from Officiele Bekendmakingen (official government publications): what is\n    required, recommended or subsidized, with document titles, dates, amounts and source\n    URLs. Each rule has an issuer_level: the municipality's own rules (gemeente) come first,\n    then those of the province, water board or state; issuer_counts gives the split. applies_to\n    says whether a rule is about the measures it names, a whole scheme, a kind of project or\n    something that is no measure (activity names it); null means not reviewed. Within\n    each, by type and newest document first. truncated=true means more are on record: raise\n    limit, filter by measure_slug or by issuer_level.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2174,12 +2174,44 @@
               "title": "Measure Name"
             },
             "measure_names": {
-              "description": "Every measure this rule is linked to (one rule can cover several measures)",
+              "description": "Every measure this rule is linked to (one rule can cover several measures). Read it with applies_to: for whole_scheme and project_type these are the measures the scheme covers, not measures the rule is specifically about; empty for other_activity",
               "items": {
                 "type": "string"
               },
               "title": "Measure Names",
               "type": "array"
+            },
+            "applies_to": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "measures",
+                    "whole_scheme",
+                    "project_type",
+                    "other_activity"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "measures: a rule about the measures in measure_names; whole_scheme: a condition of the whole subsidy scheme or plan, whatever the measure; project_type: a rule for one kind of project (see activity); other_activity: about something that is not a measure of this catalogue (see activity), so never present it as a rule for a measure; null: not reviewed yet, check the source before you tie it to a measure",
+              "title": "Applies To"
+            },
+            "activity": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "What the rule is about according to its article in the source, in Dutch",
+              "title": "Activity"
             },
             "gemeente_name": {
               "title": "Gemeente Name",
@@ -3095,7 +3127,7 @@
   {
     "name": "rank_measures",
     "title": "Rank BGI Measures for Municipality",
-    "description": "Rank the BGI catalogue with a policy profile, best first, and explain each score.\n\n    final_score is the weighted sum of heat, flood, drought, biodiversity and cost (per m2),\n    with the weights of the policy profile; each measure lists its contributions, tier,\n    score_range, completeness and cost with its unit. The order is the same for every\n    municipality and site (see caveats). With a site (lat and lon, or buurt_code, inside the\n    municipality) each measure also shows feasibility and the protected areas that apply\n    there (a permit or assessment is needed) and its urban_form_fit: information only, never\n    part of the score. Measures with too few real scores are listed under insufficient_data\n    with a short reason. Run it with different policy profiles to see how priorities change\n    the ranking.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "description": "Rank the BGI catalogue with a policy profile, best first, and explain each score.\n\n    final_score is the weighted sum of heat, flood, drought, biodiversity and cost (per m2),\n    with the weights of the policy profile; each measure lists its contributions, tier,\n    score_range, completeness and cost with its unit. The order follows the place: its heat,\n    cloudburst flooding and tree cover weigh in, and a measure loses points where the surface it\n    must be built on is scarce; place says how, rank_without_place how far each measure moved.\n    With only the municipality the place is the average resident's surroundings; with a site\n    (lat and lon, or buurt_code, inside the municipality) it is that neighbourhood, and each\n    measure also shows feasibility and the protected areas that apply there (a permit or\n    assessment is needed) and its urban_form_fit: information only, never part of the score.\n    Measures with too few real scores are listed under insufficient_data with a short reason.\n    Run it with different policy profiles to see how priorities change the ranking.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3162,7 +3194,7 @@
             }
           ],
           "default": null,
-          "description": "Latitude of the site, WGS84, with lon (e.g. 52.0905 for Lombok, Utrecht). The point must lie in the municipality. Checks constraints and urban form at the point; information only, never changes the order",
+          "description": "Latitude of the site, WGS84, with lon (e.g. 52.0905 for Lombok, Utrecht). The point must lie in the municipality. The order is then that of the buurt around the point (its heat, flooding, trees and surface); protected areas and urban form at the point are shown as information only",
           "maximum": 53.6,
           "minimum": 50.7,
           "title": "Lat"
@@ -3192,7 +3224,7 @@
             }
           ],
           "default": null,
-          "description": "CBS neighbourhood code (BU + 4 digits of the municipality + 4 characters, e.g. BU03440123) instead of lat/lon; get_context_summary gives it for a point. Checks constraints and urban form for the whole buurt; information only. Amsterdam's lettered codes (BU0363AD01) are not accepted by the site check yet: give lat/lon of a point in the buurt instead",
+          "description": "CBS neighbourhood code (BU + 4 digits of the municipality + 4 characters, e.g. BU03440123) instead of lat/lon; get_context_summary gives it for a point. The order is then that of this buurt; protected areas and urban form are checked for the whole buurt, as information only",
           "pattern": "^BU\\d{4}[0-9A-Za-z]{4}$",
           "title": "Buurt Code"
         }
@@ -3226,7 +3258,7 @@
               "type": "boolean"
             },
             "contribution": {
-              "description": "weight x value; the contributions add up to final_score",
+              "description": "weight x value; the contributions plus place_adjustment.points add up to final_score, up to rounding",
               "title": "Contribution",
               "type": "number"
             },
@@ -3260,10 +3292,58 @@
           "title": "Contribution",
           "type": "object"
         },
+        "CriterionNeed": {
+          "properties": {
+            "need": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "0-100: the mean of the national percentiles of the indicators in based_on (for trees: 100 minus it), 50 is about the median buurt. An index, not a share of buurten: do not say 'higher than in N% of neighbourhoods'. null: no data, counted as the median",
+              "title": "Need"
+            },
+            "multiplier": {
+              "description": "What was done to the criterion's weight before scaling, 0.67 to 1.5 (the same as need_multiplier in weights)",
+              "title": "Multiplier",
+              "type": "number"
+            },
+            "based_on": {
+              "description": "The indicators used (a high need is a low canopy_pct, a high value of the others)",
+              "items": {
+                "type": "string"
+              },
+              "title": "Based On",
+              "type": "array"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Note"
+            }
+          },
+          "required": [
+            "multiplier",
+            "based_on"
+          ],
+          "title": "CriterionNeed",
+          "type": "object"
+        },
         "CriterionWeight": {
           "properties": {
             "weight": {
-              "description": "Share of final_score, after the goal boost; all weights sum to 1",
+              "description": "Share of final_score, after the goal boost and the place's need; all weights sum to 1",
               "title": "Weight",
               "type": "number"
             },
@@ -3282,12 +3362,24 @@
               "description": "Where the weight comes from",
               "title": "Source",
               "type": "string"
+            },
+            "need_multiplier": {
+              "default": 1.0,
+              "description": "What the place's need did to this weight before scaling: 0.67 to 1.5; 1 = the median or no data. For the goal asked for it can be raised so that the goal keeps its weight (source says so): then it is not the local need, also for drought, which has no need data. Compare weight with weight_without_place for the net effect: with a multiplier above 1 a weight can still fall when other needs here are higher",
+              "title": "Need Multiplier",
+              "type": "number"
+            },
+            "weight_without_place": {
+              "description": "The same weight without the place's need; the goal asked for never weighs less than this",
+              "title": "Weight Without Place",
+              "type": "number"
             }
           },
           "required": [
             "weight",
             "profile_weight",
-            "source"
+            "source",
+            "weight_without_place"
           ],
           "title": "CriterionWeight",
           "type": "object"
@@ -3317,8 +3409,226 @@
           "title": "InsufficientMeasure",
           "type": "object"
         },
+        "PlaceAdjustment": {
+          "description": "Points a measure loses because the surface it must be built on is scarce at the place.",
+          "properties": {
+            "points": {
+              "description": "0 or negative, part of final_score; never a reason to drop a measure",
+              "title": "Points",
+              "type": "number"
+            },
+            "surface": {
+              "description": "The surface the measure has to be built on",
+              "enum": [
+                "paved",
+                "open_ground"
+              ],
+              "title": "Surface",
+              "type": "string"
+            },
+            "share": {
+              "description": "That surface as % of the land in the buurt; for a municipality the mean over its buurten weighted by residents, so around the average resident: not the share of the municipality's land, which is often far higher for open ground",
+              "title": "Share",
+              "type": "number"
+            },
+            "reference": {
+              "description": "The same in the median Dutch buurt; at or above it nothing is deducted",
+              "title": "Reference",
+              "type": "number"
+            },
+            "note": {
+              "title": "Note",
+              "type": "string"
+            }
+          },
+          "required": [
+            "points",
+            "surface",
+            "share",
+            "reference",
+            "note"
+          ],
+          "title": "PlaceAdjustment",
+          "type": "object"
+        },
+        "PlaceIndicator": {
+          "properties": {
+            "indicator": {
+              "title": "Indicator",
+              "type": "string"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "For a municipality: the mean over its buurten, weighted by residents",
+              "title": "Value"
+            },
+            "unit": {
+              "title": "Unit",
+              "type": "string"
+            },
+            "percentile": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "For a buurt: its place among the inhabited Dutch buurten, 0-100. For a municipality: the mean of its buurten's percentiles, weighted by residents, so not the percentile of value. A high percentile is a high value, not always a high need",
+              "title": "Percentile"
+            },
+            "percentile_range": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "For a municipality: the 10th and 90th percentile of its buurten, so how much they differ",
+              "title": "Percentile Range"
+            }
+          },
+          "required": [
+            "indicator",
+            "label",
+            "unit"
+          ],
+          "title": "PlaceIndicator",
+          "type": "object"
+        },
+        "PlaceUsed": {
+          "description": "The place whose facts shaped the order.",
+          "properties": {
+            "level": {
+              "enum": [
+                "buurt",
+                "gemeente"
+              ],
+              "title": "Level",
+              "type": "string"
+            },
+            "area_code": {
+              "title": "Area Code",
+              "type": "string"
+            },
+            "area_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Area Name"
+            },
+            "buurt_count": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "For a municipality: its inhabited buurten",
+              "title": "Buurt Count"
+            },
+            "residents": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Residents"
+            },
+            "need": {
+              "additionalProperties": {
+                "$ref": "#/$defs/CriterionNeed"
+              },
+              "description": "Local need per criterion; drought and cost have no need data",
+              "title": "Need",
+              "type": "object"
+            },
+            "indicators": {
+              "description": "The facts behind the need and the surface deduction",
+              "items": {
+                "$ref": "#/$defs/PlaceIndicator"
+              },
+              "title": "Indicators",
+              "type": "array"
+            },
+            "sources": {
+              "description": "Source and licence of the indicators: cite them when you show the facts",
+              "items": {
+                "type": "string"
+              },
+              "title": "Sources",
+              "type": "array"
+            },
+            "dataset_versions": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Dataset Versions",
+              "type": "array"
+            },
+            "effect": {
+              "description": "What the place changed in the top of the order, compared with the order without it",
+              "title": "Effect",
+              "type": "string"
+            }
+          },
+          "required": [
+            "level",
+            "area_code",
+            "need",
+            "indicators",
+            "sources",
+            "effect"
+          ],
+          "title": "PlaceUsed",
+          "type": "object"
+        },
         "RankContext": {
           "properties": {
+            "place_need": {
+              "default": "no_data",
+              "description": "Whether the place's heat, rain, trees and surface shaped the order (see place); no_data: the order is the policy profile's own, the same for every municipality",
+              "enum": [
+                "used",
+                "partly_used",
+                "no_data"
+              ],
+              "title": "Place Need",
+              "type": "string"
+            },
             "municipality_policy": {
               "const": "not_used",
               "default": "not_used",
@@ -3537,7 +3847,7 @@
               "type": "string"
             },
             "final_score": {
-              "description": "Sum of the contributions, 0-100",
+              "description": "Sum of the contributions plus place_adjustment.points, 0-100",
               "title": "Final Score",
               "type": "number"
             },
@@ -3565,6 +3875,27 @@
               },
               "title": "Contributions",
               "type": "array"
+            },
+            "place_adjustment": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PlaceAdjustment"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "None: the measure needs no particular surface, or its share is not known here"
+            },
+            "rank_without_place": {
+              "description": "The rank in the order without the place's heat, rain, trees and surface: the difference with rank is what the place did",
+              "title": "Rank Without Place",
+              "type": "integer"
+            },
+            "final_score_without_place": {
+              "title": "Final Score Without Place",
+              "type": "number"
             },
             "weakest_criterion": {
               "description": "The criterion that costs this measure the most points (largest weight x (100 - value))",
@@ -3684,6 +4015,8 @@
             "completeness",
             "goal_completeness",
             "contributions",
+            "rank_without_place",
+            "final_score_without_place",
             "weakest_criterion",
             "cost",
             "goal_score",
@@ -3848,7 +4181,7 @@
               "type": "array"
             },
             "used_for": {
-              "default": "information only: shown per measure, never changes a score or the order",
+              "default": "information only: protected areas and urban form are shown per measure and never change a score or the order",
               "title": "Used For",
               "type": "string"
             }
@@ -4036,6 +4369,18 @@
           "description": "Deprecated, will be removed in the next release: the same weights as `weights`, as numbers",
           "title": "Goal Weights",
           "type": "object"
+        },
+        "place": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlaceUsed"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The place whose facts shaped the order, and how; None: no data for it"
         },
         "context_used": {
           "$ref": "#/$defs/RankContext",

@@ -1,7 +1,8 @@
 """rank_measures with a site, checked through a real MCP client against the output schema.
 
 protects: a site where a whitelisted layer applies is answered as permit_or_assessment_needed
-          with the catalogue's rule, and the order stays the same (owner decision 2026-12-10);
+          with the catalogue's rule, and the order is that of the same buurt without the layer
+          (owner decision 2026-12-10);
           the errors migration 071 raises on purpose (P0002 as HTTP 500, 22023 as HTTP 400)
           reach the caller as buurt_not_found / invalid_buurt_code, not as an outage, and
           mistyped codes do not open the Supabase breaker for every caller
@@ -19,6 +20,8 @@ import mcp_fakes
 import pytest
 from conftest import Target, error_body
 
+from mcp_server import server
+
 pytestmark = [pytest.mark.asyncio, pytest.mark.inprocess_only]
 
 _BIOSWALE = "bioswale-street"
@@ -33,8 +36,14 @@ async def _rank(target: Target, args: dict[str, Any]) -> tuple[Any, dict[str, An
     return result, tools["rank_measures"].output_schema
 
 
-async def test_an_applying_layer_names_the_constraint_and_the_catalogue_rule(fakes: Target) -> None:
-    plain, _ = await _rank(fakes, {})
+async def test_an_applying_layer_names_the_constraint_and_the_catalogue_rule(
+    fakes: Target, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The same buurt without the layer, so the same heat, trees and surface.
+    monkeypatch.setattr(mcp_fakes, "LAYER_APPLIES", False)
+    plain, _ = await _rank(fakes, {"buurt_code": mcp_fakes.SITE_BUURT})
+    monkeypatch.setattr(mcp_fakes, "LAYER_APPLIES", True)
+    server.clear_caches()
     sited, schema = await _rank(fakes, {"buurt_code": mcp_fakes.SITE_BUURT})
     assert not sited.is_error, sited.content
     data = sited.structured_content
@@ -54,7 +63,9 @@ async def test_an_applying_layer_names_the_constraint_and_the_catalogue_rule(fak
     # A measure without a rule for the layer still needs the permit or assessment.
     assert measures["extensive-green-roof"]["constraints"][0]["compatibility"] is None
 
-    # Information only: the same order and the same scores as without the site.
+    # Information only: the same order and the same scores as without the protected area.
+    assert {m["feasibility"] for m in plain.structured_content["measures"]} == {"not_evaluated"}
+    assert data["context_used"]["place_need"] == "used" and data["place"]["area_code"] == mcp_fakes.SITE_BUURT
     key = [(m["slug"], m["final_score"]) for m in plain.structured_content["measures"]]
     assert [(m["slug"], m["final_score"]) for m in data["measures"]] == key
 
@@ -78,7 +89,19 @@ async def test_unknown_buurt_codes_are_not_found_and_leave_the_breaker_closed(fa
     assert not after.is_error, after.content
 
 
-async def test_a_lettered_buurt_code_refused_by_the_database_points_to_a_point(fakes: Target) -> None:
+async def test_a_lettered_buurt_code_is_a_valid_code(fakes: Target) -> None:
+    """Amsterdam's codes have letters (BU0363AD01): this one is refused only because the fakes lack it."""
     result, _ = await _rank(fakes, {"buurt_code": "BU0363AD01"})
-    body = error_body(result)
-    assert body["error"] == "invalid_buurt_code" and "lat and lon" in body["fix"]
+    assert error_body(result)["error"] == "buurt_not_found"
+
+
+@pytest.mark.parametrize(("args", "level"), [({}, "gemeente"), ({"buurt_code": "BU05990110"}, "buurt")])
+async def test_the_place_validates_and_every_point_adds_up(fakes: Target, args: dict[str, Any], level: str) -> None:
+    result, schema = await _rank(fakes, args)
+    assert not result.is_error, result.content
+    data = result.structured_content
+    jsonschema.validate(data, schema)
+    assert (data["place"]["level"], data["context_used"]["place_need"]) == (level, "used")
+    for m in data["measures"]:
+        points = (m["place_adjustment"] or {}).get("points", 0)
+        assert sum(c["contribution"] for c in m["contributions"]) + points == pytest.approx(m["final_score"], abs=0.5)
