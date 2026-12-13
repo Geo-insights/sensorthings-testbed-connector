@@ -399,6 +399,28 @@ def _reading_from_label(label: dict[str, Any]) -> SensorReading:
     )
 
 
+# Labels of a reading that are not stored with it. The Datastream and its Thing carry
+# them, no reader of stored observations uses them, and they were a quarter of a row.
+# Still in every payload and dead-letter line: routing a replay needs two of them.
+LABELS_NOT_STORED = frozenset({"unit", "location", "device_eui", "stream_key"})
+
+
+def _stored_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """``payload`` as FROST gets it: its label (``_replay_label``) without ``LABELS_NOT_STORED``.
+
+    A copy; the payload itself may still go to the dead-letter file. TGV rows keep
+    their labels: scripts/cleanup_frost_observations.py tells them by ``location``.
+    A payload without a label is returned as it is.
+    """
+    if settings.frost_store_all_labels:
+        return payload
+    label = _replay_label(payload)
+    if label is None or str(label["sensor_id"]).startswith("tgv-"):
+        return payload
+    field_name = "parameters" if payload.get("parameters") is label else "properties"
+    return {**payload, field_name: {k: v for k, v in label.items() if k not in LABELS_NOT_STORED}}
+
+
 def _payload_datastream_id(payload: dict[str, Any]) -> Any:
     datastream = payload.get("Datastream")
     if isinstance(datastream, dict):
@@ -1938,6 +1960,7 @@ class SensorThingsClient:
         self, endpoint: str, payload: dict[str, Any], datastream_id: str,
         base_url: str | None = None,
     ) -> requests.Response:
+        payload = _stored_payload(payload)
         if base_url:
             stack = self._target_stack_for_url(base_url)
             if stack:
@@ -2169,7 +2192,9 @@ class SensorThingsClient:
                 if not counted:
                     attempted += 1
                 try:
-                    response = requests.post(endpoint, json=payload, headers=headers, timeout=self._request_timeout())
+                    response = requests.post(
+                        endpoint, json=_stored_payload(payload), headers=headers, timeout=self._request_timeout()
+                    )
                 except requests.RequestException as exc:
                     outfile.write(stripped + "\n")
                     kept += 1
@@ -2562,6 +2587,7 @@ class SensorThingsClient:
             components = ["phenomenonTime", "result", "properties"]
 
         def _data_row(payload: dict[str, Any]) -> list[Any]:
+            payload = _stored_payload(payload)
             if is_v2:
                 return [payload.get("phenomenonTime"), payload.get("result"), payload.get("properties") or {}]
             return [

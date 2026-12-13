@@ -1011,6 +1011,7 @@ def _frost_settings(tmp_path: Any) -> SimpleNamespace:
         frost_cb_failure_threshold=3,
         frost_cb_cooldown_seconds=600,
         failed_dlq_max_bytes=50_000_000,
+        frost_store_all_labels=False,
     )
 
 

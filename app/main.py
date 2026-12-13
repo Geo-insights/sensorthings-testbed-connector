@@ -2,7 +2,7 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -335,6 +335,37 @@ def _dedup_readings(
         seen.add(identity)
         new.append(r)
     return new
+
+
+def _first_per_interval(
+    readings: list,
+    last_timestamps: dict[str, datetime],
+    interval_of: Callable[[Any], int],
+) -> list:
+    """The readings to store when a source keeps one per interval (``storage_interval``), in their order.
+
+    Time is cut into fixed windows of ``interval_of(reading)`` seconds. Of each
+    key's readings in a window the earliest is kept, unless the key's high-water
+    mark lies in that window: then its reading is stored already, also after a
+    restart, as the marks are seeded from FROST. The kept readings are measured
+    values with their own timestamps, not means. An interval of 0 keeps all.
+    """
+    kept: list[int] = []
+    first: dict[tuple[str, int, int], int] = {}  # key, interval, window -> index of its earliest reading
+    for index, r in enumerate(readings):
+        interval = interval_of(r)
+        if interval <= 0:
+            kept.append(index)
+            continue
+        key = _reading_key(r)
+        window = int(r.timestamp.timestamp() // interval)
+        mark = last_timestamps.get(key)
+        if mark is not None and window <= int(mark.timestamp() // interval):
+            continue
+        earliest = first.get((key, interval, window))
+        if earliest is None or r.timestamp < readings[earliest].timestamp:
+            first[(key, interval, window)] = index
+    return [readings[index] for index in sorted([*kept, *first.values()])]
 
 
 def _update_timestamps(
@@ -928,6 +959,7 @@ async def _polling_ingest_loop(source):
 
     poll_seconds = source.poll_interval()
     health_name = source.source_name.lower()
+    interval_of = getattr(source, "storage_interval", None)
     override = _stale_seconds_override(health_name)
     logger.info(
         "Polling loop started for %s (every %ds, stall threshold %s)",
@@ -970,6 +1002,7 @@ async def _polling_ingest_loop(source):
                         continue
                     # Register the entity sets discovered since the last push, and
                     # retry those that failed, before pushing their readings.
+                    thinned = 0
                     registered_before = bool(registry.registered)
                     await _register_new_entity_sets(source, registry, _batch_entity_sets(source, readings))
                     if registry.registered and not registered_before and not last_timestamps:
@@ -990,6 +1023,10 @@ async def _polling_ingest_loop(source):
                         new_readings = []
                     else:
                         new_readings = _dedup_readings(readings, last_timestamps)
+                        if interval_of is not None:
+                            unseen = len(new_readings)
+                            new_readings = _first_per_interval(new_readings, last_timestamps, interval_of)
+                            thinned = unseen - len(new_readings)
                         if not new_readings:
                             logger.debug(
                                 "%s: all %d readings already pushed, skipping", source.source_name, len(readings)
@@ -1007,7 +1044,7 @@ async def _polling_ingest_loop(source):
                         health_monitor.record_source_success(health_name)
                         waits.delivery()
                         logger.info(
-                            "%s push: readings=%d new=%d pushed=%s%s",
+                            "%s push: readings=%d new=%d pushed=%s%s%s",
                             source.source_name,
                             len(readings),
                             len(new_readings),
@@ -1015,6 +1052,7 @@ async def _polling_ingest_loop(source):
                             f" without_datastream={len(new_readings) - len(marked)} (their marks stay)"
                             if len(marked) < len(new_readings)
                             else "",
+                            f" not_stored={thinned} (one per storage interval)" if thinned else "",
                         )
             if _registers_per_batch(source):
                 # The batches registered the sets of their readings; now the

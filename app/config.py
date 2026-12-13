@@ -428,6 +428,15 @@ class Settings:
     sensor_community_enabled: bool = os.getenv("SENSOR_COMMUNITY_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
     sensor_community_api_url: str = os.getenv("SENSOR_COMMUNITY_API_URL", "https://data.sensor.community/airrohr/v1/filter/country=NL").strip()
     sensor_community_poll_seconds: int = int(os.getenv("SENSOR_COMMUNITY_POLL_SECONDS", "300"))
+    # Store one reading per sensor and property in every window of this many seconds,
+    # the first; 0 stores all. Its 6,000+ datastreams report every 2.5 minutes, which was
+    # 95% of all rows and filled FROST's disk on 2026-12-12. The platform expects a value
+    # every 5 minutes, so do not go above 300 without changing it there. Noise is exempt.
+    sensor_community_min_interval_seconds: int = max(0, int(os.getenv("SENSOR_COMMUNITY_MIN_INTERVAL_SECONDS", "300")))
+    # Location ids stored at their full rate, comma-separated: stations linked to a project.
+    sensor_community_full_rate_locations: frozenset[str] = frozenset(
+        part.strip() for part in os.getenv("SENSOR_COMMUNITY_FULL_RATE_LOCATIONS", "").split(",") if part.strip()
+    )
     # Owner sensor type per (location, property) (#39); on the persistent volume, kept across restarts.
     sensor_community_owners_path: str = os.getenv("SENSOR_COMMUNITY_OWNERS_PATH", "data/sc_sensor_owners.json").strip()
     # --- Samen Meten RIVM STA federation (#13) ---
@@ -522,6 +531,8 @@ class Settings:
     # observation uniqueness (i.e. don't return 409). The hot streaming path stays
     # probe-free; this only runs on the rare replay path.
     frost_replay_dedup_probe: bool = os.getenv("FROST_REPLAY_DEDUP_PROBE", "true").lower() in {"1", "true", "yes", "on"}
+    # Store every label with every observation again (sensorthings_client.LABELS_NOT_STORED).
+    frost_store_all_labels: bool = os.getenv("FROST_STORE_ALL_LABELS", "false").lower() in {"1", "true", "yes", "on"}
     # Safety bounds for the DLQ file.
     failed_dlq_max_bytes: int = int(os.getenv("FAILED_DLQ_MAX_BYTES", str(50 * 1024 * 1024)))  # 50 MB
     failed_dlq_max_age_hours: int = int(os.getenv("FAILED_DLQ_MAX_AGE_HOURS", "48"))

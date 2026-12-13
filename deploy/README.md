@@ -59,5 +59,25 @@ index `OBS_DS_PHENTIME` that the connector's restart seeding and the platform's 
 rely on: after FROST's database is rebuilt, restored or upgraded, check it and build it with
 [`frost/`](frost/README.md).
 
+FROST's web server never deletes its request logs (about 0.4 GB a day; they filled the disk
+on 2026-12-12). [`frost/frost-log-cleanup`](frost/frost-log-cleanup) deletes those older than
+7 days, daily. To install it again after a rebuild, as root on that server:
+
+```bash
+install -m 755 frost-log-cleanup /usr/local/sbin/frost-log-cleanup
+printf '%s\n' 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+  '15 2 * * * root /usr/local/sbin/frost-log-cleanup' > /etc/cron.d/frost-log-cleanup
+```
+
+## Calling the connector's write routes
+
+Caddy refuses every request to `connector.geo-insights.nl` that is not a read, because the
+connector has no login. Call a write route on the server itself:
+
+```bash
+docker exec geo-insights-connector-1 python -c \
+  "import requests; print(requests.post('http://127.0.0.1:8010/connector/<route>').text)"
+```
+
 # webhook test 2026-10-07T19:47:54Z
 # webhook test 2
