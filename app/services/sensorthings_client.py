@@ -400,7 +400,8 @@ def _reading_from_label(label: dict[str, Any]) -> SensorReading:
 
 
 # Labels of a reading that are not stored with it. The Datastream and its Thing carry
-# them, no reader of stored observations uses them, and they were a quarter of a row.
+# them (device_eui is set by TGV and the bridge only), no reader of stored observations
+# uses them, and they were a quarter of a row.
 # Still in every payload and dead-letter line: routing a replay needs two of them.
 LABELS_NOT_STORED = frozenset({"unit", "location", "device_eui", "stream_key"})
 

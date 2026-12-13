@@ -62,6 +62,8 @@ def test_a_window_that_has_a_stored_reading_gets_no_second_one():
 
     assert _offsets(main._first_per_interval([_r(299), _r(150)], marks, _every(300))) == []
     assert _offsets(main._first_per_interval([_r(301), _r(299)], marks, _every(300))) == [301]
+    marks = {"sensor_community-5::pm10": T0 + timedelta(seconds=310)}
+    assert _offsets(main._first_per_interval([_r(10)], marks, _every(300))) == []
 
 
 def test_sensors_and_properties_have_windows_of_their_own():
@@ -118,6 +120,13 @@ def test_noise_and_linked_stations_are_stored_in_full(source):
         assert source.storage_interval(_r(0, prop=prop)) == 0
 
 
+@pytest.mark.parametrize("seconds", [0, 600])
+def test_the_interval_is_the_configured_one(source, monkeypatch, seconds):
+    monkeypatch.setattr(sc_module.settings, "sensor_community_min_interval_seconds", seconds)
+
+    assert source.storage_interval(_r(0)) == seconds
+
+
 def test_the_noise_properties_are_the_canonical_ones():
     assert {m.value for m in CanonicalDatastream if m.value.startswith("noise_l")} == sc_module.NOISE_PROPERTIES
 
@@ -157,7 +166,7 @@ class _ScriptedSource:
         return []
 
     def storage_interval(self, reading: SensorReading) -> int:
-        return 300
+        return 0 if reading.observed_property == "noise_laeq" else 300
 
     async def fetch_readings(self) -> list[SensorReading]:
         if not self._cycles:
@@ -188,6 +197,20 @@ def test_the_loop_pushes_one_reading_per_window(monkeypatch):
     cycles = [[_r(280), _r(130), _r(5)], [_r(430), _r(280)], [_r(590), _r(430)], [_r(740), _r(590)]]
 
     assert _run_loop(monkeypatch, cycles) == [[5], [430], [740]]
+
+
+def test_readings_stored_in_full_are_still_pushed_once(monkeypatch):
+    """Two polls overlap; a reading without an interval has only the duplicate check to stop it."""
+    cycles = [[_r(130, prop="noise_laeq"), _r(5, prop="noise_laeq")], [_r(280, prop="noise_laeq"), _r(130, prop="noise_laeq")]]
+
+    assert _run_loop(monkeypatch, cycles) == [[130, 5], [280]]
+
+
+def test_the_log_tells_how_many_readings_were_not_stored(monkeypatch, caplog):
+    with caplog.at_level("INFO", logger=main.logger.name):
+        _run_loop(monkeypatch, [[_r(280), _r(130), _r(5)]])
+
+    assert "new=1 pushed=1 not_stored=2" in caplog.text
 
 
 def test_a_reading_that_found_no_datastream_leaves_its_window_open(monkeypatch):

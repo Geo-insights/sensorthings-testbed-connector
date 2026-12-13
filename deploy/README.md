@@ -59,8 +59,8 @@ index `OBS_DS_PHENTIME` that the connector's restart seeding and the platform's 
 rely on: after FROST's database is rebuilt, restored or upgraded, check it and build it with
 [`frost/`](frost/README.md).
 
-FROST's web server never deletes its request logs (about 0.4 GB a day; they filled the disk
-on 2026-12-12). [`frost/frost-log-cleanup`](frost/frost-log-cleanup) deletes those older than
+FROST's web server never deletes its request logs (about 0.4 GB a day; with the growing
+database they filled the disk on 2026-12-12, so this alone does not keep it free). [`frost/frost-log-cleanup`](frost/frost-log-cleanup) deletes those older than
 7 days, daily. To install it again after a rebuild, as root on that server:
 
 ```bash
