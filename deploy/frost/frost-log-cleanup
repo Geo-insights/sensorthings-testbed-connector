@@ -1,0 +1,10 @@
+#!/bin/sh
+# Deletes the FROST container's request logs (Tomcat localhost_access_log.*) older than 7 days.
+# Tomcat never deletes them; with the database they filled the disk on 2026-12-12. ~0.4 GB a day.
+# Daily from /etc/cron.d/frost-log-cleanup; result: journalctl -t frost-log-cleanup
+out=$(docker exec frost-frost-server-1 find /usr/local/tomcat/logs -maxdepth 1 -type f \
+  -name "localhost_access_log.20*.txt" -mtime +6 -print -delete 2>&1)
+rc=$?
+logger -t frost-log-cleanup "exit $rc, deleted $(printf "%s" "$out" | grep -c localhost_access_log), disk $(df --output=pcent / | tail -1 | tr -d " ")"
+[ $rc -eq 0 ] || logger -t frost-log-cleanup -p user.err "$out"
+exit $rc

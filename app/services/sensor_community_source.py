@@ -33,6 +33,9 @@ logger = logging.getLogger("connector.sensor_community")
 
 OWNERS_FILE_VERSION = 1
 
+# Stored at their full rate: a thinned minimum or maximum would miss the peaks it is for.
+NOISE_PROPERTIES = frozenset({"noise_laeq", "noise_lamin", "noise_lamax"})
+
 # location id → {canonical observed property → owner sensor type}
 Owners = dict[str, dict[str, str]]
 
@@ -150,6 +153,14 @@ class SensorCommunityPollingSource(RestPollingSource):
 
     def poll_interval(self) -> int:
         return max(10, settings.sensor_community_poll_seconds)
+
+    def storage_interval(self, reading: SensorReading) -> int:
+        """The configured interval, except for noise and for stations linked to a project (all readings)."""
+        if reading.observed_property in NOISE_PROPERTIES:
+            return 0
+        if reading.location in settings.sensor_community_full_rate_locations:
+            return 0
+        return settings.sensor_community_min_interval_seconds
 
     def entity_sets(self) -> list[dict[str, Any]]:
         """Return entity sets for all discovered Sensor.Community locations.

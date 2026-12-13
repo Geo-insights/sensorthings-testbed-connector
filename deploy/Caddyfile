@@ -1,4 +1,9 @@
 connector.geo-insights.nl {
+	# The connector has no login. From outside it is read-only: its write routes
+	# (ingest, dlq-clear, kafka-skip-to-latest, ...) answer 403. On the server they
+	# stay usable: docker exec geo-insights-connector-1 ...
+	@write not method GET HEAD OPTIONS
+	respond @write 403
 	reverse_proxy connector:8010
 }
 

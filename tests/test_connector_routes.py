@@ -1,3 +1,6 @@
+from types import SimpleNamespace
+
+import requests
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -119,3 +122,23 @@ def test_monitoring_mqtt_push_route_returns_result(monkeypatch):
 
     assert response.status_code == 200
     assert response.json() == {"mode": "live", "published": 1}
+
+
+def test_ohnics_diag_reads_only(monkeypatch):
+    """It deleted an observation of a duplicate datastream; every GET route is open from outside."""
+    calls = []
+
+    def answer(method, url, **kwargs):
+        calls.append(method)
+        rows = [{"@iot.id": i, "name": "GEO_Ohnics A - t"} for i in (1, 2)]
+        return SimpleNamespace(status_code=200, text="", raise_for_status=lambda: None, json=lambda: {"value": rows})
+
+    monkeypatch.setattr(requests.Session, "request", lambda self, method, url, **kw: answer(method.upper(), url, **kw))
+    monkeypatch.setattr("app.main._seed_timestamps_from_frost", lambda *args: {})
+    monkeypatch.setattr("app.routes.connector.client._http", SimpleNamespace(primary_base_url="http://frost.invalid/v1.1"))
+    monkeypatch.setattr("app.routes.connector.client._headers", lambda: {})
+
+    body = client.get("/connector/ohnics-diag").json()
+
+    assert body["duplicate_ds_ids_to_remove"] == [2]
+    assert calls == ["GET"]

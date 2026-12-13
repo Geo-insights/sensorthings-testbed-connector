@@ -116,7 +116,7 @@ After startup, open:
 | --- | --- |
 | GET /connector/sensors/{sensor_id} | Get sensor config, properties, and FROST registration ID |
 | POST /connector/sensors/{sensor_id}/image | Upload an installation photo for a sensor |
-| GET /connector/ohnics-diag | Diagnostic: count Ohnics datastreams, check duplicates, test DELETE |
+| GET /connector/ohnics-diag | Diagnostic: count Ohnics datastreams, check duplicates |
 
 ## Configuration
 
@@ -242,6 +242,9 @@ For the WBD-RD FROST environment, use `SENSORTHINGS_AUTH_USERNAME` and `SENSORTH
 | `FAILED_REPLAY_INTERVAL_SECONDS` | DLQ replay interval, default `900` |
 | `FAILED_REPLAY_MAX_LINES` | Max observations per replay cycle, default `500` |
 | `FROST_REPLAY_DEDUP_PROBE` | Probe for an existing `(Datastream, phenomenonTime)` before re-posting a dead-letter entry, so replay can't duplicate on servers that don't enforce observation uniqueness, default `true` |
+| `FROST_STORE_ALL_LABELS` | Store `unit`, `location`, `device_eui` and `stream_key` in every observation's `parameters` again, default `false`: unit, location and stream key are on the Datastream and its Thing, and only TGV and bridge readings have a `device_eui` (TGV readings keep all four) |
+| `SENSOR_COMMUNITY_MIN_INTERVAL_SECONDS` | Store only the first Sensor.Community reading per sensor and property in every window of this many seconds, default `300`; `0` stores all. Noise is always stored in full |
+| `SENSOR_COMMUNITY_FULL_RATE_LOCATIONS` | Comma-separated Sensor.Community location ids stored in full, default empty. Add a station here when it is linked to a project: at one reading per window its completeness can read below 100% |
 
 ### Observation delivery semantics
 

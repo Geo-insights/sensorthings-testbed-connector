@@ -42,3 +42,7 @@ class PollingSource(ABC):
     def poll_interval(self) -> int:
         """Seconds between poll cycles (minimum 10)."""
         ...
+
+    def storage_interval(self, reading: SensorReading) -> int:
+        """Seconds within which only the first reading of ``reading``'s sensor and property is stored; 0 stores all."""
+        return 0
