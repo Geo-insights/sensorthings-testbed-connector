@@ -2,14 +2,15 @@
 
 Unlike the contract fakes (two measures, one municipality), these serve the production
 catalogue as it was on 2026-12-11 (catalog_snapshot.json, after the measure_miner#37
-recompute; the policy rows after #36's clean-up, with its issuer_level column) and seed
+recompute; the policy rows after #36's clean-up, with its issuer_level column; the grass-paver
+performance rows as corrected on 2026-12-13, its heat score still the snapshot's 27) and seed
 the bad shapes still on production, so the offline eval meets the same problems the live
 one does:
 
 - measure costs in four unit bases, several capex rows for one measure, no per-m2 price
   for trees (and the owner's tree prices in geometry_template.unit_prices);
 - duplicate performance rows (street-tree cooling 1.7 and 2.0, rain-garden retention 20
-  and 150) and a grass-paver cooling of 3.9 C;
+  and 150);
 - policy rows: an Utrecht subsidy condition linked to seven measures and a provincial
   (prb-) one linked to six;
 - sensors near Amsterdam Centraal at -142.51 C, 656.83 hPa, PM2.5 226.7 and 5 dB(A), a
@@ -144,7 +145,6 @@ CONSTRAINTS = [
 # Where the rows below come from: (region in conditions, evidence country, title, created day,
 # mined by the LLM extraction, whose citations do not hold).
 _MVP = (None, "NL", "Original UrbanAdapt MVP catalog estimates", "2026-02-27", False)
-_PHILA = ("US", "Philadelphia, USA", "4.2 Porous Surfaces \u2013 Development Services", "2026-09-17", True)
 _NPDES = ("US", "United States", "NPDES: Stormwater Best Management Practice, Bioretention", "2026-09-17", True)
 _GMB_TREES = ("NL", "NL", "gmb-2024-50428", "2026-11-05", True)
 _GMB_GARDEN = (None, "NL", "gmb-2024-385828", "2026-11-11", True)
@@ -154,10 +154,9 @@ _Source = tuple[str | None, str | None, str | None, str, bool]
 # measure_performance rows as on production (parameter, typical, min, max, confidence, source).
 PERFORMANCE: dict[str, list[tuple[str, float, float | None, float | None, str, _Source]]] = {
     "grass-paver-grid": [
-        ("cooling_effect_deg_c", 3.9, None, None, "medium", _PHILA),
+        ("cooling_effect_deg_c", 0.6, None, None, "literature_coefficient", _COEFFICIENT),
         ("infiltration_rate_mm_hr", 32.5, None, None, "literature_coefficient", _COEFFICIENT),
         ("retention_capacity_mm", 15.0, None, None, "literature_coefficient", _COEFFICIENT),
-        ("typical_lifespan_years", 3, None, None, "medium", _PHILA),
     ],
     "rain-garden": [
         ("cooling_effect_deg_c", 1.7, None, None, "literature_coefficient", _COEFFICIENT),

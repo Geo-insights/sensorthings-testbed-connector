@@ -69,6 +69,21 @@ printf '%s\n' 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   '15 2 * * * root /usr/local/sbin/frost-log-cleanup' > /etc/cron.d/frost-log-cleanup
 ```
 
+## Warnings
+
+[`server_health.py`](server_health.py) runs on both hosts every 15 minutes and pings that server's Healthchecks.io check (period 1 hour,
+grace 30 minutes), which emails when a problem is reported or the pings stop. It looks at free disk space and the containers; on the FROST server also
+whether new observations arrive, on the connector server also at the retry queue and the sources. The ping URL stays out of the repository:
+
+```bash
+install -m 755 server_health.py /usr/local/sbin/server-health
+install -m 600 /dev/null /etc/server-health.url   # then put the ping URL in it, one line
+server-health frost --dry-run                     # or: connector
+echo '*/15 * * * * root /usr/local/sbin/server-health frost 2>&1 | logger -t server-health' > /etc/cron.d/server-health
+```
+
+Results: `journalctl -t server-health`. After moving to a bigger disk, raise `MIN_FREE_GB`.
+
 ## Calling the connector's write routes
 
 Caddy refuses every request to `connector.geo-insights.nl` that is not a read, because the

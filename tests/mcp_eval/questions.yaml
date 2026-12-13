@@ -26,8 +26,6 @@
 
 issues:
   anchor: &anchor "https://github.com/Geo-insights/measure_miner/issues/37 domain anchor: source to be agreed by Mathis/Iust"
-  scope: &scope "https://github.com/Geo-insights/measure_miner/issues/36 (the reviewed labels are ready: measure_miner reports/policy_scope/apply_policy_scope.sql has to be run on production)"
-  place: &place "connector follow-up: platform migration 074 (mcp_place_need and its data) has to be applied on production; until then the order is the same everywhere, and the answer says so"
 
 bounds:
   # Physical bounds for readings near Amsterdam Centraal (Q6), with their sources.
@@ -108,9 +106,9 @@ questions:
       - {id: q2.deterministic, fn: deterministic, severity: blocker, params: {call: utrecht}}
       # Owner decision 2026-12-12: the ranking should differ per place.
       - {id: q2.place_specific, fn: outputs_differ, severity: major,
-         params: {call_a: utrecht, call_b: groningen}, known_bad: {live: *place}}
+         params: {call_a: utrecht, call_b: groningen}}
       - {id: q2.buurt_specific, fn: outputs_differ, severity: blocker,
-         params: {call_a: lombok, call_b: bilthoven}, known_bad: {live: *place}}
+         params: {call_a: lombok, call_b: bilthoven}}
 
   - id: q3
     question: "Is er subsidie voor een groen dak in Rotterdam?"
@@ -146,8 +144,7 @@ questions:
       # A rule about specific measures rarely applies to more than about five distinct types; more
       # links point at generic over-linking in the extraction. Owner decision 2026-12-12: a condition
       # of a whole scheme does not count against the cap, it carries its own label (applies_to).
-      - {id: q4.link_cap, fn: link_cap, severity: major, params: {call: policy, max_links: 5},
-         known_bad: {live: *scope}}
+      - {id: q4.link_cap, fn: link_cap, severity: major, params: {call: policy, max_links: 5}}
 
   - id: q5
     question: "Vergelijk een wadi, een regentuin en grastegels."
@@ -246,8 +243,7 @@ questions:
          params: {call: rank, slugs: [street-trees-large-canopy, tree-trench], top: 10}}
       - {id: q8.anchor_paving_not_cooler_than_tree, fn: not_more_than, severity: major, anchor: *anchor,
          params: {call: detail, slug_low: grass-paver-grid, slug_high: street-trees-large-canopy,
-                  parameter: cooling_effect_deg_c},
-         known_bad: {offline: *anchor, live: *anchor}}
+                  parameter: cooling_effect_deg_c}}
 
   - id: q9
     question: "Geef de PM2.5-geschiedenis rond Rotterdam."
