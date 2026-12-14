@@ -332,7 +332,7 @@
   {
     "name": "get_context_summary",
     "title": "Get Environmental Context for Location",
-    "description": "Get the neighbourhood context of a point in the Netherlands.\n\n    Returns the neighbourhood (buurt) and municipality, population density, access to\n    green space, health indicators and livability scores. Useful before recommending\n    BGI measures for a place. Points at sea or abroad return outside_coverage.\n    ",
+    "description": "Get the neighbourhood context of a point in the Netherlands.\n\n    Returns the neighbourhood (buurt), wijk and municipality for any point on land, with\n    population density (about 95% of buurten), WOZ value (88%) and average income (81%).\n    Useful before recommending BGI measures for a place. Points at sea or abroad return\n    outside_coverage.\n\n    Not delivered yet, so null almost everywhere: dist_green_km, dist_park_km and\n    dist_water_km have no source at all. good_health_pct, overweight_pct and\n    leefbaarometer_fysiek are filled for 16 of 14,574 buurten, and the two health figures\n    there are the municipality's own figure repeated for each of its buurten, not a\n    measurement of that buurt: never report them as a neighbourhood fact.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
