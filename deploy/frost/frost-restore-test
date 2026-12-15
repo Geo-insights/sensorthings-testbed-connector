@@ -1,0 +1,150 @@
+#!/bin/bash
+# Prove that the newest frost-backup meta dump can actually be restored, by restoring it into a
+# throwaway PostgreSQL and counting what came back. A backup nobody has restored is a guess.
+#
+# Install on server 1 (168.119.181.157), beside frost-backup:
+#   install -m 755 frost-restore-test /usr/local/sbin/frost-restore-test
+#   docker pull postgis/postgis:16-3.4-alpine   # once; the test container has no network
+#   printf '%s\n' '# Restore test for frost-backup meta dumps' \
+#     'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+#     '10 4 * * 1 root /usr/local/sbin/frost-restore-test 2>&1 | logger -t frost-restore-test-cron' \
+#     > /etc/cron.d/frost-restore-test
+#
+# Weekly, not monthly: meta dumps rotate every 14 days, so a monthly test would only ever see
+# dumps that are deleted before the next run, and no dump on disk would ever have been verified.
+#
+# Only the meta dump is tested. Restoring the 2.7 GB full dump needs about 52 GB that neither
+# host has; meta carries the entity graph, which is the part a rebuild actually needs.
+#
+# Safety: the restore happens inside a container started with --network none, so it has no route
+# to any production database -- including the FROST Postgres that server 1 tunnels to on
+# 172.18.0.1:15432. It talks only to the PostgreSQL it starts itself, on its own loopback.
+#
+# Results: journalctl -t frost-restore-test
+set -uo pipefail
+umask 077
+
+DEST=/var/backups/frost
+# The same image the FROST database runs. A plain postgres image has no PostGIS, and the
+# SensorThings schema has geometry columns, so pg_restore --exit-on-error would abort on
+# CREATE EXTENSION postgis and every run would fail for a reason that is not the backup's fault.
+IMAGE=postgis/postgis:16-3.4-alpine
+CNAME=frost-restore-test-run
+TESTDB=restorecheck
+# Fail if the newest meta dump is older than this: the point is "is there a current, restorable
+# backup", not merely "can the newest file here be read".
+MAX_AGE_HOURS=48
+# Tables that must come back with rows. DATASTREAMS matters most: its @iot.id values are what
+# the connector caches and the platform sensor links refer to.
+MUST_HAVE='DATASTREAMS THINGS SENSORS OBS_PROPERTIES LOCATIONS'
+
+work=$(mktemp -d) || { echo "frost-restore-test: FAIL mktemp -d" >&2; exit 1; }
+log() { logger -t frost-restore-test "$*"; echo "frost-restore-test: $*"; }
+# Split deliberately: the pre-flight below removes a stale container WITHOUT touching $work.
+# Folding both into one function meant the bare call deleted the scratch directory while the
+# script still needed it, so every later 2>"$work/..." redirection failed and no restore ran.
+rm_container() { docker rm -f "$CNAME" >/dev/null 2>&1 || true; }
+cleanup() { rm_container; rm -rf "$work"; }
+trap cleanup EXIT
+
+psql_t() { docker exec "$CNAME" psql -U postgres -d "$TESTDB" -X -tAc "$1" 2>/dev/null; }
+
+dump=$(ls -1t "$DEST"/frost-meta-*.dump 2>/dev/null | head -1)
+[ -n "$dump" ] || { log "FAIL no meta dump in $DEST"; exit 1; }
+
+mtime=$(stat -c %Y "$dump" 2>/dev/null)
+case "$mtime" in
+  ''|*[!0-9]*) log "FAIL cannot stat $dump"; exit 1 ;;
+esac
+age_h=$(( ( $(date +%s) - mtime ) / 3600 ))
+if [ "$age_h" -gt "$MAX_AGE_HOURS" ]; then
+  log "FAIL newest meta dump is ${age_h}h old (limit ${MAX_AGE_HOURS}h): frost-backup is not running"
+  exit 1
+fi
+
+# --network none stops the CONTAINER from reaching anything, but the daemon still pulls, so a
+# missing image would only surface as an unhelpful "could not start". Check for it explicitly.
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  log "FAIL image $IMAGE is not present; run: docker pull $IMAGE"
+  exit 1
+fi
+
+rm_container
+if ! docker run -d --rm --name "$CNAME" --network none \
+     -e POSTGRES_PASSWORD=restorecheck -e POSTGRES_USER=postgres \
+     "$IMAGE" >/dev/null 2>"$work/run.err"; then
+  log "FAIL could not start $IMAGE: $(tr '\n' ' ' < "$work/run.err" | tail -c 300)"
+  exit 1
+fi
+
+# Probe over TCP, not the unix socket. During initdb the official image runs a TEMPORARY server
+# that listens on the socket only, and pg_isready answers there even before "$TESTDB" exists --
+# so a socket probe can pass, the work below can run against that temporary server, and the
+# entrypoint then shuts it down mid-restore. Loopback TCP exists even with --network none and is
+# not listening until the real server is up.
+ready=0
+for _ in $(seq 1 90); do
+  if docker exec "$CNAME" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1; then ready=1; break; fi
+  sleep 1
+done
+[ "$ready" = 1 ] || { log "FAIL throwaway PostgreSQL did not accept TCP connections within 90s"; exit 1; }
+
+# From template0, so the database does NOT already contain postgis, topology and the tiger
+# geocoder that this image installs into its own default database. The dump creates those itself;
+# restoring it on top of them fails with 'schema "tiger" already exists'.
+if ! docker exec "$CNAME" psql -U postgres -d postgres -X -q \
+     -c "create database $TESTDB template template0" 2>"$work/createdb.err"; then
+  log "FAIL could not create $TESTDB: $(tr '\n' ' ' < "$work/createdb.err" | tail -c 300)"
+  exit 1
+fi
+
+# The dump owns objects as role "sensorthings" and carries ACLs for geo_insights_api_ro. Create
+# the roles rather than restoring with --no-owner, so ownership and the grants are exercised too:
+# a dump that cannot reproduce its own ACLs is a dump that restores wrong. These roles are created
+# inside the throwaway container, which has no route to any real database.
+if ! docker exec "$CNAME" psql -U postgres -d "$TESTDB" -X -q \
+     -c "create role sensorthings login superuser" \
+     -c "create role geo_insights_api_ro login" 2>"$work/role.err"; then
+  log "FAIL could not create the dump's roles: $(tr '\n' ' ' < "$work/role.err" | tail -c 300)"
+  exit 1
+fi
+
+if ! docker exec -i "$CNAME" pg_restore -U postgres -d "$TESTDB" --no-password --exit-on-error \
+     < "$dump" 2>"$work/restore.err"; then
+  # Strip CONTEXT: a COPY failure quotes the offending row, and the USERS table holds FROST's
+  # passwords in plain text -- syslog is outside the 600/700 regime the dumps are kept under.
+  log "FAIL pg_restore: $(sed 's/CONTEXT:.*//' "$work/restore.err" | tr '\n' ' ' | tail -c 400)"
+  exit 1
+fi
+
+fail=0
+counts=""
+for t in $MUST_HAVE; do
+  n=$(psql_t "select count(*) from \"$t\";")
+  case "$n" in
+    ''|*[!0-9]*) log "FAIL $t did not restore (no count)"; fail=1 ;;
+    0)           log "FAIL $t restored with 0 rows"; fail=1 ;;
+    *)           counts="$counts $t=$n" ;;
+  esac
+done
+
+# OBSERVATIONS must exist as a table but hold no rows: meta excludes its data on purpose. A
+# non-empty one means frost-backup stopped excluding it, so every nightly dump is now 2.7 GB and
+# 14 of them would fill server 1's disk. That is a failure, not a warning.
+obs=$(psql_t 'select count(*) from "OBSERVATIONS";')
+case "$obs" in
+  '') log "FAIL OBSERVATIONS table missing from the dump"; fail=1 ;;
+  0)  ;;
+  *)  log "FAIL OBSERVATIONS holds $obs rows; meta must exclude its data"; fail=1 ;;
+esac
+
+# The grant the platform API depends on must survive a restore.
+acl=$(psql_t "select has_table_privilege('geo_insights_api_ro','\"OBSERVATIONS\"','select');")
+[ "$acl" = t ] || log "WARN geo_insights_api_ro lost its SELECT on OBSERVATIONS in the restore (got '${acl:-none}')"
+
+if [ "$fail" = 0 ]; then
+  log "ok restored $(basename "$dump") (${age_h}h old):$counts"
+else
+  log "FAIL restore test of $(basename "$dump") (${age_h}h old)"
+  exit 1
+fi

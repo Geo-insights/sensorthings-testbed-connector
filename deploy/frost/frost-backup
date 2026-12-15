@@ -4,21 +4,24 @@
 #
 # Install on server 1 (168.119.181.157), never on the FROST host:
 #   install -m 755 frost-backup /usr/local/sbin/frost-backup
-#   printf '%s\n' 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
-#     '20 3 * * * root /usr/local/sbin/frost-backup meta' \
-#     '40 3 * * 0 root /usr/local/sbin/frost-backup full' > /etc/cron.d/frost-backup
+#   printf '%s\n' '# FROST database backup, pulled from 49.12.222.122' \
+#     'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+#     '20 3 * * * root /usr/local/sbin/frost-backup meta 2>&1 | logger -t frost-backup-cron' \
+#     '40 3 * * 0 root /usr/local/sbin/frost-backup full 2>&1 | logger -t frost-backup-cron' \
+#     > /etc/cron.d/frost-backup
 #
 # meta (nightly, ~2 MB): schema plus every table except OBSERVATIONS. This is the
 #   irreplaceable part -- the entity graph whose @iot.id values the connector's caches and
 #   the platform's sensor links refer to. Rebuilding it by hand would mean re-registering
 #   every datastream and re-linking every sensor.
-# full (weekly, ~2.5 GB): the above plus 100 M observations.
+# full (weekly, ~2.7 GB): the above plus 100 M observations.
 #
-# Results: journalctl -t frost-backup
+# Results: journalctl -t frost-backup. NOTE: a failure is logged but does NOT yet e-mail
+# anyone; the staleness check that closes that gap lives in server_health.py.
 set -uo pipefail
-# The dump contains the USERS table, and FROST stores its passwords in plain text, so
-# every file this writes is a credential file: 600, in a 700 directory, and it must stay
-# that way wherever a copy is sent.
+# The dump contains the USERS table, and FROST stores its passwords in plain text, so every
+# file this writes is a credential file: 600, in a 700 directory, and it must stay that way
+# wherever a copy is sent.
 umask 077
 
 REMOTE=root@49.12.222.122
@@ -26,65 +29,126 @@ KEY=/root/.ssh/id_hetzner
 CONTAINER=frost-frost-db-1
 DB=sensorthings
 DEST=/var/backups/frost
+LOCK=/var/lock/frost-backup.lock
 KEEP_FULL=2
 KEEP_META=14
 # Refuse to start unless this much stays free on THIS host after the dump. Server 1 also runs
-# the connector, monitoring and platform staging, which needs room to build images.
-MIN_FREE_GB=6
+# the connector, monitoring and platform staging, which needs room to load images. The figure
+# matches MIN_FREE_GB["connector"] in server_health.py, so the backup preserves exactly the floor
+# this host already declares for itself rather than a second, stricter number nobody is told
+# about. (At 6 the Sunday run would have refused itself once the 627 MB PostGIS image landed.)
+MIN_FREE_GB=4
+# Hard ceiling on one dump. A pg_dump blocked on a lock keeps the ssh channel alive forever;
+# ServerAliveInterval only notices a dead peer, not a live one that never answers.
+MAX_SECONDS=3600
+# Used only to read a dump's table of contents before accepting it. Pinned to the image the FROST
+# database itself runs, so a dump written by a newer server is refused rather than silently passed.
+VERIFY_IMAGE=postgis/postgis:16-3.4-alpine
 
 mode="${1:-meta}"
 case "$mode" in meta|full) ;; *) echo "usage: $0 [meta|full]" >&2; exit 2 ;; esac
 
 log() { logger -t frost-backup "$*"; echo "frost-backup: $*"; }
-free_gb() { df -BG --output=avail "$DEST" | tail -1 | tr -dc '0-9'; }
+free_bytes() { df -B1 --output=avail "$DEST" 2>/dev/null | tail -1 | tr -dc '0-9'; }
 
 mkdir -p "$DEST" || { log "FAIL cannot create $DEST"; exit 1; }
-chmod 700 "$DEST"
+chmod 700 "$DEST" || { log "FAIL cannot chmod 700 $DEST"; exit 1; }
 
-# Prune before writing, not after: with a 2.5 GB dump and a 38 GB disk the peak matters more
-# than holding one extra copy.
-ls -1t "$DEST"/frost-full-*.dump 2>/dev/null | tail -n +"$KEEP_FULL"       | xargs -r rm -f
-ls -1t "$DEST"/frost-meta-*.dump 2>/dev/null | tail -n +$((KEEP_META + 1)) | xargs -r rm -f
+# One run at a time. Two overlapping runs would both prune, and the 7-minute full dump makes
+# the overlap window real.
+exec 9>"$LOCK" || { log "FAIL cannot open $LOCK"; exit 1; }
+flock -n 9 || { log "SKIP another frost-backup run holds the lock"; exit 0; }
 
-need=1
-[ "$mode" = full ] && need=3           # measured 2.7 GB on 2026-12-15 (100 M rows), rounded up
-avail=$(free_gb)
-if [ "$avail" -lt $((MIN_FREE_GB + need)) ]; then
-  log "FAIL refusing $mode: ${avail}G free, need $((MIN_FREE_GB + need))G (MIN_FREE_GB=$MIN_FREE_GB + ${need}G dump)"
+# Prune before writing, not after: with a 2.7 GB dump and a 38 GB disk the peak matters more
+# than holding one extra copy. Both lines keep exactly KEEP_* files once the new dump below
+# has landed. Partial dumps are named *.part and corrupt ones *.bad, so neither matches these
+# globs and neither can displace a good backup.
+# A mis-set constant must not be able to empty the directory: tail -n +1 (and +0) prints
+# every line, so KEEP_* below 2 would delete every dump before the new one is written.
+[ "$KEEP_FULL" -ge 2 ] && [ "$KEEP_META" -ge 2 ] || { log "FAIL bad retention (KEEP_FULL=$KEEP_FULL KEEP_META=$KEEP_META)"; exit 1; }
+ls -1t "$DEST"/frost-full-*.dump 2>/dev/null | tail -n +"$KEEP_FULL" | xargs -r rm -f
+ls -1t "$DEST"/frost-meta-*.dump 2>/dev/null | tail -n +"$KEEP_META" | xargs -r rm -f
+
+need_gb=1
+[ "$mode" = full ] && need_gb=3          # measured 2.7 GB on 2026-12-15 (100 M rows), rounded up
+avail=$(free_bytes)
+# Validate before comparing: an empty or non-numeric value would make [ -lt ] exit 2, and with
+# no set -e the guard would be skipped entirely -- failing open, in the dangerous direction.
+case "$avail" in
+  ''|*[!0-9]*) log "FAIL cannot read free space on $DEST (df gave '${avail:-}')"; exit 1 ;;
+esac
+want=$(( (MIN_FREE_GB + need_gb) * 1024 * 1024 * 1024 ))
+if [ "$avail" -lt "$want" ]; then
+  log "FAIL refusing $mode: $((avail / 1024 / 1024 / 1024))G free, need $((MIN_FREE_GB + need_gb))G (MIN_FREE_GB=$MIN_FREE_GB + ${need_gb}G dump)"
   exit 1
 fi
 
 out="$DEST/frost-$mode-$(date -u +%Y%m%dT%H%M%SZ).dump"
-err=$(mktemp)
+part="$out.part"
+err=$(mktemp) || { log "FAIL mktemp"; exit 1; }
+# Anything that kills the run leaves no file matching the *.dump glob.
+trap 'rm -f "$part" "$err"' EXIT
+
 excl=""
 [ "$mode" = meta ] && excl="--exclude-table-data='public.\"OBSERVATIONS\"'"
 
 start=$(date +%s)
-# nice/ionice on the far side so a 52 GB read does not starve FROST; -Z6 compresses before the
-# wire, so this also keeps the transfer small.
-if ! ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 "$REMOTE" \
-     "nice -n 19 ionice -c3 docker exec $CONTAINER pg_dump -U $DB -d $DB $excl -Fc -Z6" \
-     > "$out" 2>"$err"; then
-  log "FAIL $mode pg_dump: $(tr '\n' ' ' < "$err" | tail -c 300)"
-  rm -f "$out" "$err"; exit 1
+# nice/ionice run INSIDE the container, around pg_dump itself: niceness is not inherited across
+# the Docker API, so wrapping the docker CLI would only deprioritise a process that posts a
+# request and waits. -Z6 compresses before the wire, so the transfer stays small too.
+timeout "$MAX_SECONDS" ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 \
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "$REMOTE" \
+  "docker exec $CONTAINER nice -n 19 ionice -c3 pg_dump -U $DB -d $DB $excl -Fc -Z6" \
+  > "$part" 2>"$err"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  [ "$rc" = 124 ] && log "FAIL $mode timed out after ${MAX_SECONDS}s"
+  log "FAIL $mode pg_dump (rc=$rc): $(tr '\n' ' ' < "$err" | tail -c 300)"
+  exit 1
 fi
 took=$(( $(date +%s) - start ))
-chmod 600 "$out"
 
-# Not a restore test -- that is a separate job. This catches the realistic failures: an empty
-# or truncated file, and a dump that suddenly lost most of its content.
-size=$(stat -c %s "$out")
-if [ "$(head -c 5 "$out")" != "PGDMP" ]; then
-  log "FAIL $mode: not a PostgreSQL custom-format dump (${size}B), keeping it for inspection"
-  rm -f "$err"; exit 1
+# Not a restore test -- frost-restore-test does that. This catches the realistic failures: an
+# empty or truncated file, and a dump that suddenly lost most of its content. A truncated dump
+# still starts with PGDMP, which is why it is kept out of the *.dump namespace until it passes.
+size=$(stat -c %s "$part" 2>/dev/null) || size=0
+if [ "$(head -c 5 "$part")" != "PGDMP" ]; then
+  mv -- "$part" "$out.bad" 2>/dev/null
+  log "FAIL $mode: not a PostgreSQL custom-format dump (${size}B), kept as $(basename "$out").bad"
+  exit 1
 fi
-prev=$(ls -1t "$DEST"/frost-$mode-*.dump 2>/dev/null | sed -n 2p)
+# The magic bytes sit at the start, so a truncated dump passes them by construction. Reading the
+# archive's table of contents touches the trailer as well, which is what actually catches
+# truncation and corruption; it costs about a second even on the full dump. The container has no
+# network and the dump is mounted read-only.
+if ! docker run --rm --network none -v "$part":/dump:ro "$VERIFY_IMAGE" \
+     pg_restore --list /dump >/dev/null 2>"$err"; then
+  mv -- "$part" "$out.bad" 2>/dev/null
+  log "FAIL $mode: unreadable archive, kept as $(basename "$out").bad: $(sed 's/CONTEXT:.*//' "$err" | tr '\n' ' ' | tail -c 250)"
+  exit 1
+fi
+
+prev=$(ls -1t "$DEST"/frost-$mode-*.dump 2>/dev/null | head -1)
 if [ -n "$prev" ]; then
-  psize=$(stat -c %s "$prev")
+  psize=$(stat -c %s "$prev" 2>/dev/null) || psize=0
   if [ "$psize" -gt 0 ] && [ $(( size * 100 / psize )) -lt 50 ]; then
-    log "WARN $mode shrank to $(( size * 100 / psize ))% of the previous dump ($size vs $psize bytes)"
+    pct=$(( size * 100 / psize ))
+    if [ "$mode" = meta ]; then
+      # meta is the entity graph. It grows or holds steady; it does not halve.
+      mv -- "$part" "$out.bad" 2>/dev/null
+      log "FAIL meta shrank to ${pct}% of the previous dump ($size vs $psize bytes), kept as $(basename "$out").bad"
+      exit 1
+    fi
+    log "WARN $mode shrank to ${pct}% of the previous dump ($size vs $psize bytes)"
   fi
 fi
 
-rm -f "$err"
-log "ok $mode $(numfmt --to=iec "$size") in ${took}s, $(free_gb)G free, $(ls -1 "$DEST"/frost-$mode-*.dump | wc -l) kept"
+mv -- "$part" "$out" || { log "FAIL cannot move $part into place"; exit 1; }
+chmod 600 "$out"
+trap 'rm -f "$err"' EXIT
+
+# Rejected dumps are kept for inspection but must not accumulate: 2.7 GB each on a disk with
+# about 10 GB free.
+find "$DEST" -maxdepth 1 -name 'frost-*.dump.bad' -mtime +30 -delete 2>/dev/null
+
+log "ok $mode $(numfmt --to=iec "$size") in ${took}s, $((avail / 1024 / 1024 / 1024))G free before, $(ls -1 "$DEST"/frost-$mode-*.dump 2>/dev/null | wc -l) kept"

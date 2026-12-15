@@ -40,6 +40,49 @@ def test_growth_needs_a_previous_run(tmp_path: Path):
     assert sh.growth_problems(10, state) == ["FROST: no new observation since the previous check"]
 
 
+def _dump(directory: Path, name: str, age_hours: float, now: float) -> None:
+    f = directory / name
+    f.write_bytes(b"PGDMP")
+    import os
+    os.utime(f, (now - age_hours * 3600, now - age_hours * 3600))
+
+
+def test_backup_missing_dumps_are_reported(tmp_path: Path):
+    """protects=a backup that never ran is reported; fails_when=an empty backup directory looks healthy."""
+    assert sorted(sh.backup_problems(1_000_000.0, tmp_path)) == [
+        f"backup: no full dump in {tmp_path}",
+        f"backup: no meta dump in {tmp_path}",
+    ]
+
+
+def test_backup_fresh_dumps_are_silent(tmp_path: Path):
+    """protects=a working backup does not mail; fails_when=every run reports a problem."""
+    now = 1_000_000.0
+    _dump(tmp_path, "frost-meta-20261215T032000Z.dump", 2, now)
+    _dump(tmp_path, "frost-full-20261214T034000Z.dump", 30, now)
+    assert sh.backup_problems(now, tmp_path) == []
+
+
+def test_backup_stale_dumps_are_reported(tmp_path: Path):
+    """protects=frost-backup silently stopping is caught; fails_when=a dead backup is trusted."""
+    now = 1_000_000.0
+    _dump(tmp_path, "frost-meta-20261210T032000Z.dump", 53, now)
+    _dump(tmp_path, "frost-full-20261101T034000Z.dump", 24 * 20, now)
+    assert sorted(sh.backup_problems(now, tmp_path)) == [
+        "backup: newest full dump is 480 h old (limit 216)",
+        "backup: newest meta dump is 53 h old (limit 30)",
+    ]
+
+
+def test_backup_judges_only_the_newest_dump(tmp_path: Path):
+    """protects=old dumps beside a fresh one do not mail; fails_when=retention looks like staleness."""
+    now = 1_000_000.0
+    for age in (2, 50, 200, 400):
+        _dump(tmp_path, f"frost-meta-2026121{age % 10}T0320{age % 60:02d}Z.dump", age, now)
+    _dump(tmp_path, "frost-full-20261214T034000Z.dump", 30, now)
+    assert sh.backup_problems(now, tmp_path) == []
+
+
 @pytest.mark.parametrize(("health", "freshness", "expected"), [
     (GOOD, _fresh("kafka"), []),
     (GOOD, _fresh("samen_meten"), []),

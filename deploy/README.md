@@ -113,13 +113,52 @@ re-registering every datastream and re-linking every sensor.
 **The dumps contain the `USERS` table and FROST stores those passwords in plain text.** Every
 file is 600 in a 700 directory; keep it that way wherever a copy goes.
 
-The script refuses to run unless 6 GB stays free on server 1 after the dump, prunes before
+The script refuses to run unless 4 GB stays free on server 1 (the figure server_health.py already declares for this host) after the dump, prunes before
 writing so the peak stays low, checks the `PGDMP` header, and warns when a dump falls below
 half the previous one. Results: `journalctl -t frost-backup`.
 
-Not covered yet: server 1 is a second VPS at the same provider, not true offsite storage, and
-there is **no automatic restore test** -- restoring the full dump needs about 52 GB, which
-neither host has.
+### Is the backup any good?
+
+A backup nobody has restored is a guess, so [`frost/frost-restore-test`](frost/frost-restore-test)
+restores the newest `meta` dump into a throwaway PostgreSQL every Monday and counts what came back.
+It also runs on **server 1**:
+
+```bash
+install -m 755 frost-restore-test /usr/local/sbin/frost-restore-test
+docker pull postgis/postgis:16-3.4-alpine   # once; the test container itself has no network
+printf '%s\n' '# Restore test for frost-backup meta dumps' \
+  'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+  '10 4 * * 1 root /usr/local/sbin/frost-restore-test 2>&1 | logger -t frost-restore-test-cron' \
+  > /etc/cron.d/frost-restore-test
+```
+
+It fails -- not warns -- when the newest dump is over 48 h old, when any of DATASTREAMS, THINGS,
+SENSORS, OBS_PROPERTIES or LOCATIONS comes back empty, or when OBSERVATIONS has rows (which would
+mean `meta` stopped excluding it and every nightly dump is now 2.7 GB). Weekly, not monthly:
+`meta` dumps rotate every 14 days, so a monthly test would only ever examine dumps that are
+deleted before the next run and no dump on disk would ever have been verified. Last verified run:
+20,881 datastreams, 7,617 things, 7,631 sensors, 7,616 locations.
+
+Two details that matter if you change it. The container runs `--network none`, which is what keeps
+it away from the production FROST Postgres that this host tunnels to on `172.18.0.1:15432`. And it
+restores into a database made from `template0`, because the PostGIS image installs postgis,
+topology and the tiger geocoder into its own default database while the dump creates those itself
+(`schema "tiger" already exists`).
+
+### Does anyone hear about it?
+
+`frost-backup` and `frost-restore-test` only write to the journal, and their cron lines pipe into
+`logger`, so cron has nothing to mail. A silently broken backup is worse than none, because it is
+trusted. `backup_problems()` in [`server_health.py`](server_health.py) closes that gap: it reports
+a `meta` dump older than 30 h or a `full` dump older than 9 days, which reaches the same
+Healthchecks.io check that e-mails about everything else on this host. Reinstall `server-health`
+after changing it.
+
+Not covered: server 1 is a second VPS at the same provider, so this survives a disk or host
+failure on server 2, not account loss or a datacenter event -- true offsite storage is a separate
+decision with a cost. The 2.7 GB `full` dump is still never restore-tested: that needs about
+52 GB, which neither host has. Only its archive table of contents is checked, by `frost-backup`
+itself, before a dump is accepted.
 
 ## Calling the connector's write routes
 
