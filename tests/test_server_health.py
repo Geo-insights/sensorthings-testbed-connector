@@ -83,6 +83,32 @@ def test_backup_judges_only_the_newest_dump(tmp_path: Path):
     assert sh.backup_problems(now, tmp_path) == []
 
 
+def test_offsite_is_silent_when_not_configured(tmp_path: Path):
+    """protects=a host without offsite does not mail; fails_when=every connector run reports offsite."""
+    assert sh.offsite_problems(1_000_000.0, tmp_path / "absent.conf", tmp_path / "absent.last") == []
+
+
+def test_offsite_configured_but_never_ran(tmp_path: Path):
+    """protects=an offsite push that never worked is caught; fails_when=configuring it is mistaken for doing it."""
+    conf = tmp_path / "frost-offsite.conf"
+    conf.write_text("export RESTIC_REPOSITORY=sftp:x@y:/z\n")
+    stamp = tmp_path / "frost-offsite.last"
+    assert sh.offsite_problems(1_000_000.0, conf, stamp) == [
+        f"backup: offsite is configured but has never succeeded (no {stamp})",
+    ]
+
+
+@pytest.mark.parametrize(("age_hours", "expected_count"), [(2.0, 0), (29.0, 0), (53.0, 1)])
+def test_offsite_staleness(tmp_path: Path, age_hours: float, expected_count: int):
+    """protects=an offsite push that stopped is caught; fails_when=a stale offsite copy is trusted."""
+    now = 1_000_000.0
+    conf = tmp_path / "frost-offsite.conf"
+    conf.write_text("export RESTIC_REPOSITORY=sftp:x@y:/z\n")
+    stamp = tmp_path / "frost-offsite.last"
+    stamp.write_text(str(now - age_hours * 3600))
+    assert len(sh.offsite_problems(now, conf, stamp)) == expected_count
+
+
 @pytest.mark.parametrize(("health", "freshness", "expected"), [
     (GOOD, _fresh("kafka"), []),
     (GOOD, _fresh("samen_meten"), []),

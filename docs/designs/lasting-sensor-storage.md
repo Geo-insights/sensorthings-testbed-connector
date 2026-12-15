@@ -1,7 +1,13 @@
 # Lasting sensor storage
 
-Date: 2026-12-13. Status: proposal, nothing on production yet. Phase 0 is live; the phase 2 SQL
-was repaired and retested on 2026-12-15 (see Traps found) but has NOT been run on production. Replaces nothing; extends
+Date: 2026-12-13. Status: phases 0 and 2 are live on production. The phase 2 SQL was repaired
+and retested on 2026-12-15 (see Traps found) and run on production the same day: `1_prepare.sql`
+validated the CHECK across 36 GB online in 1 m 52 s, `2_switch.sql` committed in under a second,
+and `"OBSERVATIONS"` is now a partitioned table covering MINVALUE to MAXVALUE
+(`OBS_OLD` up to 2026-12-22, four weekly parts, then `OBS_FUTURE`). `geo_insights_api_ro` still
+reads through the parent; the connector kept writing throughout. Caveat measured on 2026-12-15:
+dropping `OBS_OLD` frees nothing until ~2027-01-26, because it holds every row written up to the
+boundary, so partitioning alone does NOT move the ~2026-12-25/26 disk-full date. Replaces nothing; extends
 `frost-as-database-architecture.md`. Cause: FROST's disk filled on 2026-12-12 (24 h outage).
 
 ## The rule

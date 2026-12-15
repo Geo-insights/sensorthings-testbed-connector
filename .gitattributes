@@ -1,0 +1,9 @@
+# Files that are copied to the Linux hosts and executed there must stay LF.
+# With core.autocrlf=true a checkout rewrote these with CRLF twice on 2026-12-15:
+# frost-backup died with "/bin/bash^M: bad interpreter" (exit 126) and the copy of
+# server_health.py shipped to server 2 died with "env: $'python3\r'" (exit 127).
+deploy/frost/frost-backup       text eol=lf
+deploy/frost/frost-restore-test text eol=lf
+deploy/frost/frost-offsite      text eol=lf
+deploy/server_health.py         text eol=lf
+docs/designs/lasting-sensor-storage/*.sql text eol=lf
