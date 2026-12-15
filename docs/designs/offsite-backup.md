@@ -121,6 +121,149 @@ If the second vendor is unwelcome, tier 1 in Finland is a genuine improvement an
 
 Half a day for tier 1, a day for tier 2 with the append-only repo and the restore path.
 
+## Setting up the Storage Box, step by step
+
+Verified against docs.hetzner.com and the restic docs on 2026-12-15. Console labels move around;
+where they differ, follow the on-screen flow. The two details that are not guesswork and that break
+the setup if missed are **port 23** and the two Console toggles.
+
+### 1. Order the box (Hetzner Console, ~5 min)
+
+BX11, 1 TB, EUR 3.20/month excl. VAT, no minimum term. There is a one-time setup fee; the amount
+shows at checkout.
+
+Pick **HEL1 (Finland)** as the location, not FSN1. Both FROST and the connector are in FSN1
+(fsn1-dc14), so Germany would put the copy in the same country and arguably the same campus as the
+thing it protects. Nothing in Hetzner's documentation says the location can be changed after
+purchase — treat it as permanent.
+
+### 2. Turn on the two toggles (Console → the box → settings)
+
+- **SSH support** — off by default. Without it, port 23 refuses you.
+- **External Reachability** — off by default. Without it, only machines inside Hetzner's network
+  reach the box, and server 1 is not one of them for this purpose.
+
+Both are free.
+
+### 3. Create a sub-account
+
+Scoped to its own subdirectory, **read-write**. Read-only sounds safer and is wrong here: `restic
+forget --prune` deletes inside the repository, so a read-only target fails every night.
+
+The sub-account gets its own username and its own hostname, both of the form `uNNNNNN-subN`. Use
+those everywhere below — not the main account. The point is that a compromise of server 1 reaches
+one directory on the box, not the box.
+
+### 4. Set up SSH on server 1 (168.119.181.157), as root
+
+restic shells out to `ssh` with no terminal attached. It can answer neither a password prompt nor a
+host-key prompt, so both have to be dealt with in advance, as root, because cron runs this as root.
+
+```bash
+apt-get install -y restic
+ssh-keygen -t ed25519 -N '' -f /root/.ssh/id_storagebox
+
+# install-ssh-key APPENDS. Do not scp onto .ssh/authorized_keys -- that replaces what is there.
+cat /root/.ssh/id_storagebox.pub \
+  | ssh -p23 uNNNNNN-subN@uNNNNNN-subN.your-storagebox.de install-ssh-key
+
+ssh-keyscan -p23 uNNNNNN-subN.your-storagebox.de >> /root/.ssh/known_hosts
+ssh -p23 uNNNNNN-subN@uNNNNNN-subN.your-storagebox.de ls   # must succeed, no prompt
+```
+
+Then the host alias, which is what makes restic use port 23:
+
+```bash
+cat >> /root/.ssh/config <<'EOF'
+Host storagebox
+    Hostname uNNNNNN-subN.your-storagebox.de
+    User uNNNNNN-subN
+    Port 23
+    IdentityFile /root/.ssh/id_storagebox
+    IdentitiesOnly yes
+    ServerAliveInterval 60
+    ServerAliveCountMax 240
+EOF
+chmod 600 /root/.ssh/config
+```
+
+**Why port 23 and not 22.** A Storage Box answers on both. Port 22 is a restricted SFTP service that
+wants keys in RFC4716 format; port 23 is the full SSH/SFTP/rsync/Borg service and wants the ordinary
+one-line OpenSSH key. restic's bare `sftp:user@host:path` repository string carries no port and so
+goes to 22, where the key we just installed is the wrong format. The alias is the fix — the
+`ServerAliveInterval` lines are there because `prune` and `check` can idle long enough to be dropped.
+
+### 5. Install the script and the config
+
+```bash
+install -m 755 deploy/frost/frost-offsite /usr/local/sbin/frost-offsite
+install -m 600 /dev/null /etc/frost-offsite.conf
+```
+
+`/etc/frost-offsite.conf` — the host is the alias from step 4, and `./frost` is relative to the
+sub-account's own home, which is the only thing it can reach:
+
+```
+export RESTIC_REPOSITORY=sftp:storagebox:./frost
+export RESTIC_PASSWORD='<long random string>'
+```
+
+Generate the password with `openssl rand -base64 48` and **put a copy somewhere that a compromise of
+server 1 cannot read** — a password manager, not a file on the host. It is the only way to decrypt
+the repository. A copy that lives only on the machine it protects is not a copy.
+
+### 6. Initialise, run once by hand, then schedule
+
+```bash
+set -a; . /etc/frost-offsite.conf; set +a
+restic init
+/usr/local/sbin/frost-offsite          # first run uploads ~5.5 GB of dumps, expect a while
+journalctl -t frost-offsite -n 20
+```
+
+Run it a **second** time and check that the two snapshots list the same paths:
+
+```bash
+restic snapshots
+```
+
+If the paths differ between runs, retention silently stops working — that is what the fixed
+`/var/lib/frost-offsite-stage` staging path exists to prevent. Then schedule it:
+
+```bash
+printf '%s\n' '# Offsite push of the FROST dumps and connector state' \
+  'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+  '30 5 * * * root /usr/local/sbin/frost-offsite 2>&1 | logger -t frost-offsite-cron' \
+  > /etc/cron.d/frost-offsite
+```
+
+05:30 sits after `frost-backup` (03:20 nightly, 03:40 Sunday full) and after
+`frost-restore-test` (04:10 Mondays), so it never races them for I/O.
+
+### 7. Turn on Console snapshots
+
+Separate from restic, and worth having: the BX11 includes 10 automatic plus 10 manual snapshot
+slots. Set the automatic schedule to daily. They are managed from the Console under the main
+account, so a compromise of server 1 — which holds only the sub-account key — cannot roll them back.
+That is the one defence against an attacker who runs `restic forget --prune` with our own
+credentials. Ten daily slots means about ten days of rollback: deletion noticed later is still lost.
+
+### 8. Confirm the alarm works
+
+`deploy/server_health.py` warns when `/etc/frost-offsite.conf` exists but
+`/var/lib/frost-offsite.last` is missing or older than 30 h. It stays silent while offsite is
+unconfigured, so the alarm arms itself the moment step 5 is done. Check a warning mail arrives at
+hello@geo-insights.nl if the stamp is stale.
+
+### Still unverified
+
+- Whether the location can be changed after purchase (assume not).
+- The exact setup fee and the exact Console labels in steps 2 and 3.
+- Hetzner's published host-key fingerprints — `ssh-keyscan` trusts whatever answers. Compare against
+  docs.hetzner.com before the first real upload if that matters to you.
+- Append-only is **not** available for restic on a Storage Box by any documented means. The Console
+  snapshots in step 7 are the substitute, and they are weaker.
+
 ## Open questions
 
 - Tier 1 or tier 2, and if tier 2, which provider.
