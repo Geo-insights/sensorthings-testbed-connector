@@ -34,6 +34,12 @@ CONTAINERS = {
     "connector": ("geo-insights-connector-1", "geo-insights-monitoring-1", "geo-insights-caddy-1"),
 }
 CONNECTOR_URL = "https://connector.geo-insights.nl"
+# Where frost-backup writes (connector host only). A dump that stops arriving is the one
+# backup failure nobody would otherwise see: frost-backup only writes to journalctl, and a
+# silently broken backup is worse than none, because it is trusted.
+BACKUP_DIR = Path("/var/backups/frost")
+# meta runs nightly and full on Sundays; both limits allow one missed run plus slack.
+BACKUP_MAX_AGE_HOURS = {"meta": 30.0, "full": 9 * 24.0}
 MAX_QUEUE_MB = 10
 # The sources that normally deliver all day. One can be down at its owner; two at once points at us.
 STEADY_SOURCES = ("sensor_community", "samen_meten", "knmi_weather", "luchtmeetnet", "ohnics")
@@ -95,6 +101,20 @@ def connector_problems(health: Any, freshness: Any) -> list[str]:
     return out
 
 
+def backup_problems(now: float, directory: Path = BACKUP_DIR) -> list[str]:
+    """Backups that have stopped arriving, by the age of the newest dump of each mode."""
+    out: list[str] = []
+    for mode, limit in BACKUP_MAX_AGE_HOURS.items():
+        newest = max(directory.glob(f"frost-{mode}-*.dump"), key=lambda p: p.stat().st_mtime, default=None)
+        if newest is None:
+            out.append(f"backup: no {mode} dump in {directory}")
+            continue
+        age = (now - newest.stat().st_mtime) / 3600
+        if age > limit:
+            out.append(f"backup: newest {mode} dump is {age:.0f} h old (limit {limit:.0f})")
+    return out
+
+
 def problems(role: str) -> tuple[list[str], int | None]:
     """What is wrong now, and (FROST server) the newest observation id. A check that cannot run is a problem."""
     out = disk_problems(role, shutil.disk_usage("/").free)
@@ -117,6 +137,7 @@ def problems(role: str) -> tuple[list[str], int | None]:
     else:
         attempt("connector", lambda: connector_problems(
             fetch_json(f"{CONNECTOR_URL}/health"), fetch_json(f"{CONNECTOR_URL}/connector/freshness")))
+        attempt("backup", lambda: backup_problems(time.time()))
     return out, newest
 
 

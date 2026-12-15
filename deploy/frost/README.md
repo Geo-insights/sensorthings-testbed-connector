@@ -13,6 +13,9 @@ back after a rebuild.
 | [`obs_ds_phentime.sql`](obs_ds_phentime.sql) | Builds the index `OBS_DS_PHENTIME`. Writes; idempotent. |
 | [`check_obs_ds_phentime.sql`](check_obs_ds_phentime.sql) | Is the index there, valid and used? Read-only. |
 | [`progress.sql`](progress.sql) | A running build and the session it waits for. Read-only. |
+| [`frost-backup`](frost-backup) | Dumps this database, run **on server 1** so nothing is written here. |
+| [`frost-restore-test`](frost-restore-test) | Restores the newest meta dump into a throwaway PostgreSQL and counts it. |
+| [`frost-log-cleanup`](frost-log-cleanup) | Deletes FROST request logs older than 7 days, daily. |
 
 ## OBS_DS_PHENTIME
 

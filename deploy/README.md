@@ -84,6 +84,82 @@ echo '*/15 * * * * root /usr/local/sbin/server-health frost 2>&1 | logger -t ser
 
 Results: `journalctl -t server-health`. After moving to a bigger disk, raise `MIN_FREE_GB`.
 
+## Backups
+
+The FROST database is dumped **from the connector host, never on the FROST host**: that disk is
+the one being protected (87% full on 2026-12-15, see
+[`docs/designs/lasting-sensor-storage.md`](../docs/designs/lasting-sensor-storage.md)). The dump
+is streamed over SSH and written only on server 1, so server 2 needs no free space for it.
+
+[`frost/frost-backup`](frost/frost-backup) runs on **server 1** (168.119.181.157):
+
+```bash
+install -m 755 frost-backup /usr/local/sbin/frost-backup
+printf '%s\n' '# FROST database backup, pulled from 49.12.222.122' \
+  'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+  '20 3 * * * root /usr/local/sbin/frost-backup meta 2>&1 | logger -t frost-backup-cron' \
+  '40 3 * * 0 root /usr/local/sbin/frost-backup full 2>&1 | logger -t frost-backup-cron' > /etc/cron.d/frost-backup
+```
+
+| Mode | When | Size | Keeps | Contents |
+|------|------|------|-------|----------|
+| `meta` | nightly 03:20 | 1.8 MB | 14 | schema and every table except OBSERVATIONS |
+| `full` | Sunday 03:40 | 2.7 GB, 7 min | 2 | the above plus 100 M observations |
+
+`meta` is the one that matters most: it holds the entity graph whose `@iot.id` values the
+connector caches and the platform sensor links refer to. Rebuilding that by hand would mean
+re-registering every datastream and re-linking every sensor.
+
+**The dumps contain the `USERS` table and FROST stores those passwords in plain text.** Every
+file is 600 in a 700 directory; keep it that way wherever a copy goes.
+
+The script refuses to run unless 4 GB stays free on server 1 (the figure server_health.py already declares for this host) after the dump, prunes before
+writing so the peak stays low, checks the `PGDMP` header, and warns when a dump falls below
+half the previous one. Results: `journalctl -t frost-backup`.
+
+### Is the backup any good?
+
+A backup nobody has restored is a guess, so [`frost/frost-restore-test`](frost/frost-restore-test)
+restores the newest `meta` dump into a throwaway PostgreSQL every Monday and counts what came back.
+It also runs on **server 1**:
+
+```bash
+install -m 755 frost-restore-test /usr/local/sbin/frost-restore-test
+docker pull postgis/postgis:16-3.4-alpine   # once; the test container itself has no network
+printf '%s\n' '# Restore test for frost-backup meta dumps' \
+  'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+  '10 4 * * 1 root /usr/local/sbin/frost-restore-test 2>&1 | logger -t frost-restore-test-cron' \
+  > /etc/cron.d/frost-restore-test
+```
+
+It fails -- not warns -- when the newest dump is over 48 h old, when any of DATASTREAMS, THINGS,
+SENSORS, OBS_PROPERTIES or LOCATIONS comes back empty, or when OBSERVATIONS has rows (which would
+mean `meta` stopped excluding it and every nightly dump is now 2.7 GB). Weekly, not monthly:
+`meta` dumps rotate every 14 days, so a monthly test would only ever examine dumps that are
+deleted before the next run and no dump on disk would ever have been verified. Last verified run:
+20,881 datastreams, 7,617 things, 7,631 sensors, 7,616 locations.
+
+Two details that matter if you change it. The container runs `--network none`, which is what keeps
+it away from the production FROST Postgres that this host tunnels to on `172.18.0.1:15432`. And it
+restores into a database made from `template0`, because the PostGIS image installs postgis,
+topology and the tiger geocoder into its own default database while the dump creates those itself
+(`schema "tiger" already exists`).
+
+### Does anyone hear about it?
+
+`frost-backup` and `frost-restore-test` only write to the journal, and their cron lines pipe into
+`logger`, so cron has nothing to mail. A silently broken backup is worse than none, because it is
+trusted. `backup_problems()` in [`server_health.py`](server_health.py) closes that gap: it reports
+a `meta` dump older than 30 h or a `full` dump older than 9 days, which reaches the same
+Healthchecks.io check that e-mails about everything else on this host. Reinstall `server-health`
+after changing it.
+
+Not covered: server 1 is a second VPS at the same provider, so this survives a disk or host
+failure on server 2, not account loss or a datacenter event -- true offsite storage is a separate
+decision with a cost. The 2.7 GB `full` dump is still never restore-tested: that needs about
+52 GB, which neither host has. Only its archive table of contents is checked, by `frost-backup`
+itself, before a dump is accepted.
+
 ## Calling the connector's write routes
 
 Caddy refuses every request to `connector.geo-insights.nl` that is not a read, because the
