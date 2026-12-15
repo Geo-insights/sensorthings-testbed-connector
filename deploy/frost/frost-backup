@@ -1,0 +1,90 @@
+#!/bin/bash
+# Back up the FROST database, pulled FROM the connector host so that nothing is written on
+# the FROST host: that disk is the one being protected (87% full on 2026-12-15).
+#
+# Install on server 1 (168.119.181.157), never on the FROST host:
+#   install -m 755 frost-backup /usr/local/sbin/frost-backup
+#   printf '%s\n' 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+#     '20 3 * * * root /usr/local/sbin/frost-backup meta' \
+#     '40 3 * * 0 root /usr/local/sbin/frost-backup full' > /etc/cron.d/frost-backup
+#
+# meta (nightly, ~2 MB): schema plus every table except OBSERVATIONS. This is the
+#   irreplaceable part -- the entity graph whose @iot.id values the connector's caches and
+#   the platform's sensor links refer to. Rebuilding it by hand would mean re-registering
+#   every datastream and re-linking every sensor.
+# full (weekly, ~2.5 GB): the above plus 100 M observations.
+#
+# Results: journalctl -t frost-backup
+set -uo pipefail
+# The dump contains the USERS table, and FROST stores its passwords in plain text, so
+# every file this writes is a credential file: 600, in a 700 directory, and it must stay
+# that way wherever a copy is sent.
+umask 077
+
+REMOTE=root@49.12.222.122
+KEY=/root/.ssh/id_hetzner
+CONTAINER=frost-frost-db-1
+DB=sensorthings
+DEST=/var/backups/frost
+KEEP_FULL=2
+KEEP_META=14
+# Refuse to start unless this much stays free on THIS host after the dump. Server 1 also runs
+# the connector, monitoring and platform staging, which needs room to build images.
+MIN_FREE_GB=6
+
+mode="${1:-meta}"
+case "$mode" in meta|full) ;; *) echo "usage: $0 [meta|full]" >&2; exit 2 ;; esac
+
+log() { logger -t frost-backup "$*"; echo "frost-backup: $*"; }
+free_gb() { df -BG --output=avail "$DEST" | tail -1 | tr -dc '0-9'; }
+
+mkdir -p "$DEST" || { log "FAIL cannot create $DEST"; exit 1; }
+chmod 700 "$DEST"
+
+# Prune before writing, not after: with a 2.5 GB dump and a 38 GB disk the peak matters more
+# than holding one extra copy.
+ls -1t "$DEST"/frost-full-*.dump 2>/dev/null | tail -n +"$KEEP_FULL"       | xargs -r rm -f
+ls -1t "$DEST"/frost-meta-*.dump 2>/dev/null | tail -n +$((KEEP_META + 1)) | xargs -r rm -f
+
+need=1
+[ "$mode" = full ] && need=3           # measured 2.7 GB on 2026-12-15 (100 M rows), rounded up
+avail=$(free_gb)
+if [ "$avail" -lt $((MIN_FREE_GB + need)) ]; then
+  log "FAIL refusing $mode: ${avail}G free, need $((MIN_FREE_GB + need))G (MIN_FREE_GB=$MIN_FREE_GB + ${need}G dump)"
+  exit 1
+fi
+
+out="$DEST/frost-$mode-$(date -u +%Y%m%dT%H%M%SZ).dump"
+err=$(mktemp)
+excl=""
+[ "$mode" = meta ] && excl="--exclude-table-data='public.\"OBSERVATIONS\"'"
+
+start=$(date +%s)
+# nice/ionice on the far side so a 52 GB read does not starve FROST; -Z6 compresses before the
+# wire, so this also keeps the transfer small.
+if ! ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 "$REMOTE" \
+     "nice -n 19 ionice -c3 docker exec $CONTAINER pg_dump -U $DB -d $DB $excl -Fc -Z6" \
+     > "$out" 2>"$err"; then
+  log "FAIL $mode pg_dump: $(tr '\n' ' ' < "$err" | tail -c 300)"
+  rm -f "$out" "$err"; exit 1
+fi
+took=$(( $(date +%s) - start ))
+chmod 600 "$out"
+
+# Not a restore test -- that is a separate job. This catches the realistic failures: an empty
+# or truncated file, and a dump that suddenly lost most of its content.
+size=$(stat -c %s "$out")
+if [ "$(head -c 5 "$out")" != "PGDMP" ]; then
+  log "FAIL $mode: not a PostgreSQL custom-format dump (${size}B), keeping it for inspection"
+  rm -f "$err"; exit 1
+fi
+prev=$(ls -1t "$DEST"/frost-$mode-*.dump 2>/dev/null | sed -n 2p)
+if [ -n "$prev" ]; then
+  psize=$(stat -c %s "$prev")
+  if [ "$psize" -gt 0 ] && [ $(( size * 100 / psize )) -lt 50 ]; then
+    log "WARN $mode shrank to $(( size * 100 / psize ))% of the previous dump ($size vs $psize bytes)"
+  fi
+fi
+
+rm -f "$err"
+log "ok $mode $(numfmt --to=iec "$size") in ${took}s, $(free_gb)G free, $(ls -1 "$DEST"/frost-$mode-*.dump | wc -l) kept"
