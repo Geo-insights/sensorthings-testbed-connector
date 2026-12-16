@@ -52,6 +52,34 @@ def _entry_properties(entry: dict[str, Any]) -> list[str]:
     return props
 
 
+def strip_noise(data: list[Any]) -> tuple[list[Any], int]:
+    """Return the response without its noise values, and how many were dropped.
+
+    Applied to the raw response so neither discovery nor parsing sees noise:
+    no noise datastream is registered, and no noise observation is posted.
+    Entries are copied, never mutated, and an entry left with no values is
+    kept so its location is still discovered for its other sensors.
+    """
+    dropped = 0
+    out: list[Any] = []
+    for entry in data:
+        values = entry.get("sensordatavalues") if isinstance(entry, dict) else None
+        if not isinstance(values, list):
+            out.append(entry)
+            continue
+        kept = [sdv for sdv in values if not _is_noise(sdv)]
+        dropped += len(values) - len(kept)
+        out.append(entry if len(kept) == len(values) else {**entry, "sensordatavalues": kept})
+    return out, dropped
+
+
+def _is_noise(sdv: Any) -> bool:
+    if not isinstance(sdv, dict):
+        return False
+    canonical = resolve(str(sdv.get("value_type", "")).strip())
+    return canonical is not None and canonical.value in NOISE_PROPERTIES
+
+
 def _entry_coordinates(location: dict[str, Any]) -> tuple[float, float]:
     try:
         return float(location.get("latitude", 0.0)), float(location.get("longitude", 0.0))
@@ -155,7 +183,12 @@ class SensorCommunityPollingSource(RestPollingSource):
         return max(10, settings.sensor_community_poll_seconds)
 
     def storage_interval(self, reading: SensorReading) -> int:
-        """The configured interval, except for noise and for stations linked to a project (all readings)."""
+        """The configured interval, except for noise and for stations linked to a project (all readings).
+
+        The noise exemption only has an effect while
+        ``settings.sensor_community_noise_enabled`` is on; with it off no noise
+        reading reaches this method at all.
+        """
         if reading.observed_property in NOISE_PROPERTIES:
             return 0
         if reading.location in settings.sensor_community_full_rate_locations:
@@ -286,6 +319,11 @@ class SensorCommunityPollingSource(RestPollingSource):
                 "sensor_community: response is not a list (got %s)", type(data).__name__
             )
             return []
+
+        if not settings.sensor_community_noise_enabled:
+            data, dropped = strip_noise(data)
+            if dropped:
+                logger.debug("sensor_community: noise off, dropped %d noise values this poll", dropped)
 
         # Update the discovered-locations cache and the owner map before parsing,
         # so entity_sets() reflects every location, property and type seen, even

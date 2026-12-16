@@ -477,3 +477,96 @@ def test_owners_file_is_written_atomically_and_only_when_an_owner_is_added(
     assert source.owners["91154"] == {"pm10": "SDS011", "pm2_5": "SDS011"}  # kept in memory
     assert _owners_file_in_tmp.read_bytes() == before
     assert sorted(p.name for p in _owners_file_in_tmp.parent.iterdir()) == [_owners_file_in_tmp.name]
+
+
+# ---------------------------------------------------------------------------
+# Noise off (SENSOR_COMMUNITY_NOISE_ENABLED=false)
+# ---------------------------------------------------------------------------
+
+
+def _dnms(location_id: int) -> dict[str, Any]:
+    """A DNMS entry as the live data API sends it (min/max as noise_LA_min / noise_LA_max)."""
+    return _entry(
+        location_id,
+        "DNMS",
+        {"noise_LAeq": "52.4", "noise_LA_min": "44.1", "noise_LA_max": "65.8"},
+    )
+
+
+@pytest.fixture()
+def _noise_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        source_module, "settings", replace(source_module.settings, sensor_community_noise_enabled=False)
+    )
+
+
+def test_noise_is_on_by_default() -> None:
+    """Only the deployment's env var turns it off, so a fresh install is unchanged."""
+    assert source_module.settings.sensor_community_noise_enabled is True
+
+
+def test_noise_readings_still_arrive_while_it_is_on() -> None:
+    source = SensorCommunityPollingSource()
+
+    readings = _poll(source, [_dnms(900)])
+
+    assert {r.observed_property for r in readings} == source_module.NOISE_PROPERTIES
+
+
+def test_no_noise_reading_is_produced_when_it_is_off(_noise_off: None) -> None:
+    source = SensorCommunityPollingSource()
+
+    readings = _poll(source, [_dnms(900)])
+
+    assert readings == []
+
+
+def test_no_noise_datastream_is_registered_when_it_is_off(_noise_off: None) -> None:
+    source = SensorCommunityPollingSource()
+    _poll(source, [_dnms(900), _sds011(900)])
+
+    keys = _datastream_keys(source)
+
+    assert not any(key.endswith(tuple(f"::{prop}" for prop in source_module.NOISE_PROPERTIES)) for key in keys)
+    assert "sensor_community-900::pm10" in keys
+
+
+def test_the_other_values_of_a_mixed_entry_survive(_noise_off: None) -> None:
+    """One physical sensor can report noise and temperature; only noise goes."""
+    source = SensorCommunityPollingSource()
+    mixed = _entry(901, "DNMS", {"noise_LAeq": "52.4", "temperature": "18.5"})
+
+    readings = _poll(source, [mixed])
+
+    assert [r.observed_property for r in readings] == ["temperature"]
+
+
+def test_a_noise_only_location_is_still_discovered_but_registers_nothing(_noise_off: None) -> None:
+    """So turning noise back on picks the station up again without a cold start."""
+    source = SensorCommunityPollingSource()
+
+    _poll(source, [_dnms(902)])
+
+    assert "902" in source._discovered_locations
+    assert _sets_by_location(source) == {}
+
+
+def test_strip_noise_leaves_the_response_untouched() -> None:
+    """It copies: the caller's data must still be usable, and _discover runs on the result."""
+    data = [_dnms(903)]
+    before = json.dumps(data, sort_keys=True)
+
+    stripped, dropped = source_module.strip_noise(data)
+
+    assert dropped == 3
+    assert json.dumps(data, sort_keys=True) == before
+    assert stripped[0]["sensordatavalues"] == []
+
+
+def test_strip_noise_keeps_entries_it_does_not_understand() -> None:
+    data: list[Any] = ["not a dict", {"no": "values"}, {"sensordatavalues": "not a list"}]
+
+    stripped, dropped = source_module.strip_noise(data)
+
+    assert dropped == 0
+    assert stripped == data

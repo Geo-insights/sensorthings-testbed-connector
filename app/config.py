@@ -434,6 +434,11 @@ class Settings:
     # expects a value every 5 minutes, so do not go above 300 without changing it there.
     # Noise is exempt.
     sensor_community_min_interval_seconds: int = max(0, int(os.getenv("SENSOR_COMMUNITY_MIN_INTERVAL_SECONDS", "300")))
+    # Store noise (LAeq/LAmin/LAmax) at all. Off since 2026-12-16: the DNMS stations are
+    # 59% of what Sensor.Community still writes and nothing of ours reads them, and they are
+    # exempt from the interval above, so they are the only inflow lever left. Setting this
+    # back to true resumes them on the existing datastreams, which are left in place.
+    sensor_community_noise_enabled: bool = os.getenv("SENSOR_COMMUNITY_NOISE_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
     # Location ids stored at their full rate, comma-separated: stations linked to a project.
     sensor_community_full_rate_locations: frozenset[str] = frozenset(
         part.strip() for part in os.getenv("SENSOR_COMMUNITY_FULL_RATE_LOCATIONS", "").split(",") if part.strip()
