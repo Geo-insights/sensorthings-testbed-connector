@@ -14,9 +14,9 @@ sequence, the console steps, growing the partition, the two config changes worth
 the stack is down, what to verify, and what the rest of the platform does meanwhile.
 
 **Expected cost:** about **30 minutes** of FROST being unreachable, then a stale-data tail of
-roughly **1–1.5 hours** while the connector's circuit-breaker cooldown expires (up to 30 min)
-and its dead-letter queue drains (~35–40 min — the replay loop speeds up to 60 s a pass while
-it is behind, §5). No observations are lost in that window as long as the connector keeps
+roughly **45 min to 1.5 hours** while the connector's circuit-breaker cooldown expires (up to
+30 min) and its dead-letter queue drains (20–40 min, depending on the ingest rate on the day —
+the replay loop speeds up to 60 s a pass while it is behind, §5). No observations are lost in that window as long as the connector keeps
 running untouched.
 
 > Every fact below was measured on the two servers on **2026-12-16** unless marked UNKNOWN or
@@ -284,12 +284,15 @@ should *not* trigger the missing-ping alert on its own. What **will** likely fir
 reboot is **"FROST: no new observation since the previous check"**, because the connector's
 breaker can stay open for up to 30 min and replay is 15-min paced. It clears by itself.
 
-**Two more alerts will fire, and both are expected.** At the measured ingest rate of ~10
-observations/s (598/min, from `n_tup_ins` on `OBS_OLD` over nine minutes on 2026-12-16), a
-30-minute window queues about **18,000 DLQ lines ≈ 5–7 MB**; a full breaker cooldown takes that
-to ~36,000 lines ≈ 11–14 MB. That crosses `server-health`'s 10 MB DLQ warning and the
-connector's 2,000-line `FAILED_REPLAY_BACKLOG_ALERT` by roughly 9–18×. Both clear when the
-queue drains (§5), and the 50 MB DLQ cap is not at risk.
+**Two more alerts will fire, and both are expected.** The ingest rate is falling: `n_tup_ins`
+on `OBS_OLD` gave ~10 observations/s over nine minutes on the morning of 2026-12-16, and
+**5.2/s** over 34 minutes that afternoon, after Sensor.Community noise ingest was switched off
+the same day. Plan for the higher figure and be unsurprised by half of it: a 30-minute window
+queues **9,000–18,000 DLQ lines ≈ 3–7 MB**, a full breaker cooldown ~18,000–36,000 lines
+≈ 6–14 MB. The connector's 2,000-line `FAILED_REPLAY_BACKLOG_ALERT` fires either way, by
+5–18×. `server-health`'s 10 MB DLQ warning only fires at the upper end — **its silence is not
+evidence that the DLQ is empty**; read the byte count in §5 instead. Both clear when the queue
+drains (§5), and the 50 MB DLQ cap is not at risk.
 
 Mail goes to the ops mailbox. Either pause the server-2 check in the Healthchecks.io dashboard
 for the duration (needs the owner's account), or pre-announce the email so it is not mistaken
@@ -797,19 +800,23 @@ What happens:
 2. While open, every task goes to the DLQ at `/app/data/failed_observations.jsonl` inside
    `geo-insights-connector-1` (volume `connector_data`) with error `circuit_open`, and no HTTP
    is attempted. High-water marks still advance, so nothing is re-fetched — **the DLQ is the
-   only buffer.** It was 0 bytes on 2026-12-16. Ingest measures ~**10 observations/s**
-   (598/min, from `n_tup_ins` on `OBS_OLD`) and the DLQ writes one line per observation, so
-   expect roughly **18,000 lines / 5–7 MB per 30 min**, and ~36,000 lines / 11–14 MB if the
-   full cooldown runs. Comfortably under the 50 MB cap; **over** the 10 MB `server-health`
-   warning and well over the 2,000-line `FAILED_REPLAY_BACKLOG_ALERT` (§2.4).
+   only buffer.** It was 0 bytes on 2026-12-16. Ingest measured ~**10 observations/s** that
+   morning and **5.2/s** that afternoon, once Sensor.Community noise ingest was switched off
+   — both from `n_tup_ins` on `OBS_OLD`, the second over 34 min, so treat the pair as a range
+   rather than a trend and re-measure on the day (command below). The DLQ writes one line per
+   observation, so expect **9,000–18,000 lines / 3–7 MB per 30 min**, and 18,000–36,000 lines
+   / 6–14 MB if the full cooldown runs. Comfortably under the 50 MB cap; well over the
+   2,000-line `FAILED_REPLAY_BACKLOG_ALERT`, and only **at or near** the 10 MB `server-health`
+   warning rather than clearly past it (§2.4).
 3. The cooldown is **not** shortened when the host returns. The breaker goes half-open only
    after a full 1800 s, so direct pushes resume **up to 30 min after FROST is healthy**. One
    failed cycle in half-open re-opens it for another full 1800 s.
-4. Replay drains 500 lines a pass — which at ~18,000 lines is **36 passes, not five**. But it
-   is not 900 s a pass while it is behind: when a pass leaves ≥500 lines waiting, the loop
-   drops to **60 s** until it catches up (`drain_fast`, `app/main.py`). So the real tail is
-   about **35–40 min of draining**, plus up to 15 min before the first pass. **Expect full
-   catch-up roughly 1–1.5 h after FROST is back**, with Monitor latest-values late until then.
+4. Replay drains 500 lines a pass — which at 9,000–18,000 lines is **18–36 passes, not five**.
+   But it is not 900 s a pass while it is behind: when a pass leaves ≥500 lines waiting, the
+   loop drops to **60 s** until it catches up (`drain_fast`, `app/main.py`). So the real tail
+   is about **20–40 min of draining**, plus up to 15 min before the first pass. **Expect full
+   catch-up somewhere between 45 min and 1.5 h after FROST is back**, with Monitor
+   latest-values late until then.
 
 Watch it drain, read-only:
 
@@ -817,6 +824,18 @@ Watch it drain, read-only:
 ssh -i ~/.ssh/id_hetzner root@168.119.181.157 \
   'docker exec geo-insights-connector-1 sh -c "wc -c < /app/data/failed_observations.jsonl"; \
    docker exec geo-insights-connector-1 sh -c "tail -3 /app/data/validation/incidents.jsonl"'
+```
+
+Re-measure the ingest rate the same way the figures above were taken — run this twice a few
+minutes apart and divide the difference by the elapsed seconds. The counter resets if
+`frost-frost-db-1` restarts, so take both samples from the same uptime:
+
+```bash
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
+  'docker exec -i frost-frost-db-1 psql -U sensorthings -d sensorthings -At -f -' <<'SQL'
+SELECT now() AT TIME ZONE 'UTC', sum(n_tup_ins)
+FROM pg_stat_user_tables WHERE relname LIKE 'OBS%';
+SQL
 ```
 
 You want the DLQ at 0 bytes and a `circuit_close` incident. Pre-existing noise to ignore:
@@ -901,6 +920,16 @@ an **unmeasured** amount of time (§2.1). Note that a full restore brings the pa
 and `OBS_DS_PHENTIME`'s leaves along, but a data-only restore into a FROST-created schema
 brings neither — run the leaf check in §4.5 and expect an unpartitioned `OBSERVATIONS`
 underneath it.
+
+**A restore into a non-empty target fails in a way that looks worse than it is.** On
+2026-12-15 a restore test failed with
+`pg_restore: error: could not execute query: ERROR: schema "tiger" already exists` — PostGIS
+creates `tiger`, `tiger_data` and `topology`, and restoring a dump taken from a PostGIS
+database on top of them collides. The retry 38 s later succeeded and both runs on 2026-12-16
+were clean, so that error is **not** a corrupt dump. Under pressure, do not read it as one.
+Restore into a genuinely empty data directory, or use `--clean --if-exists`, and verify by row
+counts (`DATASTREAMS`, `THINGS`, `SENSORS`) the way `frost-restore-test` does rather than by
+`pg_restore` exiting quietly.
 
 Also kept and costing nothing: `rollback.sql` for the partition switch, in `/tmp` on the host
 and in `frost-frost-db-1:/tmp`.
