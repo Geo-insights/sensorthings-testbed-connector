@@ -199,6 +199,11 @@ Why this date and not another:
 - **Not before 2026-12-18.** The date gate above clears only on 12-17 03:20Z; 12-23 gives the
   hardened backup six consecutive scheduled runs and a restore test before anything is
   stopped.
+- **Not before 12-21 either, on a second gate.** `frost-restore-test` runs `04:10 Monday`, and
+  the volume-leak fix in it was also installed by hand (2026-12-16). Its **first scheduled run
+  is 2026-12-21 04:10Z**. The prep slot that morning is deliberately placed *after* it, so by
+  the time anything is powered off both repairs have proven themselves on their own schedule
+  rather than only in a run done by hand. Moving the window earlier than 12-21 gives that up.
 - **Not 12-18 or any Friday.** A failure would be debugged into a weekend.
 - **Not 12-20.** The WBSO deadline, and a Sunday.
 - **Not 12-22.** `OBS_OLD`'s upper bound *is* 2026-12-22 — that is the day new rows start
