@@ -16,6 +16,8 @@ back after a rebuild.
 | [`frost-backup`](frost-backup) | Dumps this database, run **on server 1** so nothing is written here. |
 | [`frost-restore-test`](frost-restore-test) | Restores the newest meta dump into a throwaway PostgreSQL and counts it. |
 | [`frost-log-cleanup`](frost-log-cleanup) | Deletes FROST request logs older than 7 days, daily. |
+| [`frost-offsite`](frost-offsite) | Pushes the backups to the Hetzner Storage Box with restic, run **on server 1**. |
+| [`rescale-runbook.md`](rescale-runbook.md) | How to move this server to a bigger disk: decisions, the clean stop, the console steps, verification. |
 
 ## OBS_DS_PHENTIME
 
