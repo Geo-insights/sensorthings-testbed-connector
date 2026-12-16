@@ -184,6 +184,43 @@ an unproven backup script.
 ssh -i ~/.ssh/id_hetzner root@168.119.181.157 'journalctl -t frost-backup -t frost-backup-cron --since "-30h" --no-pager | tail -20'
 ```
 
+### The booked window
+
+Chosen on 2026-12-16 and in the calendar:
+
+| When (UTC) | What | Runbook |
+|---|---|---|
+| **Mon 2026-12-21, 10:00** | Compose + boot changes, two days of soak | §2.6, §2.7 |
+| **Tue 2026-12-22, 15:00** | Pre-checks | §2.1–2.5 |
+| **Wed 2026-12-23, 09:00–11:00** | **The window** | §3, §4 |
+
+Why this date and not another:
+
+- **Not before 2026-12-18.** The date gate above clears only on 12-17 03:20Z; 12-23 gives the
+  hardened backup six consecutive scheduled runs and a restore test before anything is
+  stopped.
+- **Not 12-18 or any Friday.** A failure would be debugged into a weekend.
+- **Not 12-20.** The WBSO deadline, and a Sunday.
+- **Not 12-22.** `OBS_OLD`'s upper bound *is* 2026-12-22 — that is the day new rows start
+  landing in `OBS_20261222` instead. Don't change the write path's shape and the host on the
+  same day.
+- **Not 12-25/26, and not 12-28/29.** Christmas, and 12-28 already carries the FROST
+  data-repair archive deletion.
+- **Comfortably before the floor.** At the measured 0.50 GB/day the disk is at roughly 10.5 GB
+  free on 12-23 — about nine days of margin before `MIN_FREE_GB`, and three weeks before the
+  disk fills.
+- **09:00–11:00 UTC** is clear of every cron row above, inside Hetzner's support hours for
+  §3.9, and leaves the whole afternoon for the connector's 1–1.5 h catch-up tail.
+
+The host's clock is UTC — `systemctl list-timers` prints `NextElapseUSecRealtime` in local
+time and printed `UTC`, and the backup journal timestamps agree — so every time in this
+runbook is both UTC and wall-clock on the server. In the owner's calendar the window reads
+10:00–12:00 CET.
+
+If the window has to move: Mon 2026-12-21 is the only earlier weekday that still clears the
+date gate, at the cost of the two-day soak on §2.6. After Christmas, Wed 2026-12-30 works but
+leaves only two days of margin before the alert floor.
+
 ---
 
 ## 2. Pre-checks, the day before
