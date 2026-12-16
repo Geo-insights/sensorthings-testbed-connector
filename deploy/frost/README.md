@@ -15,7 +15,9 @@ back after a rebuild.
 | [`progress.sql`](progress.sql) | A running build and the session it waits for. Read-only. |
 | [`frost-backup`](frost-backup) | Dumps this database, run **on server 1** so nothing is written here. |
 | [`frost-restore-test`](frost-restore-test) | Restores the newest meta dump into a throwaway PostgreSQL and counts it. |
-| [`frost-log-cleanup`](frost-log-cleanup) | Deletes FROST request logs older than 7 days, daily. |
+| [`frost-log-cleanup`](frost-log-cleanup) | Deletes FROST request logs older than 2 days (`-mtime +1`), daily. |
+| [`frost-offsite`](frost-offsite) | Pushes the backups to the Hetzner Storage Box with restic, run **on server 1**. |
+| [`rescale-runbook.md`](rescale-runbook.md) | How to move this server to a bigger disk: decisions, the clean stop, the console steps, verification. |
 
 ## OBS_DS_PHENTIME
 
@@ -35,10 +37,21 @@ rows, and these readers run into the database's 60 s `statement_timeout`:
   `latest_many`) and monitoring's (`monitoring_module/services/frost_reads.py`):
   `ORDER BY "PHENOMENON_TIME_START" DESC LIMIT 1` per Datastream.
 
-Production, 2026-11-20: the index is valid, 951 MB, with 1.19 M scans, on an
-`"OBSERVATIONS"` of 22.3 M rows (8 GB table, 10 GB with indexes). FROST created the schema on
-2026-11-11; this index was added by hand afterwards. The definition above is copied from
-production's `pg_indexes`.
+> **Since 2026-12-15 this is a *partitioned* index.** `"OBSERVATIONS"` is RANGE-partitioned
+> on `"PHENOMENON_TIME_START"`, so `OBS_DS_PHENTIME` on the parent is a partitioned index: 0
+> bytes, a null scan count, and `pg_get_indexdef` returns the `ON ONLY` form. The data lives
+> in the per-partition leaves. `CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY` are
+> both rejected on a partitioned index, and a plain `DROP INDEX` on the parent takes every
+> leaf with it — including the ~5.9 GB one on `OBS_OLD`. Check and repair **per partition**;
+> see §4.5 of [`rescale-runbook.md`](rescale-runbook.md) for the query and the repair.
+> `obs_ds_phentime.sql` and `check_obs_ds_phentime.sql` below predate partitioning and are
+> kept for a rebuild from empty, where the parent index is created before any data exists.
+
+Production, 2026-12-16 (after partitioning): the parent index is valid at 0 bytes; its leaves
+are valid, `OBS_OLD_DS_PHENTIME` at ~5.9 GB with 879 k scans and the five weekly leaves at
+8 kB each, on an `"OBSERVATIONS"` of ~100 M rows (52 GB across the partitions). FROST created
+the schema on 2026-11-11; this index was added by hand afterwards. The definition above is
+copied from production's `pg_indexes` as it read before partitioning.
 
 ### When to run it
 
@@ -97,7 +110,7 @@ It exits 0 only when the index is valid at the end, otherwise 3 with an `ERROR:`
 | `ERROR:` | Meaning, what to do |
 |----------|---------------------|
 | `public."OBSERVATIONS" does not exist` | FROST has not created its tables yet. Start `frost-server`, wait until it answers, run it again. |
-| `an index "OBS_DS_PHENTIME" exists with another definition` | Someone made a different index under this name. Find out why; drop it by hand (`DROP INDEX CONCURRENTLY public."OBS_DS_PHENTIME";`) only if it is not needed, then run it again. |
+| `an index "OBS_DS_PHENTIME" exists with another definition` | On a partitioned `"OBSERVATIONS"` this is expected and not a fault — the `ON ONLY` form differs from the definition above; stop and use the per-partition check instead (see the note above). On an unpartitioned table it means someone made a different index under this name: find out why, and drop it by hand only if it is not needed. **Never `DROP INDEX` the parent while the table is partitioned** — it drops all six leaves. |
 | `canceling statement due to statement timeout`, or the connection dropped | The build stopped halfway and left an invalid index (`valid = f`). Run it again: it drops the leftover and builds anew. |
 
 ### On a full table
