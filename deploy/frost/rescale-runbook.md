@@ -58,9 +58,10 @@ There is no filesystem-level rollback either. The data directory is a plain dire
 single `/dev/sda1` (`/var/lib/docker/volumes/frost_frost_pgdata/_data`, 53 GB) — no LVM, no
 separate volume. **The only rollback is the pg_dump chain** (§7).
 
-### D3 — Decide whether to prove the FROST restart first
+### D3 — Prove the FROST restart first (DONE 2026-12-16)
 
-This is the single most valuable thing on this page.
+This was the single most valuable thing on this page. It has been done; the result is at the
+bottom of this section. The reasoning is kept because it is what the result confirms.
 
 `frost-frost-server-1` has `RestartCount=0` and has been running since **2026-11-11 15:30Z**.
 `OBSERVATIONS` was converted to a RANGE-partitioned table on **2026-12-15 20:46Z**. FROST has
@@ -86,13 +87,42 @@ holding the changelog lock** — not data corruption. PostgreSQL rejects the DDL
 would be harmful on a partitioned parent (a primary key that does not include the partition
 key, for one) outright.
 
-**Recommended: restart `frost-server` alone, on an ordinary afternoon, before the rescale is
-scheduled.** It costs a few minutes of API downtime and converts the biggest unknown in this
-whole operation into a fact.
+**Done — and it came back clean.** `frost-server` was restarted alone on **2026-12-16 at
+13:53Z**, against the partitioned table, with everything else left running. The biggest unknown
+on this page is now a fact.
+
+| Step | Measured |
+|---|---|
+| `docker compose restart frost-server` returns | 10 s |
+| Tomcat `Server startup in` | 13.5 s |
+| Healthcheck reports `healthy` | **21 s** after start |
+| Liquibase changesets applied | **0**, in all eight changelog passes |
+| `databasechangeloglock` afterwards | `locked=false` |
+| `databasechangelog` afterwards | 130 rows, 0 NULL md5, newest still 2026-11-11 15:30:14 |
+| Invalid indexes afterwards | 0 |
+| Partitions afterwards | 6, each with a valid attached `OBS_DS_PHENTIME` leaf |
+| `v1.1` / `v2.0` roots | 401 (the pass, anonymous read is off) |
+| Connector | DLQ 0 bytes before and after, no `circuit_open`, 0 FROST errors in its log |
+
+Liquibase printed `Run: 0 / Filtered out: 0` for every pass — core.xml, plugincoremodel and
+pluginactuation (each twice, persistence and auth), then sta1 and opencitysense. It took the
+lock, validated the checksums, wrote nothing, released the lock. Exactly as predicted above.
+
+Two `SEVERE` lines appear in the log and are **not** failures: Tomcat's ThreadLocal-leak
+warnings while *unloading* the old webapp, and `Unable to create directory for deployment:
+[/usr/local/tomcat/conf/Catalina/localhost]`, which this image prints on every boot.
+
+**What this does not prove.** `frost-db` stayed up throughout, so this is FROST against a *warm*
+database with a warm page cache. The rescale window restarts PostgreSQL too, cold, on 53 GB with
+3.7 GB of RAM and no swap. The database half of the §3.8 estimate is still unmeasured; the FROST
+half is now known to be ~21 s once the database answers.
+
+It was also cheap enough to repeat: 21 s of downtime never reached the connector's
+three-failed-cycles threshold, so none of the breaker/DLQ/replay arithmetic in §5 came into
+play. To run it again:
 
 ```bash
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose restart frost-server'
-# then watch it come healthy (expect up to ~5 min: start_period 60s, interval 10s, retries 30)
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
   'docker logs --tail 80 frost-frost-server-1; docker inspect -f "{{.State.Health.Status}}" frost-frost-server-1'
 ```
@@ -423,6 +453,13 @@ healthy; `mcp` depends on `frost-server` healthy. `frost-server`'s healthcheck i
 `start_period 30s, interval 60s, retries 3` (another 1.5–3.5 min). **`frost.geo-insights.nl`
 can be dark for 5–8 minutes after `up -d` on a perfect boot.** Do not declare failure at
 minute three.
+
+That 5–8 minutes is still the number to plan against, but part of it is now measured rather
+than assumed. In the 2026-12-16 restart (§0 D3), `frost-server` went from started to `healthy`
+in **21 seconds** — against a database that was already up. So on a good boot the long pole is
+PostgreSQL opening 53 GB with a cold cache, not FROST deploying its webapp. If FROST itself is
+still not healthy four minutes in, something is wrong with the database underneath it, and §7
+is the place to go — not another minute of waiting.
 
 ---
 
