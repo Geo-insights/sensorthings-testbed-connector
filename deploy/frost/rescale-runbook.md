@@ -2,8 +2,9 @@
 
 `49.12.222.122` (`geo-insights-frost`) runs the whole FROST stack from `/opt/frost`: the
 PostgreSQL/PostGIS database, FROST-Server 2.8.2, the MCP server and Caddy. Its single 80 GB
-disk was **82 % full on 2026-12-16** (14 GB free) and grows about **0.5 GB/day**, so it fills
-around **2027-01-04/05** — three weeks before `OBS_OLD` can be dropped (2027-01-26). Every
+disk was **82 % full on 2026-12-16** (14 GB free) and grows about **0.5 GB/day**. At that rate
+free space crosses the 6 GB `MIN_FREE_GB` alert floor around **2027-01-01** and the disk fills
+completely around **2027-01-13** — both before `OBS_OLD` can be dropped (2027-01-26). Every
 cheaper lever has been measured and spent: see
 [`../../docs/designs/lasting-sensor-storage.md`](../../docs/designs/lasting-sensor-storage.md).
 Rescaling the server to a type with a 160 GB disk is the one remaining fix.
@@ -13,11 +14,17 @@ sequence, the console steps, growing the partition, the two config changes worth
 the stack is down, what to verify, and what the rest of the platform does meanwhile.
 
 **Expected cost:** about **30 minutes** of FROST being unreachable, then a stale-data tail of
-**1.5–2 hours** while the connector's circuit breaker closes and its dead-letter queue drains.
-No observations are lost in that window as long as the connector keeps running untouched.
+roughly **1–1.5 hours** while the connector's circuit-breaker cooldown expires (up to 30 min)
+and its dead-letter queue drains (~35–40 min — the replay loop speeds up to 60 s a pass while
+it is behind, §5). No observations are lost in that window as long as the connector keeps
+running untouched.
 
 > Every fact below was measured on the two servers on **2026-12-16** unless marked UNKNOWN or
 > dated otherwise. Re-check the ones marked **CHECK AGAIN** on the day; the rest are structural.
+>
+> **Run every command here from Git Bash or WSL, never PowerShell.** They use heredocs, `$(…)`,
+> single-quoted remote commands and `&&` chains. PowerShell 5.1 — what this laptop has — parses
+> none of that, and its `curl` is an alias for `Invoke-WebRequest` with different flags.
 
 ---
 
@@ -25,9 +32,9 @@ No observations are lost in that window as long as the connector keeps running u
 
 ### D1 — Confirm the current server type and the target
 
-`nproc` on server 2 prints **2**, and the host has 3.7 GiB RAM and an 80 GB disk. That does not
-match CPX22 (3 vCPU / 4 GB / 80 GB); it is the shape of a 2-vCPU plan. The instance metadata
-and DMI do not expose the plan name, so **the console is the only authority**. Open the server
+`nproc` on server 2 prints **2**, and the host has 3.7 GiB RAM and an 80 GB disk — exactly the
+shape of a **CPX22**. The instance metadata and DMI do not expose the plan name, and other
+80 GB types exist, so **the console is the only authority**. Open the server
 in the Hetzner Cloud Console → *Rescale* and read the current type off the dialog before
 picking a target.
 
@@ -158,8 +165,15 @@ Also avoid:
   updates are pending, including `docker-ce 29.9.3 → 29.10.2` and `containerd.io 2.4.2 → 2.4.3`.
   If it fires near the window, dockerd restarts the containers under you.
 
-**A midday or early-evening UTC window clears all of it.** Do it on a weekday so someone is
-awake, and not so late that the disk has eaten the 14 GB of headroom you need (§4.6).
+**Avoiding that last one by the clock is not enough.** Both `apt-daily.timer` and
+`apt-daily-upgrade.timer` are `Persistent=yes` with randomised delays (1 h and 12 h), so a
+trigger missed while the host is powered off fires **minutes after boot** — in the middle of
+verification, with `docker-ce` in the queue. §2.7 masks them for the window.
+
+**A midday or early-evening UTC window clears the rest.** Do it on a weekday so someone is
+awake, and early enough in the month that the disk still has headroom: the floor is
+**2027-01-01**, when free space crosses `MIN_FREE_GB` and `server-health` starts alerting on
+its own.
 
 **One date gate:** the hardened `frost-backup` was installed by hand on 2026-12-16 10:31Z and
 its **first scheduled run is 2026-12-17 03:20Z**. Let that run and confirm
@@ -200,7 +214,9 @@ and no index was invalid or building.
 **CHECK AGAIN, and this one has a deadline:** `OBS_OLD` has `n_mod_since_analyze = 8,137,523`
 against an autoanalyze threshold of about **10.0 M**, with `last_autoanalyze` NULL. **An
 autoanalyze of the 38 GB `OBS_OLD` is due within roughly 2–3 days of 2026-12-16.** It adds
-heavy read I/O. If it is running when you want to stop, **wait it out — do not kill it.**
+heavy read I/O. If it is running when you want to stop, **wait it out — do not kill it.** If
+it is still running 20 minutes into your window, abandon the attempt and reschedule: nothing
+has been stopped yet, so that costs nothing.
 
 ```bash
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
@@ -225,6 +241,13 @@ from server 2 every 15 min; the check has a 1 h period and 30 min grace, so a 30
 should *not* trigger the missing-ping alert on its own. What **will** likely fire after the
 reboot is **"FROST: no new observation since the previous check"**, because the connector's
 breaker can stay open for up to 30 min and replay is 15-min paced. It clears by itself.
+
+**Two more alerts will fire, and both are expected.** At the measured ingest rate of ~10
+observations/s (598/min, from `n_tup_ins` on `OBS_OLD` over nine minutes on 2026-12-16), a
+30-minute window queues about **18,000 DLQ lines ≈ 5–7 MB**; a full breaker cooldown takes that
+to ~36,000 lines ≈ 11–14 MB. That crosses `server-health`'s 10 MB DLQ warning and the
+connector's 2,000-line `FAILED_REPLAY_BACKLOG_ALERT` by roughly 9–18×. Both clear when the
+queue drains (§5), and the 50 MB DLQ cap is not at risk.
 
 Mail goes to the ops mailbox. Either pause the server-2 check in the Healthchecks.io dashboard
 for the duration (needs the owner's account), or pre-announce the email so it is not mistaken
@@ -251,6 +274,89 @@ for the afternoon.
 Monitoring's own legacy alert loop is off (`ALERTS_ENABLED=false`, from project notes, not
 re-verified).
 
+**2.6 — Make the two compose changes now, days early, not in the window.** They were first
+written as a step inside the window. That is wrong for the one that matters:
+`stop_grace_period` is fixed at container **creation**, so applying it during the window means
+it takes effect only *after* the stop it was meant to protect. Log-driver options are the same
+— `docker compose restart` does not re-read them. Both need a recreate.
+
+A recreate costs what D3 measured: `frost-server` healthy again **21 s** after start, well
+inside the connector's three-failed-cycles threshold. Do it on an ordinary afternoon, so a
+compose typo is a two-minute problem instead of a second failure during a power-off window.
+
+Edit `/opt/frost/docker-compose.yml` on the server — it is **not** a git checkout; the compose
+file, `Caddyfile`, `.env` and `mcp.env` are hand-kept there. Take a dated copy first, the way
+`/opt/frost/docker-compose.yml.bak-20261208-oauth` already shows.
+
+**(a) Cap the json logs.** `/etc/docker/daemon.json` does not exist and no service has a
+`logging:` stanza, so the daemon default applies: `json-file` with **no `max-size` and no
+`max-file`**. Today's json logs are small — 6.2 MB (frost-db), 2.8 MB (caddy), 0.7 MB (mcp),
+7 kB (frost-server, truncated by hand on 2026-12-16) — and together grow well under 0.5 MB/day.
+This is a seatbelt against a future log storm, not a fix for anything currently growing.
+Define the anchor **above** `services:` and reference it from all four services; an alias that
+appears before its anchor is a parse error, and an anchor nobody references changes nothing:
+
+```yaml
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  frost-db:
+    logging: *default-logging
+    # … and the same one line in frost-server, mcp and caddy
+```
+
+> **This does not touch the log that is actually big.** Tomcat's own access log lives *inside*
+> `frost-frost-server-1` at `/usr/local/tomcat/logs` — 713 MB, growing ~240 MB/day — and the
+> json driver never sees it. That one is `frost-log-cleanup`'s job.
+
+**(b) Give Postgres a real stop budget**, so the next unplanned stop is not a 10-second race:
+
+```yaml
+  frost-db:
+    stop_grace_period: 10m
+```
+
+Optional while you are in there: `shm_size: 1gb` on `frost-db`. The container runs on Docker's
+default 64 MB `/dev/shm` and already logged
+`could not resize shared memory segment … No space left on device` on 2026-12-16 00:28Z.
+
+Then validate, apply, and **prove it took** — `docker compose config -q` alone is not a check,
+because an unreferenced anchor passes it with exit 0:
+
+```bash
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose config -q && echo COMPOSE_OK'
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose up -d'
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose config --format json' \
+  | python3 -c 'import json,sys; s=json.load(sys.stdin)["services"]; print({k: v.get("logging",{}).get("options") for k,v in s.items()})'
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
+  'docker inspect -f "{{.Name}} {{.HostConfig.LogConfig.Config}} {{.Config.StopTimeout}}" $(docker ps -q)'
+```
+
+Want all four containers reporting `map[max-file:3 max-size:10m]`, and `frost-db` reporting a
+600-second stop timeout. `python3` is on the server; `jq` is not.
+
+**2.7 — Prepare the boot, the day before.** Two one-line changes decide whether the first boot
+after the rescale is survivable.
+
+*Mask the apt timers*, so a `Persistent=yes` catch-up does not restart dockerd while you are
+verifying (§1):
+
+```bash
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
+  'systemctl disable --now apt-daily.timer apt-daily-upgrade.timer; systemctl list-timers "apt-daily*" --all --no-pager'
+```
+
+*Make the GRUB menu reachable.* §3.6 offers the old `-30` kernel as your fallback if `-48`
+misbehaves — but `/etc/default/grub` has `GRUB_DEFAULT=0`, `GRUB_TIMEOUT=0` and
+`GRUB_TIMEOUT_STYLE=hidden`, so no menu is ever drawn and that fallback does not exist. Set
+`GRUB_TIMEOUT=10` and `GRUB_TIMEOUT_STYLE=menu`, run `update-grub`.
+
+Both are reverted in §8. Neither restarts a container.
+
 ---
 
 ## 3. The window
@@ -258,19 +364,50 @@ re-verified).
 Timings below are measured or bounded, not guesses. Keep a second SSH session open the whole
 time, and keep the Hetzner Console tab open — it is your out if SSH stops answering.
 
+**Everything up to and including 3.3 is reversible.** Through 3.2 you can bring the stack back
+with `docker compose start frost-db frost-server mcp caddy`; after 3.3 you can power the server
+on from the console and do the same. From **3.4** — the moment you confirm the rescale — there
+is no way back except a restore (§7.3). Abort cleanly rather than improvise.
+
+### 3.0 Confirm the target is actually buyable (~2 min, stack still up)
+
+Do this **before anything stops.** D1 established that the console is the only authority on the
+current type, and that every CPX and CX type read *"currently unavailable"* on the public
+pricing pages at the time of writing — that is per-location stock, and fsn1-dc14 is not
+guaranteed. Open the server in the Hetzner Cloud Console → *Rescale* and check, with everything
+still running:
+
+1. the current type is what D1 expects;
+2. the 160 GB target (CPX32, or CPX31 / CX43) is **selectable**, not greyed out;
+3. the dialog offers *increasing* the disk, not only "keep your current disk size".
+
+If any of the three fails, **stop here and reschedule.** Nothing has been touched and nothing
+needs undoing. The alternative — discovering it in §3.4 with the host already powered off — is
+an outage for nothing.
+
 ### 3.1 Fresh backup first (~8 min)
 
 Take it **on server 1**, pulling. Never dump onto server 2: it has 14 GB free and a local dump
 is how the 2026-12-12 outage started.
 
+Run it detached, not in a foreground SSH session: it takes 7–8 minutes, and a connection that
+drops mid-dump leaves you guessing whether it finished.
+
 ```bash
-ssh -i ~/.ssh/id_hetzner root@168.119.181.157 '/usr/local/sbin/frost-backup full'
+ssh -i ~/.ssh/id_hetzner root@168.119.181.157 \
+  'systemd-run --unit=frost-backup-window --collect /usr/local/sbin/frost-backup full'
 ssh -i ~/.ssh/id_hetzner root@168.119.181.157 'journalctl -t frost-backup --since "-20m" --no-pager | tail -5'
 ```
 
-Expect `ok full 2.8G in ~460s, NG free before, 2 kept`. The dump holds an open REPEATABLE READ
+**Do not proceed until this run's last journal line starts with `ok full`.** Expect
+`ok full 2.8G in ~460s, NG free before, 2 kept`. The dump holds an open REPEATABLE READ
 transaction on server 2 for its whole run — **let it finish completely before step 3.2.**
 Optionally push it offsite too (`/usr/local/sbin/frost-offsite`, ~73 s for 5.4 GiB).
+
+**If it fails, stop and fix it.** `frost-backup` prunes old fulls down to `KEEP_FULL-1`
+*before* it writes the new one, so a failed run has already removed the second-oldest copy. You
+still have `frost-full-20261215T200727Z.dump` and the restic copy — but you are one deep now,
+not two, and that is not the depth to start an irreversible change on.
 
 ### 3.2 Stop the stack, cleanly (~2 min)
 
@@ -278,9 +415,20 @@ This is the step that can hurt. There is **no `stop_grace_period` anywhere in
 `/opt/frost/docker-compose.yml`** and `.Config.StopTimeout` is nil, so a plain
 `docker compose stop` gives Postgres **10 seconds** before SIGKILL. The container's
 `StopSignal` is **SIGINT**, which is Postgres's *fast* shutdown — the right signal, the wrong
-budget. The shutdown checkpoint may have to flush up to ~169 MB of dirty shared buffers
-(21,592 dirty buffers observed per cycle), unthrottled. Ten seconds is probably enough most of
-the time, and definitely not guaranteed.
+budget. The shutdown checkpoint flushes whatever is dirty, unthrottled; the six
+`checkpoint complete` lines before this was written ranged **2,970–14,304 buffers (~23–112 MB)**.
+Ten seconds is probably enough most of the time, and definitely not guaranteed.
+
+**Make that checkpoint nearly free first.** One manual checkpoint immediately before the stop
+leaves the shutdown one almost nothing to do:
+
+```bash
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
+  'docker exec -i frost-frost-db-1 psql -U sensorthings -d sensorthings -c "CHECKPOINT;"'
+```
+
+If §2.6 was done, `frost-db` already carries `stop_grace_period: 10m` and the `-t` flags below
+are belt-and-braces. If it was skipped, they are the whole protection.
 
 ```bash
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && \
@@ -296,8 +444,12 @@ ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
   'docker logs --tail 20 frost-frost-db-1; docker inspect -f "{{.State.Status}} {{.State.ExitCode}}" frost-frost-db-1'
 ```
 
-**You must see `database system is shut down` and `exited 0`.** If you do not, start the DB
-again and stop it again with a longer `-t`; do not proceed.
+**You must see `database system is shut down` and `exited 0`.** If you do not: start it again
+(`docker compose start frost-db`), let recovery finish, `CHECKPOINT;`, and stop it again with a
+longer `-t`. **If the second attempt is still not clean, do not halt the host.** Bring the
+stack up, verify it is healthy, and reschedule. PostgreSQL does recover from a SIGKILL — it did
+on 2026-12-12 — but a rescale window is not where you find that out, and nothing up to this
+point is irreversible.
 
 Two things never to do here:
 
@@ -316,6 +468,10 @@ Use the OS. **Do not use the console's "Power off"** — that is an immediate ha
 OS poweroff is only a fallback here: `docker.service` has no `--shutdown-timeout`, so dockerd's
 default **15 s shared across all four containers** would apply, which is why 3.2 stops them
 by hand first.
+
+The SSH session dies mid-command; that is the expected output, not an error. **Watch the
+console until the server reads `off` before you open the rescale dialog** — a rescale started
+against a host that is still shutting down is a hard cut by another name.
 
 ### 3.4 Rescale in the console (~5–10 min)
 
@@ -349,9 +505,10 @@ GPT backup header after it; and the 2026-11-11 boot logged
 `config-growpart: SUCCESS`, `Resizing / (ext4) using resize2fs /dev/sda1`,
 `Resized root filesystem (type=ext4, val=True)`.
 
-The caveat: that 2026-11-11 run had nothing to grow, so it proves the mechanics, not a real
-grow. The current `cloud-init.log` was rotated on 2026-12-13, so the latest boot left no
-evidence either.
+The caveat: 2026-11-11 **is** the latest boot — the host has been up 35 days — and that run
+had nothing to grow. (The evidence is in `/var/log/cloud-init.log.1`, rotated since.) So it
+proves the mechanics fire on every boot, not that they have ever grown a real partition here.
+Verify, don't assume.
 
 **If `/` is still about 75G, do it by hand.** Both work online on a mounted ext4 root:
 
@@ -377,54 +534,30 @@ Two things change under you on this first boot, and both are expected:
   2026-12-10; the host has run `7.0.0-30-generic` for 35 days; `linux-image-7.0.0-48-generic`
   is installed and `GRUB_DEFAULT=0` with a hidden zero timeout will pick it. New `libc6` and
   `dbus` come with it. Ubuntu 26.04 is young, so treat `-48` as untested here. The `-30` kernel
-  stays in GRUB's *Advanced options*, reachable from the console if you need it.
+  stays in GRUB's *Advanced options* — but **only if §2.7 made the menu visible**. With the
+  stock `GRUB_TIMEOUT=0` / `GRUB_TIMEOUT_STYLE=hidden` no menu is ever drawn and that fallback
+  does not exist.
 - **The containers do not come back by themselves.** `restart: unless-stopped` means an
   **explicitly stopped** container stays stopped across a dockerd restart. After step 3.2 all
   four are flagged user-stopped. **You must bring them up (3.8), or FROST stays down with no
   error anywhere.** This is the silent-outage trap in this runbook.
 
-### 3.7 The two config changes worth making now (~2 min)
+### 3.7 Confirm the compose changes are still in place (~1 min)
 
-Both need the containers recreated, which is exactly what you are about to do anyway. Make
-them **after** 3.5 has confirmed the bigger disk, never before — a compose typo should not be
-able to add a second failure to a power-off window.
-
-Edit `/opt/frost/docker-compose.yml` on the server (it is **not** a git checkout; the compose
-file, `Caddyfile`, `.env` and `mcp.env` are hand-kept there). Take a dated copy first, the way
-`/opt/frost/docker-compose.yml.bak-20261208-oauth` already shows.
-
-**(a) Cap the json logs.** `/etc/docker/daemon.json` does not exist and no service has a
-`logging:` stanza, so the daemon default applies: `json-file` with **no `max-size` and no
-`max-file`**. The logs are small today (9.4 MB across all four) only because
-`frost-frost-server-1`'s 831 MB json log was truncated by hand on 2026-12-13; it grows back at
-about 30 MB/day. Add an anchor and reference it from all four services:
-
-```yaml
-x-logging: &default-logging
-  driver: json-file
-  options:
-    max-size: "10m"
-    max-file: "3"
-```
-
-**(b) Give Postgres a real stop budget**, so the next unplanned stop is not a 10-second race:
-
-```yaml
-  frost-db:
-    stop_grace_period: 10m
-```
-
-Optional while you are in there: `shm_size: 1gb` on `frost-db`. The container runs on Docker's
-default 64 MB `/dev/shm` and already logged
-`could not resize shared memory segment … No space left on device` on 2026-12-16 00:28Z.
-
-Then, before bringing anything up:
+The two changes — capped json logs and `stop_grace_period: 10m` on `frost-db` — should already
+be live from **§2.6**, applied days ago and proven with a recreate. All that is left here is to
+confirm the file is what you expect before bringing anything up:
 
 ```bash
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose config -q && echo COMPOSE_OK'
 ```
 
-### 3.8 Start the stack (~5–8 min to HTTPS)
+**Do not edit compose now.** If §2.6 was skipped, skip it here too and make the change on an
+ordinary afternoon afterwards: a typo in a freshly rebooted, half-verified stack is a second
+failure stacked on the first, and the `stop_grace_period` it would add protects a stop that has
+already happened.
+
+### 3.8 Start the stack (~2–4 min to HTTPS)
 
 ```bash
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose up -d'
@@ -434,6 +567,21 @@ ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose up 
 `/opt/frost/sensorthings-testbed-connector`; a rebuild needs network and disk and has no place
 in this window. Plain `up -d` reuses the existing local image and recreates only what the
 config hash changed.
+
+**`up -d` blocks here, and it can leave the stack half-up.** `mcp` waits on `frost-server`
+being *healthy* and `caddy` waits on both, so compose holds the foreground until those gates
+pass. If a gate times out, compose aborts with `dependency failed to start` and **never creates
+`mcp` or `caddy`**, leaving `frost-db` and `frost-server` running — at which point every
+per-container check in §4.3–4.5 passes while HTTPS stays dark. Ctrl-C leaves the same half-up
+state with no error message at all. Let it run, and gate on the count:
+
+```bash
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose ps -a'
+```
+
+**Four containers, all `running`.** Anything `created`, `exited` or missing means a gate
+failed; fix the blocker and re-run `docker compose up -d` rather than starting services by
+hand.
 
 Watch the database come back first:
 
@@ -447,19 +595,33 @@ for ~318 MB of WAL, `ready to accept connections` 2.4 s after process start, bou
 `max_wal_size=1GB`. **If the database seems to hang for minutes, the cause is something else —
 the disk not grown, the volume not mounted. A second power cycle makes it worse.**
 
-**Then be patient about HTTPS.** Caddy depends on *both* `frost-server` healthy **and** `mcp`
-healthy; `mcp` depends on `frost-server` healthy. `frost-server`'s healthcheck is
-`start_period 60s, interval 10s, retries 30` (up to ~5 min) and `mcp`'s is
-`start_period 30s, interval 60s, retries 3` (another 1.5–3.5 min). **`frost.geo-insights.nl`
-can be dark for 5–8 minutes after `up -d` on a perfect boot.** Do not declare failure at
-minute three.
+**Then be patient about HTTPS — but less patient than this page first claimed.** Caddy depends
+on *both* `frost-server` healthy **and** `mcp` healthy; `mcp` depends on `frost-server` healthy.
+A healthcheck's `retries` bounds how long a *failing* container takes to be declared unhealthy;
+it adds nothing to how long a *healthy* one takes to pass. `frost-server` has
+`start_period 60s, interval 10s`, so its first real check is at 60 s and it passes on that one
+— the D3 restart measured **21 s to healthy**, and Tomcat's own log says
+`Server startup in [7766] ms`. `mcp` then has `start_period 30s, interval 60s`.
 
-That 5–8 minutes is still the number to plan against, but part of it is now measured rather
-than assumed. In the 2026-12-16 restart (§0 D3), `frost-server` went from started to `healthy`
-in **21 seconds** — against a database that was already up. So on a good boot the long pole is
-PostgreSQL opening 53 GB with a cold cache, not FROST deploying its webapp. If FROST itself is
-still not healthy four minutes in, something is wrong with the database underneath it, and §7
-is the place to go — not another minute of waiting.
+**Expect `frost.geo-insights.nl` to answer roughly 1.5–2 minutes after `up -d` on a good
+boot**, with PostgreSQL opening 53 GB on a cold cache as the long pole, not FROST deploying its
+webapp. The four-minute rule still holds in the other direction: **if `frost-server` is not
+healthy four minutes in, stop waiting and go to §7.**
+
+### 3.9 The escalation clock
+
+Fixed triggers, so nobody spends twenty minutes hoping:
+
+| Symptom | Wait | Then |
+|---|---|---|
+| Server not `running` in the console after the rescale | 15 min | Open a Hetzner support ticket. **Do not power-cycle again.** |
+| `docker compose up -d` has not returned | 10 min | Don't Ctrl-C. Use the second session: `docker compose ps -a`, then §7 |
+| `frost-server` not `healthy` | 4 min | §7.2 |
+| `/` still ~75G after boot | 0 min | §7.1, stack stays stopped |
+| Database not accepting connections | 5 min | §7.2 — check `dmesg -T \| tail -40` for an OOM kill first |
+
+**"Done" means §4.1–4.6 pass. "Finished" means §4.7 passes *and* the connector's DLQ is back at
+0** (§5), which is an hour or so later. Say which one you mean when you tell people.
 
 ---
 
@@ -474,13 +636,17 @@ ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'df -h /; lsblk'
 Expect roughly 150G total with ~89 GB free (14 GB before + ~75 GB new). At ~0.5 GB/day that is
 months of room, well past the 2027-01-26 `OBS_OLD` drop.
 
-**4.2 — All four containers are up and healthy.**
+**4.2 — All four containers are up and healthy.** Use `compose ps -a`, not `docker ps`: a
+container the dependency gate never created does not appear in `docker ps` at all, and its
+absence reads as "nothing wrong" (§3.8).
 ```bash
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
-  'docker ps --format "table {{.Names}}\t{{.Status}}"; docker inspect -f "{{.Name}} {{.HostConfig.LogConfig}}" $(docker ps -q)'
+  'cd /opt/frost && docker compose ps -a; docker inspect -f "{{.Name}} {{.HostConfig.LogConfig}}" $(docker ps -q)'
 ```
-`frost-caddy-1`, `frost-frost-server-1`, `frost-frost-db-1`, `frost-mcp-1`. The second command
-confirms 3.7(a) took: `{json-file map[max-file:3 max-size:10m]}`.
+**Count four lines** — `frost-caddy-1`, `frost-frost-server-1`, `frost-frost-db-1`,
+`frost-mcp-1` — all `running`, with `frost-db`, `frost-server` and `mcp` `(healthy)`. Caddy has
+no healthcheck of its own, so §4.7 is what proves it. The second command confirms the §2.6 log
+cap is in force: `{json-file map[max-file:3 max-size:10m]}`.
 
 **4.3 — FROST started cleanly and Liquibase ran no DDL.**
 ```bash
@@ -516,13 +682,37 @@ open-ended partitions at both ends, so no insert can fail with
 
 **4.5 — The hand-made index is still there.** FROST's Liquibase never creates `OBS_DS_PHENTIME`,
 and the connector's restart seeding, the platform's latest values and monitoring's reads all
-depend on it. Run the read-only check from this directory:
+depend on it.
+
+> **Do not run `obs_ds_phentime.sql` or `check_obs_ds_phentime.sql` here.** Both predate the
+> 2026-12-15 partitioning. The parent `OBS_DS_PHENTIME` is now a *partitioned* index — 0 bytes,
+> null scan count, and `pg_get_indexdef` returns the `ON ONLY` form — so the checker's
+> definition comparison raises on a perfectly healthy index, and its repair path
+> (`CREATE INDEX CONCURRENTLY`, or a `DROP INDEX` on the parent) is either rejected outright on
+> a partitioned table or takes all six leaves with it. The data lives in the leaves.
+
+Check the leaves instead, catalog only:
+
 ```bash
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
-  'cd /opt/frost && docker compose exec -T frost-db sh -c "psql -X -U \${POSTGRES_USER} -d \${POSTGRES_DB}"' \
-  < deploy/frost/check_obs_ds_phentime.sql
+  'docker exec -i frost-frost-db-1 psql -U sensorthings -d sensorthings -f -' <<'SQL'
+SELECT c.relname AS partition, ic.relname AS index_name, i.indisvalid, i.indisready,
+       pg_size_pretty(pg_relation_size(ic.oid)) AS size
+FROM pg_inherits h
+JOIN pg_class c  ON c.oid = h.inhrelid
+JOIN pg_index i  ON i.indrelid = c.oid
+JOIN pg_class ic ON ic.oid = i.indexrelid
+WHERE h.inhparent = 'public."OBSERVATIONS"'::regclass
+  AND pg_get_indexdef(i.indexrelid) LIKE '%"DATASTREAM_ID"%PHENOMENON_TIME_START%'
+ORDER BY 1;
+SQL
 ```
-See [`README.md`](README.md) for what it prints and what to do if it is missing or invalid.
+
+Want **six rows, every one `indisvalid = t` and `indisready = t`**: `OBS_OLD` carrying
+`OBS_OLD_DS_PHENTIME` at ~5.9 GB, and the five weekly partitions each with an
+`OBS_*_DATASTREAM_ID_PHENOMENON_TIME_START_idx` that stays at 8 kB until it starts receiving
+rows. A missing or invalid leaf is repaired with a `CREATE INDEX CONCURRENTLY` **on that
+partition**, never on the parent.
 
 **4.6 — Nothing new is eating the disk.** Re-run `df -h /`. During and just after the window,
 do not run a `pg_dump` onto server 2, a `VACUUM FULL`, a `REINDEX`, a `docker compose build`,
@@ -535,8 +725,11 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://frost.geo-insights.nl/FROST-Se
 curl -sS -o /dev/null -w '%{http_code}\n' https://mcp.geo-insights.nl/health
 ```
 A `401` from FROST is a pass — `auth_allowAnonymousRead=false`, so an unauthenticated request
-*should* be refused. A TLS error means Caddy has not finished; its certificates live in the
-`caddy_data` volume and survive a recreate, so it should not need to re-issue.
+*should* be refused. **A `200` is a failure, not a friendlier pass:** it means anonymous read
+came back on, and that is a security regression to fix before anyone hears the window is over.
+A TLS error usually means Caddy has not finished — its certificates live in the `caddy_data`
+volume and survive a recreate, so it should not need to re-issue — but check §4.2 first:
+connection-refused on 443 means Caddy was never created at all (§3.8).
 
 Then check the platform and monitoring read paths: the tunnel
 (`systemctl status frost-db-tunnel` on server 1) reconnects itself in 10–40 s, but whether the
@@ -562,14 +755,19 @@ What happens:
 2. While open, every task goes to the DLQ at `/app/data/failed_observations.jsonl` inside
    `geo-insights-connector-1` (volume `connector_data`) with error `circuit_open`, and no HTTP
    is attempted. High-water marks still advance, so nothing is re-fetched — **the DLQ is the
-   only buffer.** It was 0 bytes on 2026-12-16; expect roughly **2.4k observations / 1–2 MB per
-   30 min**, far under the 50 MB cap and the 10 MB `server-health` warning.
+   only buffer.** It was 0 bytes on 2026-12-16. Ingest measures ~**10 observations/s**
+   (598/min, from `n_tup_ins` on `OBS_OLD`) and the DLQ writes one line per observation, so
+   expect roughly **18,000 lines / 5–7 MB per 30 min**, and ~36,000 lines / 11–14 MB if the
+   full cooldown runs. Comfortably under the 50 MB cap; **over** the 10 MB `server-health`
+   warning and well over the 2,000-line `FAILED_REPLAY_BACKLOG_ALERT` (§2.4).
 3. The cooldown is **not** shortened when the host returns. The breaker goes half-open only
    after a full 1800 s, so direct pushes resume **up to 30 min after FROST is healthy**. One
    failed cycle in half-open re-opens it for another full 1800 s.
-4. Replay then drains at 500 lines per 900 s pass: about **5 passes ≈ 75 min** for a 30-minute
-   gap, plus up to 15 min until the first pass. **Expect full catch-up 1.5–2 h after FROST is
-   back**, with Monitor latest-values late until then.
+4. Replay drains 500 lines a pass — which at ~18,000 lines is **36 passes, not five**. But it
+   is not 900 s a pass while it is behind: when a pass leaves ≥500 lines waiting, the loop
+   drops to **60 s** until it catches up (`drain_fast`, `app/main.py`). So the real tail is
+   about **35–40 min of draining**, plus up to 15 min before the first pass. **Expect full
+   catch-up roughly 1–1.5 h after FROST is back**, with Monitor latest-values late until then.
 
 Watch it drain, read-only:
 
@@ -622,7 +820,7 @@ volume — that volume holds the running connector's entity cache and DLQ.
 > **Never `docker run --env-file connector.env`.** The quoted JSON in `SENSORTHINGS_BASE_URLS`
 > leaks the FROST password into the logs, and the scripts refuse to start on a quoted
 > `SENSORTHINGS_*` value. Generate the env with `docker compose config --format json` as the
-> docstring of `scripts/catchup_samen_meten.py` (lines 29–39) spells out, `install -m 600` it,
+> docstring of `scripts/catchup_samen_meten.py` (lines 29–40) spells out, `install -m 600` it,
 > and remove it afterwards.
 
 Precedent: the 2026-12-12 outage was refilled on 2026-12-13 with KNMI 61,181 + Luchtmeetnet
@@ -657,8 +855,10 @@ There is no filesystem rollback and the disk increase cannot be undone. The only
 `frost-full-20261215T200727Z.dump` (or whatever 3.1 produced) on server 1 at
 `/var/backups/frost`, plus the restic copy on the Hetzner Storage Box (repo password only in
 `/etc/frost-offsite.conf`, mode 600 — never print it). That costs the data since the dump and
-an **unmeasured** amount of time (§2.1). Note that a full restore brings `OBS_DS_PHENTIME`
-along, but a data-only restore into a FROST-created schema does not — run the check in §4.5.
+an **unmeasured** amount of time (§2.1). Note that a full restore brings the partition layout
+and `OBS_DS_PHENTIME`'s leaves along, but a data-only restore into a FROST-created schema
+brings neither — run the leaf check in §4.5 and expect an unpartitioned `OBSERVATIONS`
+underneath it.
 
 Also kept and costing nothing: `rollback.sql` for the partition switch, in `/tmp` on the host
 and in `frost-frost-db-1:/tmp`.
@@ -667,6 +867,9 @@ and in `frost-frost-db-1:/tmp`.
 
 ## 8. Afterwards
 
+- **Put §2.7 back:** `systemctl enable --now apt-daily.timer apt-daily-upgrade.timer`, and
+  restore `GRUB_TIMEOUT=0` / `GRUB_TIMEOUT_STYLE=hidden` followed by `update-grub`. Both are
+  easy to forget, and neither announces itself afterwards.
 - Raise `MIN_FREE_GB` in `server-health` for server 2 — 6 GB was sized for a 75 GB disk.
 - Re-enable the Healthchecks.io check if you paused it, and the platform alert loop if you did.
 - Record the new type, the date and the measured timings in
