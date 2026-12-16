@@ -1,0 +1,135 @@
+#!/bin/bash
+# Push the FROST dumps and the connector's own state to a Hetzner Storage Box, encrypted.
+#
+# Why encrypted and not just "over SFTP": the dumps contain the USERS table and FROST stores
+# those passwords in PLAIN TEXT. On server 1 they are 600 in a 700 directory; the moment a copy
+# leaves this host that regime is gone. restic encrypts client-side, so the Storage Box holds
+# ciphertext it cannot read.
+#
+# Why the connector volume is in here too: registered_entities.json is the connector's map of
+# source -> FROST @iot.id. It exists in exactly one place, on this host, beside the only copy of
+# the backups. Losing this host costs more than losing the FROST host does.
+#
+# Setup, once. Full walkthrough: docs/designs/offsite-backup.md.
+# Everything below runs as root, because cron runs this as root and restic uses root's
+# ~/.ssh and ~/.cache.
+#
+#   apt-get install -y restic
+#
+#   # 1. SSH key for the Storage Box sub-account. restic shells out to ssh with no terminal,
+#   #    so it can answer neither a password prompt nor a host-key prompt.
+#   ssh-keygen -t ed25519 -N '' -f /root/.ssh/id_storagebox
+#   cat /root/.ssh/id_storagebox.pub | ssh -p23 uNNNNNN-subN@uNNNNNN-subN.your-storagebox.de \
+#     install-ssh-key                  # appends; do NOT scp over authorized_keys, that replaces it
+#   ssh-keyscan -p23 uNNNNNN-subN.your-storagebox.de >> /root/.ssh/known_hosts
+#   ssh -p23 uNNNNNN-subN@uNNNNNN-subN.your-storagebox.de ls     # must succeed with no prompt
+#
+#   # 2. Host alias. A bare sftp:user@host:path repo string goes to port 22, which on a Storage
+#   #    Box is a restricted service wanting RFC4716 keys. Port 23 takes the normal OpenSSH key.
+#   cat >> /root/.ssh/config <<'EOF'
+#   Host storagebox
+#       Hostname uNNNNNN-subN.your-storagebox.de
+#       User uNNNNNN-subN
+#       Port 23
+#       IdentityFile /root/.ssh/id_storagebox
+#       IdentitiesOnly yes
+#       ServerAliveInterval 60
+#       ServerAliveCountMax 240
+#   EOF
+#   chmod 600 /root/.ssh/config
+#
+#   install -m 755 frost-offsite /usr/local/sbin/frost-offsite
+#   install -m 600 /dev/null /etc/frost-offsite.conf    # then fill it in, see below
+#   set -a; . /etc/frost-offsite.conf; set +a; restic init
+#   /usr/local/sbin/frost-offsite                        # run once by hand, check the journal
+#   printf '%s\n' '# Offsite push of the FROST dumps and connector state' \
+#     'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+#     '30 5 * * * root /usr/local/sbin/frost-offsite 2>&1 | logger -t frost-offsite-cron' \
+#     > /etc/cron.d/frost-offsite
+#
+# /etc/frost-offsite.conf (mode 600, root only). The host here is the ssh alias from step 2, and
+# ./frost is relative to the sub-account's own home, which is all it can reach:
+#   export RESTIC_REPOSITORY=sftp:storagebox:./frost
+#   export RESTIC_PASSWORD='<long random string, kept somewhere a server compromise cannot read>'
+#
+# Keep the restic password OFF this server as well as on it. A copy only on the host it protects
+# is not a copy. Storage Box sub-accounts can be scoped to one subdirectory; use one here rather
+# than the main account, so this host cannot reach the rest of the box.
+#
+# The sub-account must be read-WRITE: restic forget --prune deletes inside the repo, so a
+# read-only sub-account cannot be a backup target. Enable "SSH support" and "External
+# Reachability" on the box in the Hetzner Console, or the VPS cannot connect at all.
+#
+# Results: journalctl -t frost-offsite
+set -uo pipefail
+umask 077
+
+CONF=/etc/frost-offsite.conf
+DUMPS=/var/backups/frost
+CONNECTOR_VOL=/var/lib/docker/volumes/geo-insights_connector_data/_data
+STAMP=/var/lib/frost-offsite.last
+STAGE=/var/lib/frost-offsite-stage   # stable path on purpose -- see the note by its use below
+# The photos and the validation JSONL are ~127 MB of the volume and are not needed to rebuild
+# anything; the identity files are under 3 MB and are the whole point.
+CONNECTOR_KEEP='registered_entities.json entities_*.json sc_sensor_owners.json knmi_sensor_ids_journal.jsonl'
+
+log() { logger -t frost-offsite "$*"; echo "frost-offsite: $*"; }
+
+[ -r "$CONF" ] || { log "FAIL $CONF is missing or unreadable"; exit 1; }
+# shellcheck source=/dev/null
+. "$CONF"
+# Not "${VAR:?}": in a non-interactive shell a failed :? expansion exits immediately, so the ||
+# branch never runs and the FAIL line never reaches the journal. It fails safe but silently.
+[ -n "${RESTIC_REPOSITORY:-}" ] && [ -n "${RESTIC_PASSWORD:-}" ] \
+  || { log "FAIL $CONF sets no repository or password"; exit 1; }
+command -v restic >/dev/null || { log "FAIL restic is not installed (apt-get install restic)"; exit 1; }
+
+work=$(mktemp -d) || { log "FAIL mktemp -d"; exit 1; }
+trap 'rm -rf "$work"' EXIT
+
+# Stage only the files worth sending, so the snapshot's contents are deliberate rather than
+# whatever happens to be in the volume.
+#
+# The staging path must be STABLE across runs. restic identifies a snapshot by (host, paths); a
+# mktemp path differs every night, so every snapshot would land alone in its own forget group,
+# the keep-* policy would keep each one, nothing would ever be pruned, and the box would fill
+# with no error reported. A stable path also lets restic find a parent snapshot and send only
+# what changed instead of re-reading every dump.
+staged=$STAGE
+rm -rf "$staged" && mkdir -p "$staged" || { log "FAIL cannot prepare $staged"; exit 1; }
+for pattern in $CONNECTOR_KEEP; do
+  # shellcheck disable=SC2086
+  cp -p $CONNECTOR_VOL/$pattern "$staged"/ 2>/dev/null
+done
+staged_n=$(find "$staged" -type f | wc -l)
+[ "$staged_n" -gt 0 ] || { log "FAIL no connector state files matched in $CONNECTOR_VOL"; exit 1; }
+
+start=$(date +%s)
+if ! restic backup --tag frost --tag automated "$DUMPS" "$staged" >"$work/out" 2>&1; then
+  log "FAIL restic backup: $(tr '\n' ' ' < "$work/out" | tail -c 300)"
+  exit 1
+fi
+
+# Deeper history than the local disk can hold: offsite is the archive, server 1 is the fast copy.
+# --group-by host,tags: never group by path, so retention keeps working even if the staged set
+# or the dump directory is ever moved.
+if ! restic forget --tag frost --group-by host,tags \
+     --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune \
+     >>"$work/out" 2>&1; then
+  log "WARN restic forget/prune: $(tr '\n' ' ' < "$work/out" | tail -c 200)"
+fi
+
+# Verifies the repository's own structure. It does not restore anything -- see the note below.
+if ! restic check >>"$work/out" 2>&1; then
+  log "FAIL restic check: $(tr '\n' ' ' < "$work/out" | tail -c 300)"
+  exit 1
+fi
+
+took=$(( $(date +%s) - start ))
+size=$(restic stats --mode raw-data 2>/dev/null | grep -i 'total size' | tail -1)
+date -u +%s > "$STAMP"; chmod 600 "$STAMP"
+log "ok pushed $DUMPS and $staged_n connector files in ${took}s; ${size:-size unknown}"
+
+# NOTE: restic check verifies structure, not that a dump inside restores. Until something
+# restores FROM this repository on a cadence, the offsite copy is the same guess the local one
+# was before frost-restore-test existed. See docs/designs/offsite-backup.md, step 4.

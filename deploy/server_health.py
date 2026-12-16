@@ -40,6 +40,11 @@ CONNECTOR_URL = "https://connector.geo-insights.nl"
 BACKUP_DIR = Path("/var/backups/frost")
 # meta runs nightly and full on Sundays; both limits allow one missed run plus slack.
 BACKUP_MAX_AGE_HOURS = {"meta": 30.0, "full": 9 * 24.0}
+# The offsite push writes this stamp on success. Checked only where the push is configured,
+# so a host without offsite does not report a problem it was never asked to solve.
+OFFSITE_CONF = Path("/etc/frost-offsite.conf")
+OFFSITE_STAMP = Path("/var/lib/frost-offsite.last")
+OFFSITE_MAX_AGE_HOURS = 30.0
 MAX_QUEUE_MB = 10
 # The sources that normally deliver all day. One can be down at its owner; two at once points at us.
 STEADY_SOURCES = ("sensor_community", "samen_meten", "knmi_weather", "luchtmeetnet", "ohnics")
@@ -115,6 +120,21 @@ def backup_problems(now: float, directory: Path = BACKUP_DIR) -> list[str]:
     return out
 
 
+def offsite_problems(now: float, conf: Path = OFFSITE_CONF, stamp: Path = OFFSITE_STAMP) -> list[str]:
+    """An offsite push that has stopped. Silent where offsite is not configured on this host."""
+    if not conf.exists():
+        return []
+    if not stamp.exists():
+        return [f"backup: offsite is configured but has never succeeded (no {stamp})"]
+    try:
+        age = (now - float(stamp.read_text().strip())) / 3600
+    except ValueError:
+        return [f"backup: offsite stamp {stamp} is unreadable"]
+    if age > OFFSITE_MAX_AGE_HOURS:
+        return [f"backup: offsite push is {age:.0f} h old (limit {OFFSITE_MAX_AGE_HOURS:.0f})"]
+    return []
+
+
 def problems(role: str) -> tuple[list[str], int | None]:
     """What is wrong now, and (FROST server) the newest observation id. A check that cannot run is a problem."""
     out = disk_problems(role, shutil.disk_usage("/").free)
@@ -138,6 +158,7 @@ def problems(role: str) -> tuple[list[str], int | None]:
         attempt("connector", lambda: connector_problems(
             fetch_json(f"{CONNECTOR_URL}/health"), fetch_json(f"{CONNECTOR_URL}/connector/freshness")))
         attempt("backup", lambda: backup_problems(time.time()))
+        attempt("offsite", lambda: offsite_problems(time.time()))
     return out, newest
 
 
