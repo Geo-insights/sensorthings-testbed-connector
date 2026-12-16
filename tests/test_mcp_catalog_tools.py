@@ -81,6 +81,29 @@ async def test_blank_keyword_adds_no_filter():
     assert "or" not in client.get.call_args.kwargs["params"]
 
 
+# -- search_bgi_measures: category ------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_permeable_surfaces_is_a_category_filter():
+    """fails_when=permeable_surfaces is refused or dropped (fix 15, owner 2026-12-17: migration 088
+    moves grass pavers, permeable parking and permeable paving out of surface_water)."""
+    client = AsyncMock()
+    client.get.return_value = [{**_measure(1), "slug": "permeable-pavement", "category": "permeable_surfaces"}]
+    result = await catalog_tools.search_bgi_measures(client, category="permeable_surfaces")
+    assert client.get.call_args.kwargs["params"]["category"] == "eq.permeable_surfaces"
+    assert [(m.slug, m.category) for m in result.measures] == [("permeable-pavement", "permeable_surfaces")]
+
+
+@pytest.mark.asyncio
+async def test_unknown_category_is_an_error_that_lists_permeable_surfaces():
+    client = AsyncMock()
+    with pytest.raises(ToolError, match="invalid_category") as exc:
+        await catalog_tools.search_bgi_measures(client, category="permeable_paving")
+    assert "permeable_surfaces" in str(exc.value)
+    client.get.assert_not_called()
+
+
 # -- search_bgi_measures: goal ----------------------------------------------
 
 
