@@ -43,7 +43,15 @@ log() { logger -t frost-restore-test "$*"; echo "frost-restore-test: $*"; }
 # Split deliberately: the pre-flight below removes a stale container WITHOUT touching $work.
 # Folding both into one function meant the bare call deleted the scratch directory while the
 # script still needed it, so every later 2>"$work/..." redirection failed and no restore ran.
-rm_container() { docker rm -f "$CNAME" >/dev/null 2>&1 || true; }
+#
+# -v, not just -f. The container is started with --rm, so the daemon would normally drop its
+# anonymous PGDATA volume (the postgres image declares VOLUME /var/lib/postgresql/data) when it
+# exits. Force-removing pre-empts that auto-remove path, and without -v the volume survives the
+# container. Measured on server 1 on 2026-12-16: one dangling ~157 MB volume per run, one for
+# each of the three runs so far, i.e. ~8 GB/year from a weekly cron -- on a 38 GB root shared
+# with the connector, monitoring, platform staging and Caddy. -v scopes the deletion to this
+# container's own anonymous volumes; it never touches a named volume.
+rm_container() { docker rm -fv "$CNAME" >/dev/null 2>&1 || true; }
 cleanup() { rm_container; rm -rf "$work"; }
 trap cleanup EXIT
 
