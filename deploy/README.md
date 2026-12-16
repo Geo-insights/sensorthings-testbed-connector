@@ -103,7 +103,7 @@ printf '%s\n' '# FROST database backup, pulled from 49.12.222.122' \
 
 | Mode | When | Size | Keeps | Contents |
 |------|------|------|-------|----------|
-| `meta` | nightly 03:20 | 1.8 MB | 14 | schema and every table except OBSERVATIONS |
+| `meta` | nightly 03:20 | 1.9 MB | 14 | schema and every table except OBSERVATIONS and its partitions |
 | `full` | Sunday 03:40 | 2.7 GB, 7 min | 2 | the above plus 100 M observations |
 
 `meta` is the one that matters most: it holds the entity graph whose `@iot.id` values the
@@ -116,6 +116,12 @@ file is 600 in a 700 directory; keep it that way wherever a copy goes.
 The script refuses to run unless 4 GB stays free on server 1 (the figure server_health.py already declares for this host) after the dump, prunes before
 writing so the peak stays low, checks the `PGDMP` header, and warns when a dump falls below
 half the previous one. Results: `journalctl -t frost-backup`.
+
+The space check counts the dumps that are about to be pruned as free, and the prune itself only
+happens once that check has passed -- so a tight night never spends a good backup on a run that
+then refuses, and never refuses a run that rotation alone would have made room for. A `meta`
+dump over 256 MB is rejected outright: at that size the OBSERVATIONS exclusion has stopped
+matching what holds the rows, which is what partitioning the table did to it on 2026-12-16.
 
 ### Is the backup any good?
 

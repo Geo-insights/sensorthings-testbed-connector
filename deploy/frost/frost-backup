@@ -66,8 +66,10 @@ flock -n 9 || { log "SKIP another frost-backup run holds the lock"; exit 0; }
 # A mis-set constant must not be able to empty the directory: tail -n +1 (and +0) prints
 # every line, so KEEP_* below 2 would delete every dump before the new one is written.
 [ "$KEEP_FULL" -ge 2 ] && [ "$KEEP_META" -ge 2 ] || { log "FAIL bad retention (KEEP_FULL=$KEEP_FULL KEEP_META=$KEEP_META)"; exit 1; }
-ls -1t "$DEST"/frost-full-*.dump 2>/dev/null | tail -n +"$KEEP_FULL" | xargs -r rm -f
-ls -1t "$DEST"/frost-meta-*.dump 2>/dev/null | tail -n +"$KEEP_META" | xargs -r rm -f
+stale_dumps() {
+  ls -1t "$DEST"/frost-full-*.dump 2>/dev/null | tail -n +"$KEEP_FULL"
+  ls -1t "$DEST"/frost-meta-*.dump 2>/dev/null | tail -n +"$KEEP_META"
+}
 
 need_gb=1
 [ "$mode" = full ] && need_gb=3          # measured 2.7 GB on 2026-12-15 (100 M rows), rounded up
@@ -77,11 +79,19 @@ avail=$(free_bytes)
 case "$avail" in
   ''|*[!0-9]*) log "FAIL cannot read free space on $DEST (df gave '${avail:-}')"; exit 1 ;;
 esac
+# Judge the space against what is free once the stale dumps go, but delete them only when that
+# verdict is "go". Deleting first and refusing afterwards -- the order until 2026-12-16 -- spends
+# a good backup for nothing, so one tight night permanently shortens the history. Refusing first
+# and never pruning is the opposite failure: the chain stops for good on a disk that rotation
+# alone would have kept healthy. Asking the question in this order avoids both.
+reclaim=$(stale_dumps | xargs -r stat -c %s 2>/dev/null | awk '{s += $1} END {print s + 0}')
+case "$reclaim" in ''|*[!0-9]*) reclaim=0 ;; esac
 want=$(( (MIN_FREE_GB + need_gb) * 1024 * 1024 * 1024 ))
-if [ "$avail" -lt "$want" ]; then
-  log "FAIL refusing $mode: $((avail / 1024 / 1024 / 1024))G free, need $((MIN_FREE_GB + need_gb))G (MIN_FREE_GB=$MIN_FREE_GB + ${need_gb}G dump)"
+if [ $(( avail + reclaim )) -lt "$want" ]; then
+  log "FAIL refusing $mode: $((avail / 1024 / 1024 / 1024))G free + $((reclaim / 1024 / 1024 / 1024))G prunable, need $((MIN_FREE_GB + need_gb))G (MIN_FREE_GB=$MIN_FREE_GB + ${need_gb}G dump)"
   exit 1
 fi
+stale_dumps | xargs -r rm -f
 
 out="$DEST/frost-$mode-$(date -u +%Y%m%dT%H%M%SZ).dump"
 part="$out.part"
@@ -90,7 +100,16 @@ err=$(mktemp) || { log "FAIL mktemp"; exit 1; }
 trap 'rm -f "$part" "$err"' EXIT
 
 excl=""
-[ "$mode" = meta ] && excl="--exclude-table-data='public.\"OBSERVATIONS\"'"
+# --exclude-table-data matches table NAMES only. Since 2026-12-15 20:46Z "OBSERVATIONS" is a
+# RANGE-partitioned parent that holds no rows of its own -- they live in OBS_OLD, OBS_20261222
+# and a new partition every week -- so the old pattern matched its target exactly and excluded
+# nothing, and the 03:20 meta came back at 2.8 GB instead of 1.8 MB. PostgreSQL 16 added the
+# -and-children forms for this: they follow pg_inherits on the server, so partitions created
+# later are covered without naming them, and OBS_PROPERTIES (which a glob on OBS* would swallow,
+# and which the restore test requires non-empty) is untouched. Needs pg_dump >= 16; FROST runs
+# 16.4, and an older one would reject the flag and fail the run loudly, which is the safe way
+# round. Only the DATA is excluded, so the restored meta keeps the full partitioned structure.
+[ "$mode" = meta ] && excl="--exclude-table-data-and-children='public.\"OBSERVATIONS\"'"
 
 start=$(date +%s)
 # nice/ionice run INSIDE the container, around pg_dump itself: niceness is not inherited across
@@ -125,6 +144,18 @@ if ! docker run --rm --network none -v "$part":/dump:ro "$VERIFY_IMAGE" \
      pg_restore --list /dump >/dev/null 2>"$err"; then
   mv -- "$part" "$out.bad" 2>/dev/null
   log "FAIL $mode: unreadable archive, kept as $(basename "$out").bad: $(sed 's/CONTEXT:.*//' "$err" | tr '\n' ' ' | tail -c 250)"
+  exit 1
+fi
+
+# The shrink guard below catches a dump that halves; nothing caught one that grew 1562x, which
+# is what the partitioning did to meta on 2026-12-16. meta is the entity graph -- 1.9 MB
+# compressed, growing by kilobytes a day -- so dump-scale means the OBSERVATIONS exclusion has
+# stopped matching whatever now holds the rows. Refuse it here, before 14 of them fill the disk
+# and before frost-restore-test tries to restore 100 M observations onto this host.
+MAX_META_BYTES=$((256 * 1024 * 1024))
+if [ "$mode" = meta ] && [ "$size" -gt "$MAX_META_BYTES" ]; then
+  mv -- "$part" "$out.bad" 2>/dev/null
+  log "FAIL meta is ${size}B, over the ${MAX_META_BYTES}B ceiling: the OBSERVATIONS data exclusion is not matching, kept as $(basename "$out").bad"
   exit 1
 fi
 
