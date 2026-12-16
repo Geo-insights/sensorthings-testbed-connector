@@ -52,6 +52,22 @@ psql_t() { docker exec "$CNAME" psql -U postgres -d "$TESTDB" -X -tAc "$1" 2>/de
 dump=$(ls -1t "$DEST"/frost-meta-*.dump 2>/dev/null | head -1)
 [ -n "$dump" ] || { log "FAIL no meta dump in $DEST"; exit 1; }
 
+# A meta dump is ~2 MB because it excludes the observation data. One that is dump-scale means
+# that exclusion broke -- as it did on 2026-12-16, when partitioning moved the rows to names the
+# pattern no longer matched -- and restoring it would write tens of GB into a throwaway container
+# with no volume, i.e. onto the root filesystem this host shares with the connector, monitoring,
+# staging and Caddy. The OBSERVATIONS count near the end of this script is meant to catch exactly
+# that regression, but it is unreachable once pg_restore has filled the disk first. Refuse here.
+MAX_DUMP_BYTES=$((256 * 1024 * 1024))
+dsize=$(stat -c %s "$dump" 2>/dev/null) || dsize=0
+case "$dsize" in
+  ''|*[!0-9]*) log "FAIL cannot stat $dump"; exit 1 ;;
+esac
+if [ "$dsize" -gt "$MAX_DUMP_BYTES" ]; then
+  log "FAIL $(basename "$dump") is ${dsize}B: too large to restore here, frost-backup is not excluding OBSERVATIONS data"
+  exit 1
+fi
+
 mtime=$(stat -c %Y "$dump" 2>/dev/null)
 case "$mtime" in
   ''|*[!0-9]*) log "FAIL cannot stat $dump"; exit 1 ;;
