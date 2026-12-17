@@ -1,13 +1,18 @@
 """scripts/scan_secrets.py: rules, densification, suppression, ignore file, exit codes.
 
 Every credential here is synthetic and assembled from fragments at run time, so this file
-does not trip the scanner it tests. Nothing shells out to git except the one test that
-checks a failing git call maps to exit status 2.
+does not trip the scanner it tests, and nothing here depends on a real commit: the blobs
+that held the real leak are unreachable objects that disappear at the next `git gc`.
+The only subprocesses are the test that checks a failing git call maps to exit status 2,
+and the pre-commit hook tests, which run the hook under `sh` against stub executables.
 """
 
 from __future__ import annotations
 
 import base64
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -97,6 +102,7 @@ RULE_SAMPLES: dict[str, tuple[str, str]] = {
     "openai-key": ("x.py", j("k = '", "sk-", "b" * 40, "'")),
     "jwt": ("x.py", j("t = '", "ey", "Jhbgcioi", ".", "abcdefghij", ".", "klmnopqrst", "'")),
     "render-key": ("x.py", j("k = '", "rn", "d_", "a" * 24, "'")),
+    "getenv-fallback": ("x.py", j('pw = os.environ.get("DB_PASS', 'WORD", "', PW, '")')),
     "secret-assignment": ("x.py", j("API_", "KEY = '", PW, "'")),
     "secret-assignment-bare": ("c.env", j("DB_PASS", "WORD=", PW)),
 }
@@ -158,10 +164,11 @@ def test_low_entropy_word_is_still_flagged():
         "your-api-key-here",
         j("***REMOV", "ED***"),
         "REDACTED",
-        "an-example-value",
-        "dummy-token",
-        "fake-token",
-        "test-abc123",
+        "example",
+        "dummy",
+        "fake",
+        "os.environ[\'DB_PW\']",
+        "config.db_password",
     ],
 )
 def test_placeholder_and_dynamic_values_are_suppressed(value: str):
@@ -281,3 +288,222 @@ def test_binary_and_large_files_are_skipped():
     assert ss._decode(b"abc\0def") is None
     assert ss._decode(b"a" * (ss.MAX_BYTES + 1)) is None
     assert ss._decode(b"ok") == "ok"
+
+
+# ------------------------------------------------- suppression is anchored to whole values
+
+# One real-looking password per suppression class. Every one of these was silently dropped
+# while the suppression rules matched as substrings: roughly a fifth of random passwords
+# contain a `$`, a brace, a `%s`, the word `removed`, or start with `test-`.
+ANCHORING_CASES: dict[str, str] = {
+    "dollar-var": "Xk9#fQ2$vLm",
+    "dollar-var-twice": "Pa$$w0rd!x",
+    "brace-field": "Zebra{7}Quartz",
+    "jinja-brace": "Zebra{{7}}Quartz",
+    "percent-format": "Zebra%sQuartz",
+    "percent-named": "Zebra%(7)sQuartz",
+    "config-lookup": "Zebra7Quartz.config.x",
+    "settings-lookup": "Zebra7.settings.Quartz",
+    "environ-lookup": "Zebra7os.environ8",
+    "removed": "unremovedZebra7",
+    "removed-capitalised": "Removed2024!",
+    "redacted": "redactedZebra7",
+    "test-prefix": "test-Zebra7Quartz",
+    "example-word": "exampleZebra7",
+    "dummy-word": "dummyZebra7",
+    "changeme": "changemeNow7",
+    "your-prefix": "yourZebra7Quartz",
+    "trailing-here": "Zebra7Quartz-here",
+    "x-run": "xxxZebra7Quartz",
+    "star-run": "***Zebra7Quartz",
+    "angle": "<Zebra7Quartz",
+}
+
+
+@pytest.mark.parametrize("case", sorted(ANCHORING_CASES))
+def test_suppression_only_fires_on_the_whole_value(case: str):
+    value = ANCHORING_CASES[case]
+    found = ss.scan_text("x.py", j("API_", "KEY = '", value, "'"))
+    assert [f.rule for f in found] == ["secret-assignment"], f"{case}: {value!r} silently dropped"
+    assert value not in found[0].excerpt
+
+
+@pytest.mark.parametrize("pw", ["test-Zebra7", "redactedZebra", "Zebra{7}Quartz"])
+def test_dsn_password_lookalikes_are_not_suppressed(pw: str):
+    text = j("u = 'postgresql://svc:", pw, "@db.internal/app'")
+    found = ss.scan_text("x.py", text)
+    assert [f.rule for f in found] == ["url-credentials"]
+    assert pw not in found[0].excerpt
+
+
+def test_anchored_dynamic_and_placeholder_helpers():
+    assert ss.is_dynamic("${DB_PASS}") and ss.is_dynamic("$DB_PASS") and ss.is_dynamic("   ")
+    assert ss.is_dynamic("os.environ['DB_PW']") and ss.is_dynamic("config.db_password")
+    assert not ss.is_dynamic("Zebra7Quartz.config.x") and not ss.is_dynamic("Pa$$w0rd!x")
+    assert ss.is_placeholder(j("***REMOV", "ED***")) and ss.is_placeholder("changeme")
+    assert not ss.is_placeholder("unremovedZebra7") and not ss.is_placeholder("test-Zebra7")
+
+
+# ------------------------------------------------- comments between split literals
+
+
+def test_comment_between_split_literals_still_densifies():
+    text = (
+        'a = ("postgresql://frost:"  # user\n'
+        f'     "{PW}"  # pw\n'
+        '     "@db.example.org")\n'
+    )
+    found = ss.scan_text("s.py", text)
+    assert [f.rule for f in found] == ["url-credentials"]
+    assert PW not in found[0].format()
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        '"{a}" // pw\n    "{b}"',  # JS line comment
+        '"{a}" /* pw */ "{b}"',  # JS block comment
+        '"{a}" /* pw\n       spans lines */ "{b}"',
+        '"{a}" + // pw\n    "{b}"',  # comment next to a `+`
+    ],
+)
+def test_js_comments_between_literals_are_skipped(template: str):
+    text = "const u = " + template.format(a="mqtt://svc:", b=f"{PW}@broker.example.net") + ";"
+    assert ids(text, "x.js") == ["url-credentials"]
+
+
+# ------------------------------------------------- getenv fallbacks and escapes
+
+
+def test_hardcoded_getenv_fallback_is_flagged():
+    assert ids(j('pw = os.environ.get("DB_PASS', 'WORD", "', PW, '")')) == ["getenv-fallback"]
+    assert ids(j("x = os.getenv('TO", "KEN', '", PW, "')")) == ["getenv-fallback"]
+    assert ids(j('x = getenv("API_', 'KEY", "', PW, '")')) == ["getenv-fallback"]
+
+
+def test_getenv_without_a_literal_fallback_is_quiet():
+    assert ids(j('pw = os.environ.get("DB_PASS', 'WORD")')) == []
+    assert ids(j('pw = os.environ.get("DB_PASS', 'WORD", "changeme")')) == []
+    assert ids(j('pw = os.environ.get("DB_PASS', 'WORD", default)')) == []
+    assert ids(j('level = os.getenv("LOG_', 'LEVEL", "INFO")')) == []
+
+
+def test_hex_escape_hides_the_at_sign_until_it_is_decoded():
+    text = j('u = ("postgresql://frost:" "', PW, '" "', chr(92), 'x40db.example.org")')
+    found = ss.scan_text("s.py", text)
+    assert [f.rule for f in found] == ["url-credentials"]
+    assert PW not in found[0].format()
+
+
+def test_unicode_escape_is_decoded_too():
+    text = j('u = ("mqtt://svc:" "', PW, '" "', chr(92), 'u0040broker.example.net")')
+    assert ids(text, "s.py") == ["url-credentials"]
+
+
+def test_decode_escapes_returns_none_without_escapes():
+    assert ss.decode_escapes("plain text", lambda o: o) is None
+
+
+# ------------------------------------------------- deployment files
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".env.production",
+        ".env.local",
+        ".env.example",
+        "deploy/.env.staging",
+        "secrets.txt",
+        "deploy/Dockerfile",
+        "deploy/Dockerfile.prod",
+        "deploy/frost/frost-restore-test",  # extensionless script
+        "config/app.conf",
+        "docker-compose.test.yaml",
+    ],
+)
+def test_bare_assignment_covers_deployment_files(path: str):
+    assert ids(j("DB_PASS", "WORD=", PW), path) == ["secret-assignment-bare"]
+
+
+def test_bare_assignment_accepts_compose_items_export_and_dockerfile_env():
+    compose = j("    environment:\n      - DB_PASS", "WORD=", PW, "\n")
+    assert ids(compose, "compose.yaml") == ["secret-assignment-bare"]
+    assert ids(j("ENV DB_PASS", "WORD=", PW, "\n"), "Dockerfile") == ["secret-assignment-bare"]
+    assert ids(j("export DB_PASS", "WORD=", PW, "\n"), "env.sh") == ["secret-assignment-bare"]
+
+
+def test_is_envish_rejects_source_and_prose():
+    assert not ss.is_envish("app/main.py")
+    assert not ss.is_envish("README.md")
+    assert not ss.is_envish("notes.rst")
+    assert ss.is_envish(".env")
+    assert ss.is_envish("deploy/server_health")
+
+
+# ------------------------------------------------- pre-commit hook
+
+HOOK = Path(__file__).resolve().parents[1] / ".githooks" / "pre-commit"
+
+
+def _run_hook(tmp_path: Path, scan_exit: int | None) -> subprocess.CompletedProcess[str]:
+    """Run the hook under sh with a stub `git` and a stub interpreter that exits `scan_exit`.
+
+    scan_exit=None installs no interpreter at all, to exercise the skip path.
+    """
+    if os.name != "posix":
+        pytest.skip("POSIX sh hook; the done-gate runs it in the Linux container")
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("no POSIX sh")
+    root = tmp_path / "repo"
+    (root / "scripts").mkdir(parents=True)
+    binp = tmp_path / "bin"
+    binp.mkdir()
+    git = binp / "git"
+    git.write_text(f"#!/bin/sh\necho '{root.as_posix()}'\n")
+    git.chmod(0o755)
+    if scan_exit is not None:
+        for name in ("python3", "python"):
+            stub = binp / name
+            stub.write_text(f"#!/bin/sh\nexit {scan_exit}\n")
+            stub.chmod(0o755)
+    cat = shutil.which("cat") or "/bin/cat"
+    path = os.pathsep.join([str(binp), str(Path(cat).parent)])
+    if scan_exit is None and any(shutil.which(c, path=path) for c in ("python3", "python", "py")):
+        pytest.skip("an interpreter is reachable on the minimal PATH")
+    return subprocess.run(
+        [sh, str(HOOK)], cwd=root, env={"PATH": path, "HOME": str(tmp_path)}, capture_output=True, text=True
+    )
+
+
+def test_pre_commit_hook_allows_a_clean_scan(tmp_path: Path):
+    r = _run_hook(tmp_path, 0)
+    assert r.returncode == 0
+    assert r.stderr == ""
+
+
+def test_pre_commit_hook_blocks_on_a_finding(tmp_path: Path):
+    r = _run_hook(tmp_path, 1)
+    assert r.returncode == 1
+    assert "possible credential" in r.stderr
+    assert "--no-verify" in r.stderr
+
+
+@pytest.mark.parametrize("status", [2, 49, 126, 127])
+def test_pre_commit_hook_fails_closed_on_an_unexpected_exit(tmp_path: Path, status: int):
+    # The case that prompted this: the Microsoft Store python stub exits 9009. A POSIX
+    # shell can only report the low byte, so the stub here exits 49 (9009 & 0xFF) and the
+    # hook sees exactly what it would see there. Failing open is how an unscanned
+    # credential lands, so the commit must be blocked and the bypass spelled out.
+    r = _run_hook(tmp_path, status)
+    assert r.returncode == 1
+    assert "did not run" in r.stderr
+    assert str(status) in r.stderr
+    assert "--no-verify" in r.stderr
+
+
+def test_pre_commit_hook_allows_the_commit_when_no_interpreter_exists(tmp_path: Path):
+    r = _run_hook(tmp_path, None)
+    assert r.returncode == 0
+    assert "no python interpreter" in r.stderr

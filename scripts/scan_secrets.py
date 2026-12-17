@@ -6,9 +6,10 @@ because the connection string was split over two adjacent string literals. The
 `user:password@host` shape never appeared on one line, so gitleaks' regexes and a plain
 `git log -S` pickaxe both missed it. This scanner matches every rule against the raw
 text AND a "densified" copy in which adjacent string literals (`"a" "b"`, across
-newlines, with or without `+`) are joined. A hit that exists only in the densified
-copy is reported with an approximate line (the line the match starts on) and tagged
-`[densified]`.
+newlines, with or without `+`, and across a comment between the halves) are joined, and
+in which `\\xNN` / `\\uNNNN` escapes are decoded so `"...:" "pw" "\\x40host"` still shows
+its `user:password@host` shape. A hit that exists only in a derived copy is reported with
+an approximate line (the line the match starts on) and tagged `[densified]`.
 
 Modes (exactly one):
 
@@ -20,6 +21,15 @@ Modes (exactly one):
 Findings never contain the secret: the matched credential is replaced by <REDACTED>.
 Entropy is deliberately NOT used to suppress anything; the leaked password was a short
 dictionary word, and an entropy floor is exactly why it was missed.
+
+History note (why `--commit` on a published sha proves nothing here): `git filter-repo`
+rewrote this repository on 2026-11-14 and replaced the leaked password with the literal
+`***REMOVED***`, so every commit reachable from a branch today carries that placeholder,
+which this scanner deliberately suppresses. End-to-end detection was proved against the
+pre-rewrite blobs, which survived only as unreachable objects in one local clone: with
+default settings the scanner reported a redacted `url-credentials` finding and exited 1,
+and `--raw-only` on the same commit found nothing at all. Those objects vanish at the next
+`git gc`, so no test depends on them; every test here is synthetic and self-contained.
 
 `.secretscanignore` at the repo root holds triaged findings, one per line:
 `<commit-or-"tree">:<path>:<rule-id>`. Entries that no longer match anything are
@@ -34,6 +44,7 @@ import argparse
 import base64
 import binascii
 import bisect
+import fnmatch
 import re
 import subprocess
 import sys
@@ -49,34 +60,44 @@ EXCERPT_MAX = 160
 
 # --------------------------------------------------------------------------- suppression
 
-# Values that are looked up at run time, not stored. Each pattern is one suppression class.
-_DYNAMIC = re.compile(
-    r"\$\{|\$\(|\$[A-Za-z_]"  # ${VAR}, $(cmd), $VAR (shell / compose / Dockerfile)
-    r"|%\([^)]*\)s|%s"  # %(var)s and %s format placeholders
-    r"|\{\{|\{[^{}]*\}"  # {{ jinja }} and {name} / f-string fields
-    r"|os\.getenv|os\.environ|getenv\(|process\.env|settings\.|config\."  # code lookups
+# Every suppression below is anchored to the WHOLE value. An unanchored rule is a silent
+# miss: a substring `removed`, `{...}`, `%s`, `$VAR`, `config.` or a leading `test-` would
+# drop real passwords that merely contain those characters, e.g. `unremovedZebra7`,
+# `Zebra{7}Quartz`, `Zebra%sQuartz`, `Xk9#fQ2$vLm`, `Zebra7Quartz.config.x`, `test-Zebra7`.
+
+# Values that are looked up at run time, not stored.
+_DYNAMIC_WHOLE = re.compile(
+    r"^\$\{?[A-Za-z_]\w*\}?$"  # $VAR, ${VAR}
+    r"|^\$\(.+\)$"  # $(cmd)
+    r"|^\{\{.*\}\}$"  # {{ jinja }}
+    r"|^\{[A-Za-z_]\w*\}$"  # {name}: the whole value is one format / f-string field
+    r"|^%\(\w+\)s$"  # %(name)s
 )
 
-# Values that are visibly not a credential. Whole-value or whole-word shapes only.
-_PLACEHOLDER = re.compile(
-    r"^<.*>$"  # <password>
-    r"|^[xX*.\-_]{3,}$"  # xxx, ***, ...
-    r"|change[-_ ]?me"
-    r"|^your[-_ ]|[-_ ]here$"  # your-api-key-here
-    r"|removed|redacted"  # ***REMOVED***, REDACTED
-    r"|(?<![a-z])(?:example|dummy|fake)(?![a-z])"
-    r"|^test[-_]",
+# A value that *begins* with one of these is an expression, not a stored literal.
+_DYNAMIC_PREFIX = re.compile(r"^(?:os\.environ|os\.getenv|getenv\(|process\.env|settings\.|config\.)")
+
+# Values that are visibly not a credential.
+_PLACEHOLDER_WHOLE = re.compile(
+    r"^\*+removed\*+$"  # ***REMOVED***, what git filter-repo leaves behind
+    r"|^(?:removed|redacted)$"
+    r"|^<.*>$"  # <password>
+    r"|^x{3,}$|^\*{3,}$|^[.\-_]{3,}$"  # xxxx, ****, ....
+    r"|^change[-_ ]?me$"
+    r"|^your[-_ ]"  # your-api-key-here
+    r"|^(?:example|dummy|fake)$",
     re.IGNORECASE,
 )
 
 
 def is_dynamic(value: str) -> bool:
     """Empty, or resolved at run time (env lookup, template field, format placeholder)."""
-    return not value.strip() or bool(_DYNAMIC.search(value))
+    v = value.strip()
+    return not v or bool(_DYNAMIC_WHOLE.match(v)) or bool(_DYNAMIC_PREFIX.match(v))
 
 
 def is_placeholder(value: str) -> bool:
-    return bool(_PLACEHOLDER.search(value.strip()))
+    return bool(_PLACEHOLDER_WHOLE.match(value.strip()))
 
 
 def _real(value: str) -> bool:
@@ -91,7 +112,10 @@ _STR_LIT = (
 )
 _LITERAL = re.compile(_STR_LIT)
 _PREFIX = re.compile(r"[rRbBfFuU]{0,2}")
-_JOINER = re.compile(r"(?:\s|\\\n|\+)*")
+# Whitespace, line continuations and `+` are not the only things a language lets sit
+# between two literals it still joins: a comment does too, and a comment between the
+# halves of a split DSN would otherwise defeat densification entirely.
+_JOINER = re.compile(r"(?:\s|\\\n|\+|\#[^\n]*\n|//[^\n]*\n|/\*[\s\S]*?\*/)*")
 
 
 @dataclass(frozen=True)
@@ -148,6 +172,45 @@ def quote_len_of_close(text: str, end: int) -> int:
     return 3 if text[end - 3 : end] in ('"""', "'''") and end >= 6 else 1
 
 
+def _identity(offset: int) -> int:
+    return offset
+
+
+_ESCAPE = re.compile(r"\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}")
+
+
+def decode_escapes(view: str, back: Callable[[int], int]) -> Dense | None:
+    """Replace `\\xNN` / `\\uNNNN` with the character they denote. None if there is none.
+
+    `\\x40` is `@`, so an escaped DSN hides its `user:password@host` shape from every
+    line regex. `back` maps an offset in `view` to one in the original text.
+    """
+    pieces: list[str] = []
+    starts: list[int] = []
+    origins: list[int] = []
+    pos = 0
+    out_len = 0
+    for m in _ESCAPE.finditer(view):
+        ch = chr(int(m.group(0)[2:], 16))
+        if not ch.isprintable():
+            continue
+        starts.append(out_len)
+        origins.append(back(pos))
+        pieces.append(view[pos : m.start()])
+        out_len += m.start() - pos
+        starts.append(out_len)
+        origins.append(back(m.start()))
+        pieces.append(ch)
+        out_len += len(ch)
+        pos = m.end()
+    if not pieces:
+        return None
+    starts.append(out_len)
+    origins.append(back(pos))
+    pieces.append(view[pos:])
+    return Dense("".join(pieces), tuple(starts), tuple(origins))
+
+
 # --------------------------------------------------------------------------- rules
 
 
@@ -158,7 +221,7 @@ class Rule:
     redact: tuple[str, ...]  # group names whose span is replaced; () = nothing, "" = whole match
     check: Callable[[re.Match[str]], bool] = lambda m: True  # True when the match is a real finding
     # Only for rules that match bare KEY=value lines: restrict to config-like files.
-    suffixes: tuple[str, ...] | None = None
+    files: Callable[[str], bool] | None = None
 
 
 # `,` is excluded so code that builds the command from fragments (`"sshpass -p ", pw`) is not mistaken
@@ -167,7 +230,36 @@ _VALUE = r"""['"]?(?P<v>[^\s'"`<>,;]+)"""
 _SCHEMES = r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|amqps?|rediss?|https?|ftps?|mqtts?|smtps?)(?:\+[a-z0-9]+)?"
 _SECRET_WORDS = r"(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL)"
 _KEY = rf"(?<![A-Za-z0-9])[A-Za-z0-9_.\-]*?{_SECRET_WORDS}(?![A-Za-z0-9_])"
-_ENVISH = (".env", ".sh", ".yaml", ".yml", ".conf", ".ini", ".toml", ".cfg", ".properties", ".service", "")
+# Files that legitimately hold bare `KEY=value` deployment config. Matched on the
+# *basename*, not on a suffix whitelist: the ones that leak most often have no plain
+# suffix (.env.production, .env.local, .env.example) or an unremarkable one
+# (secrets.txt, Dockerfile.prod). An extensionless file (shell script, systemd unit)
+# counts too.
+_ENVISH_GLOBS = (
+    ".env*",
+    "*.env",
+    "*.env.*",
+    "dockerfile*",
+    "*.txt",
+    "*.sh",
+    "*.bash",
+    "*.yaml",
+    "*.yml",
+    "*.conf",
+    "*.ini",
+    "*.toml",
+    "*.cfg",
+    "*.properties",
+    "*.service",
+)
+
+
+def is_envish(path: str) -> bool:
+    """True for a file whose basename says it carries deployment config."""
+    name = Path(path).name
+    if "." not in name:  # extensionless script or unit file
+        return True
+    return any(fnmatch.fnmatchcase(name.lower(), g) for g in _ENVISH_GLOBS)
 
 
 def _basic_ok(m: re.Match[str]) -> bool:
@@ -240,6 +332,18 @@ RULES: tuple[Rule, ...] = (
     Rule("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"), ("",)),
     Rule("render-key", re.compile(r"\brnd_[A-Za-z0-9]{20,}"), ("",)),
     Rule(
+        # A lookup with a hard-coded default: the call reads as safe, the fallback is not.
+        # `_KEY` keeps the whole variable name in view, so a `..._TOKEN_URL` default is not
+        # mistaken for a credential.
+        "getenv-fallback",
+        re.compile(
+            rf"(?i)(?:os\.environ\.get|os\.getenv|getenv)\(\s*['\"]{_KEY}['\"]\s*,\s*"
+            r"(?P<q>['\"])(?P<v>(?:(?!(?P=q))[^\n])*)(?P=q)"
+        ),
+        ("v",),
+        _assign_ok,
+    ),
+    Rule(
         "secret-assignment",
         re.compile(
             rf"(?i){_KEY}['\"]?\s*(?:(?::\s*[\w\[\], .|]+)?\s*:?=|:|=>)\s*"
@@ -251,13 +355,15 @@ RULES: tuple[Rule, ...] = (
     Rule(
         "secret-assignment-bare",
         re.compile(
-            # KEY=value at the start of a line (env file, compose, yaml), after `export`,
-            # or as a docker `-e KEY=value` flag.
-            rf"(?im)(?:^[ \t]*(?:export[ \t]+)?|[ \t](?:-e|--env)[ \t]+){_KEY}[ \t]*[=:][ \t]*(?P<v>[^\s#\"'][^\s#]*)"
+            # KEY=value at the start of a line (env file, yaml), as a compose list item
+            # (`- KEY=value`), after `export`, as a Dockerfile `ENV KEY=value`, or as a
+            # docker `-e KEY=value` flag.
+            rf"(?im)(?:^[ \t]*(?:-[ \t]+|export[ \t]+|ENV[ \t]+)?|[ \t](?:-e|--env)[ \t]+)"
+            rf"{_KEY}[ \t]*[=:][ \t]*(?P<v>[^\s#\"'][^\s#]*)"
         ),
         ("v",),
         _assign_ok,
-        _ENVISH,
+        is_envish,
     ),
 )
 RULE_IDS = frozenset(r.id for r in RULES)
@@ -302,22 +408,29 @@ def _excerpt(text: str, m: re.Match[str], rule: Rule) -> str:
 
 
 def scan_text(path: str, text: str, *, use_densify: bool = True, suppress: bool = True) -> list[Finding]:
-    """All findings in one file's text (raw view first, then the densified view).
+    """All findings in one file's text.
+
+    Up to four views are matched: the raw text, the densified text, and each of those with
+    `\\xNN` / `\\uNNNN` escapes decoded. A finding is reported once per (rule, line).
 
     suppress=False (diagnostic) also reports placeholder and env-lookup values, to show what a
     scrubbed or templated line would look like to the rules.
     """
-    suffix = Path(path).suffix.lower()
     line_starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
     views: list[tuple[str, Dense | None]] = [(text, None)]
     dense = densify(text) if use_densify else None
     if dense is not None:
         views.append((dense.text, dense))
+    for base_text, base_view in list(views):  # and the same views with \xNN / \uNNNN decoded
+        back: Callable[[int], int] = base_view.origin if base_view is not None else _identity
+        decoded = decode_escapes(base_text, back)
+        if decoded is not None:
+            views.append((decoded.text, decoded))
     findings: list[Finding] = []
     seen: set[tuple[str, int]] = set()
     for view_text, dview in views:
         for rule in RULES:
-            if rule.suffixes is not None and suffix not in rule.suffixes:
+            if rule.files is not None and not rule.files(path):
                 continue
             for m in rule.pattern.finditer(view_text):
                 if (suppress or rule.id == "basic-auth-header") and not rule.check(m):

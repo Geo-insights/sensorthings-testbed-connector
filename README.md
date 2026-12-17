@@ -57,8 +57,18 @@ git config core.hooksPath .githooks
 ```
 
 It runs `python scripts/scan_secrets.py --staged` and blocks a commit that adds a credential,
-including one split over two adjacent string literals. CI runs `--tree`. Triaged non-secrets
-go in `.secretscanignore` with a reason.
+including one split over two adjacent string literals, over a comment between them, or behind
+a `\x40` escape. CI runs `--tree`. Triaged non-secrets go in `.secretscanignore` with a reason.
+Any exit status other than 0 blocks the commit, so a broken interpreter cannot wave a
+credential through; only the complete absence of a Python interpreter skips the scan.
+
+Running `--commit <sha>` over the *published* history proves nothing about the leak this
+scanner was written for: `git filter-repo` rewrote 120 commits on 2026-11-14 and replaced that
+password with the literal `***REMOVED***`, which the scanner deliberately suppresses. Detection
+was proved instead against the pre-rewrite blob, which survived only as an unreachable object
+in one local clone: with default settings the scanner exited 1 with a redacted
+`url-credentials` finding on the split DSN, and `--raw-only` on the same commit found nothing.
+Those objects go at the next `git gc`, so no test depends on them.
 
 After startup, open:
 
