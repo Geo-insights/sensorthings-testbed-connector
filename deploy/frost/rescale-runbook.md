@@ -867,7 +867,7 @@ restarted, or the DLQ hit its cap or its 48 h expiry.
 | **Ohnics** | **No.** A latest-snapshot API, no history, no script. Only the DLQ can cover it. |
 | **Sensor.Community** | **No** script in this repo. With 1800 s storage thinning a 30-min gap costs about one point per datastream. |
 | **Meet je Stad** | No script; the source reads only `now-15min`. A gap over 15 min is lost unless the DLQ held it. |
-| Kafka TGV | Producer silent upstream since 2026-11-27. **Do not use `catchup_kafka_frost.py`** — it still points at `sta.wbd-rd.nl` and the monitoring DB. |
+| Kafka TGV | Producer silent upstream since 2026-11-27. No catch-up script: `catchup_kafka_frost.py` was removed on 2026-12-17 (it targeted the retired `sta.wbd-rd.nl` host and the monitoring DB, needed `psycopg2`, which the image does not ship, and carried a database connection string). |
 
 **Procedure.** Wait until the DLQ is at 0 (§5) first, so you are not racing the replay. Then
 run each script's **dry run** (the default) with `--start` = window start − 10 min and `--end`
