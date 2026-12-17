@@ -1,0 +1,533 @@
+#!/usr/bin/env python
+"""Scan source for credentials that gitleaks misses, and block them before they land.
+
+Why this exists: a database password sat in this public repository for four months
+because the connection string was split over two adjacent string literals. The
+`user:password@host` shape never appeared on one line, so gitleaks' regexes and a plain
+`git log -S` pickaxe both missed it. This scanner matches every rule against the raw
+text AND a "densified" copy in which adjacent string literals (`"a" "b"`, across
+newlines, with or without `+`) are joined. A hit that exists only in the densified
+copy is reported with an approximate line (the line the match starts on) and tagged
+`[densified]`.
+
+Modes (exactly one):
+
+  --staged           the staged content of the index (pre-commit hook)
+  --tree             every git-tracked file, as it is in the working tree (CI)
+  --commit SHA       every blob a commit adds or changes (prove detection in history)
+  --paths FILE...    explicit files
+
+Findings never contain the secret: the matched credential is replaced by <REDACTED>.
+Entropy is deliberately NOT used to suppress anything; the leaked password was a short
+dictionary word, and an entropy floor is exactly why it was missed.
+
+`.secretscanignore` at the repo root holds triaged findings, one per line:
+`<commit-or-"tree">:<path>:<rule-id>`. Entries that no longer match anything are
+reported as warnings.
+
+Exit status: 0 no unignored finding; 1 at least one; 2 usage or git error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import bisect
+import re
+import subprocess
+import sys
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+REDACTED = "<REDACTED>"
+IGNORE_FILE = ".secretscanignore"
+MAX_BYTES = 2_000_000  # larger files are lockfiles / data dumps, not hand-written config
+EXCERPT_MAX = 160
+
+
+# --------------------------------------------------------------------------- suppression
+
+# Values that are looked up at run time, not stored. Each pattern is one suppression class.
+_DYNAMIC = re.compile(
+    r"\$\{|\$\(|\$[A-Za-z_]"  # ${VAR}, $(cmd), $VAR (shell / compose / Dockerfile)
+    r"|%\([^)]*\)s|%s"  # %(var)s and %s format placeholders
+    r"|\{\{|\{[^{}]*\}"  # {{ jinja }} and {name} / f-string fields
+    r"|os\.getenv|os\.environ|getenv\(|process\.env|settings\.|config\."  # code lookups
+)
+
+# Values that are visibly not a credential. Whole-value or whole-word shapes only.
+_PLACEHOLDER = re.compile(
+    r"^<.*>$"  # <password>
+    r"|^[xX*.\-_]{3,}$"  # xxx, ***, ...
+    r"|change[-_ ]?me"
+    r"|^your[-_ ]|[-_ ]here$"  # your-api-key-here
+    r"|removed|redacted"  # ***REMOVED***, REDACTED
+    r"|(?<![a-z])(?:example|dummy|fake)(?![a-z])"
+    r"|^test[-_]",
+    re.IGNORECASE,
+)
+
+
+def is_dynamic(value: str) -> bool:
+    """Empty, or resolved at run time (env lookup, template field, format placeholder)."""
+    return not value.strip() or bool(_DYNAMIC.search(value))
+
+
+def is_placeholder(value: str) -> bool:
+    return bool(_PLACEHOLDER.search(value.strip()))
+
+
+def _real(value: str) -> bool:
+    return not is_dynamic(value) and not is_placeholder(value)
+
+
+# --------------------------------------------------------------------------- densification
+
+_STR_LIT = (
+    r"""(?:[rRbBfFuU]{1,2})?"""
+    r"""(?:\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)"""
+)
+_LITERAL = re.compile(_STR_LIT)
+_PREFIX = re.compile(r"[rRbBfFuU]{0,2}")
+_JOINER = re.compile(r"(?:\s|\\\n|\+)*")
+
+
+@dataclass(frozen=True)
+class Dense:
+    """Text with adjacent string literals joined, plus a map back to original offsets."""
+
+    text: str
+    starts: tuple[int, ...]  # offset in `text` where each segment begins
+    origins: tuple[int, ...]  # matching offset in the original text
+
+    def origin(self, offset: int) -> int:
+        i = bisect.bisect_right(self.starts, offset) - 1
+        return self.origins[max(i, 0)] + (offset - self.starts[max(i, 0)])
+
+
+def densify(text: str) -> Dense | None:
+    """Join adjacent string literals ("a" "b", "a" + "b", across newlines). None if no join.
+
+    Handles Python-ish and JS-ish quoting. Escapes are left as written and a quote inside
+    a comment can pair with a later quote on the same line, so this is a matching aid, not a
+    parser; it only ever adds a second view of the text next to the raw one.
+    """
+    cuts: list[tuple[int, int]] = []  # (start, end) ranges removed: closing quote .. opening quote
+    prev_end = -1
+    for m in _LITERAL.finditer(text):
+        if prev_end >= 0 and _JOINER.fullmatch(text, prev_end, m.start()):
+            prefix_len = _PREFIX.match(text, m.start()).end() - m.start()  # type: ignore[union-attr]
+            quote_len = 3 if text.startswith(('"""', "'''"), m.start() + prefix_len) else 1
+            cuts.append((prev_end - quote_len_of_close(text, prev_end), m.start() + prefix_len + quote_len))
+        prev_end = m.end()
+    if not cuts:
+        return None
+    pieces: list[str] = []
+    starts: list[int] = []
+    origins: list[int] = []
+    pos = 0
+    out_len = 0
+    for a, b in cuts:
+        if a < pos:  # overlapping cut (degenerate input): skip
+            continue
+        starts.append(out_len)
+        origins.append(pos)
+        pieces.append(text[pos:a])
+        out_len += a - pos
+        pos = b
+    starts.append(out_len)
+    origins.append(pos)
+    pieces.append(text[pos:])
+    return Dense("".join(pieces), tuple(starts), tuple(origins))
+
+
+def quote_len_of_close(text: str, end: int) -> int:
+    """Length of the closing quote of the literal that ends at `end` (3 for triple quotes)."""
+    return 3 if text[end - 3 : end] in ('"""', "'''") and end >= 6 else 1
+
+
+# --------------------------------------------------------------------------- rules
+
+
+@dataclass(frozen=True)
+class Rule:
+    id: str
+    pattern: re.Pattern[str]
+    redact: tuple[str, ...]  # group names whose span is replaced; () = nothing, "" = whole match
+    check: Callable[[re.Match[str]], bool] = lambda m: True  # True when the match is a real finding
+    # Only for rules that match bare KEY=value lines: restrict to config-like files.
+    suffixes: tuple[str, ...] | None = None
+
+
+# `,` is excluded so code that builds the command from fragments (`"sshpass -p ", pw`) is not mistaken
+# for a literal value.
+_VALUE = r"""['"]?(?P<v>[^\s'"`<>,;]+)"""
+_SCHEMES = r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|amqps?|rediss?|https?|ftps?|mqtts?|smtps?)(?:\+[a-z0-9]+)?"
+_SECRET_WORDS = r"(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL)"
+_KEY = rf"(?<![A-Za-z0-9])[A-Za-z0-9_.\-]*?{_SECRET_WORDS}(?![A-Za-z0-9_])"
+_ENVISH = (".env", ".sh", ".yaml", ".yml", ".conf", ".ini", ".toml", ".cfg", ".properties", ".service", "")
+
+
+def _basic_ok(m: re.Match[str]) -> bool:
+    raw = m.group("b64")
+    try:
+        decoded = base64.b64decode(raw + "=" * (-len(raw) % 4), validate=True).decode("utf-8", "replace")
+    except (binascii.Error, ValueError):
+        return False
+    return ":" in decoded  # a bare token without user:password is not this rule
+
+
+def _v_real(m: re.Match[str]) -> bool:
+    return _real(m.group("v"))
+
+
+def _assign_ok(m: re.Match[str]) -> bool:
+    v = m.group("v")
+    # A value starting with `,` or a closing bracket is the gap between two literals that the
+    # regex paired up the wrong way round (`f("KEY=", pw, " x")`), not a value.
+    return len(v) >= 4 and v[0] not in ",;)]}" and _real(v)
+
+
+def _url_ok(m: re.Match[str]) -> bool:
+    return _real(m.group("pw")) and not m.group("user").startswith(("{", "$", "<"))
+
+
+def _pair_ok(m: re.Match[str]) -> bool:
+    return _real(m.group("p"))
+
+
+RULES: tuple[Rule, ...] = (
+    Rule(
+        "url-credentials",
+        re.compile(
+            rf"(?i)\b{_SCHEMES}://(?P<user>[^\s:/@'\"`<>]{{1,80}}):(?P<pw>[^\s/@'\"`<>]{{1,200}})@(?P<host>[A-Za-z0-9._\[\]-]+)"
+        ),
+        ("user", "pw"),
+        _url_ok,
+    ),
+    Rule(
+        "curl-user",
+        re.compile(
+            r"\b(?:curl|wget)\b[^\n|;&]*?\s(?:-u|--user)[ =]\s*['\"]?(?P<u>[^\s:'\"$]+):(?P<p>[^\s'\"]+)"
+        ),
+        ("u", "p"),
+        _pair_ok,
+    ),
+    Rule("pgpassword", re.compile(rf"\bPGPASSWORD=\s*{_VALUE}"), ("v",), _v_real),
+    Rule("mysql-pwd", re.compile(rf"\bMYSQL_PWD=\s*{_VALUE}"), ("v",), _v_real),
+    Rule("sshpass", re.compile(rf"\bsshpass\s+-p\s*{_VALUE}"), ("v",), _v_real),
+    Rule(
+        "docker-login",
+        re.compile(rf"\bdocker\s+login\b[^\n]*?\s(?:-p|--password)[ =]\s*{_VALUE}"),
+        ("v",),
+        _v_real,
+    ),
+    Rule(
+        "basic-auth-header",
+        re.compile(r"(?i)Authorization['\"\]]*\s*(?:==|[:=,])\s*['\"]?Basic\s+(?P<b64>[A-Za-z0-9+/]{8,}={0,2})"),
+        ("b64",),
+        _basic_ok,
+    ),
+    Rule("pem-private-key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"), ()),
+    Rule("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), ("",)),
+    Rule("slack-token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"), ("",)),
+    Rule("github-token", re.compile(r"\b(?:gh[pos]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"), ("",)),
+    Rule("stripe-live-key", re.compile(r"\b[sr]k_live_[A-Za-z0-9]{16,}"), ("",)),
+    Rule("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}"), ("",)),
+    Rule("openai-key", re.compile(r"\bsk-(?!ant-)[A-Za-z0-9_-]{32,}"), ("",)),
+    Rule("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"), ("",)),
+    Rule("render-key", re.compile(r"\brnd_[A-Za-z0-9]{20,}"), ("",)),
+    Rule(
+        "secret-assignment",
+        re.compile(
+            rf"(?i){_KEY}['\"]?\s*(?:(?::\s*[\w\[\], .|]+)?\s*:?=|:|=>)\s*"
+            r"(?P<q>['\"])(?P<v>(?:(?!(?P=q))[^\n])*)(?P=q)"
+        ),
+        ("v",),
+        _assign_ok,
+    ),
+    Rule(
+        "secret-assignment-bare",
+        re.compile(
+            # KEY=value at the start of a line (env file, compose, yaml), after `export`,
+            # or as a docker `-e KEY=value` flag.
+            rf"(?im)(?:^[ \t]*(?:export[ \t]+)?|[ \t](?:-e|--env)[ \t]+){_KEY}[ \t]*[=:][ \t]*(?P<v>[^\s#\"'][^\s#]*)"
+        ),
+        ("v",),
+        _assign_ok,
+        _ENVISH,
+    ),
+)
+RULE_IDS = frozenset(r.id for r in RULES)
+
+
+# --------------------------------------------------------------------------- scanning
+
+
+@dataclass(frozen=True)
+class Finding:
+    path: str
+    line: int
+    rule: str
+    excerpt: str
+    densified: bool = False
+
+    def format(self) -> str:
+        tag = " [densified; line approximate]" if self.densified else ""
+        return f"{self.path}:{self.line}: {self.rule}: {self.excerpt}{tag}"
+
+
+def _excerpt(text: str, m: re.Match[str], rule: Rule) -> str:
+    """The matched text with every credential span replaced; never anything outside the match."""
+    spans: list[tuple[int, int]] = []
+    for g in rule.redact:
+        if g == "":
+            spans.append((m.start(), m.end()))
+        elif m.start(g) >= 0:
+            spans.append((m.start(g), m.end(g)))
+    spans.sort()
+    out: list[str] = []
+    pos = m.start()
+    for a, b in spans:
+        if a < pos:
+            continue
+        out.append(text[pos:a])
+        out.append(REDACTED)
+        pos = b
+    out.append(text[pos : m.end()])
+    s = " ".join("".join(out).split())
+    return s if len(s) <= EXCERPT_MAX else s[:EXCERPT_MAX] + "..."
+
+
+def scan_text(path: str, text: str, *, use_densify: bool = True, suppress: bool = True) -> list[Finding]:
+    """All findings in one file's text (raw view first, then the densified view).
+
+    suppress=False (diagnostic) also reports placeholder and env-lookup values, to show what a
+    scrubbed or templated line would look like to the rules.
+    """
+    suffix = Path(path).suffix.lower()
+    line_starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
+    views: list[tuple[str, Dense | None]] = [(text, None)]
+    dense = densify(text) if use_densify else None
+    if dense is not None:
+        views.append((dense.text, dense))
+    findings: list[Finding] = []
+    seen: set[tuple[str, int]] = set()
+    for view_text, dview in views:
+        for rule in RULES:
+            if rule.suffixes is not None and suffix not in rule.suffixes:
+                continue
+            for m in rule.pattern.finditer(view_text):
+                if (suppress or rule.id == "basic-auth-header") and not rule.check(m):
+                    continue
+                offset = dview.origin(m.start()) if dview else m.start()
+                line = bisect.bisect_right(line_starts, offset)
+                if (rule.id, line) in seen:
+                    continue
+                seen.add((rule.id, line))
+                findings.append(Finding(path, line, rule.id, _excerpt(view_text, m, rule), dview is not None))
+    # PGPASSWORD=... is also a KEY=value line: keep the specific rule, drop the generic duplicate.
+    specific = {f.line for f in findings if f.rule != "secret-assignment-bare"}
+    findings = [f for f in findings if f.rule != "secret-assignment-bare" or f.line not in specific]
+    return sorted(findings, key=lambda f: (f.path, f.line, f.rule))
+
+
+# --------------------------------------------------------------------------- ignore file
+
+
+@dataclass(frozen=True)
+class IgnoreEntry:
+    scope: str
+    path: str
+    rule: str
+    lineno: int
+
+
+def load_ignore(path: Path) -> tuple[list[IgnoreEntry], list[str]]:
+    """Parse the ignore file. Returns (entries, warnings for malformed or unknown-rule lines)."""
+    entries: list[IgnoreEntry] = []
+    warnings: list[str] = []
+    if not path.is_file():
+        return entries, warnings
+    for n, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(":")
+        if len(parts) != 3 or not all(parts):
+            warnings.append(f"{path.name}:{n}: malformed entry (want <commit-or-tree>:<path>:<rule-id>)")
+            continue
+        scope, p, rule = (x.strip() for x in parts)
+        if rule not in RULE_IDS:
+            warnings.append(f"{path.name}:{n}: unknown rule id '{rule}'")
+            continue
+        if scope != "tree" and not re.fullmatch(r"[0-9a-f]{7,40}", scope):
+            warnings.append(f"{path.name}:{n}: scope must be 'tree' or a commit sha")
+            continue
+        entries.append(IgnoreEntry(scope, p, rule, n))
+    return entries, warnings
+
+
+def _entry_matches(e: IgnoreEntry, f: Finding, scope: str) -> bool:
+    if e.path != f.path or e.rule != f.rule:
+        return False
+    return e.scope == scope if scope == "tree" else (e.scope != "tree" and scope.startswith(e.scope))
+
+
+# --------------------------------------------------------------------------- git sources
+
+Blob = tuple[str, str]  # (repo-relative posix path, text)
+
+
+class GitError(RuntimeError):
+    pass
+
+
+def _git(args: Sequence[str], root: Path | None = None) -> bytes:
+    try:
+        r = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False)
+    except FileNotFoundError as e:
+        raise GitError("git is not installed") from e
+    if r.returncode != 0:
+        raise GitError(f"git {args[0]} failed: {r.stderr.decode('utf-8', 'replace').strip()}")
+    return r.stdout
+
+
+def repo_root() -> Path:
+    try:
+        return Path(_git(["rev-parse", "--show-toplevel"]).decode().strip())
+    except GitError:
+        return Path.cwd()
+
+
+def _decode(data: bytes) -> str | None:
+    if len(data) > MAX_BYTES or b"\0" in data[:8192]:
+        return None
+    return data.decode("utf-8", "replace")
+
+
+def staged_blobs(root: Path) -> Iterable[Blob]:
+    names = _git(["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"], root).split(b"\0")
+    for name in filter(None, names):
+        text = _decode(_git(["show", f":{name.decode()}"], root))
+        if text is not None:
+            yield name.decode(), text
+
+
+def tree_blobs(root: Path) -> Iterable[Blob]:
+    for name in filter(None, _git(["ls-files", "-z"], root).split(b"\0")):
+        p = root / name.decode()
+        if p.is_file():
+            text = _decode(p.read_bytes())
+            if text is not None:
+                yield name.decode(), text
+
+
+def commit_blobs(root: Path, sha: str) -> Iterable[Blob]:
+    raw = _git(["diff-tree", "-r", "--root", "--no-renames", "--diff-filter=ACM", "-z", sha], root)
+    fields = [f for f in raw.split(b"\0") if f]
+    if fields and not fields[0].startswith(b":"):
+        fields = fields[1:]  # leading commit id line when diff-tree echoes it
+    for meta, name in zip(fields[::2], fields[1::2], strict=False):
+        blob = meta.split()[3].decode()
+        text = _decode(_git(["cat-file", "blob", blob], root))
+        if text is not None:
+            yield name.decode(), text
+
+
+def path_blobs(root: Path, paths: Sequence[str]) -> Iterable[Blob]:
+    for raw in paths:
+        p = Path(raw)
+        try:
+            rel = p.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            rel = p.as_posix()
+        if p.is_file():
+            text = _decode(p.read_bytes())
+            if text is not None:
+                yield rel, text
+
+
+# --------------------------------------------------------------------------- driver
+
+
+def run(
+    blobs: Iterable[Blob],
+    scope: str,
+    ignore_file: Path,
+    root: Path,
+    *,
+    use_densify: bool = True,
+    suppress: bool = True,
+    quiet: bool = False,
+    full: bool = False,
+    out: Callable[[str], object] = print,
+) -> int:
+    entries, warnings = load_ignore(ignore_file)
+    used: set[int] = set()
+    unignored: list[Finding] = []
+    for path, text in blobs:
+        for f in scan_text(path, text, use_densify=use_densify, suppress=suppress):
+            hit = [e for e in entries if _entry_matches(e, f, scope)]
+            if hit:
+                used.update(e.lineno for e in hit)
+            else:
+                unignored.append(f)
+    for e in entries:
+        relevant = e.scope == "tree" if scope == "tree" else e.scope != "tree" and scope.startswith(e.scope)
+        if e.scope == "tree" and not (root / e.path).exists():
+            warnings.append(f"{ignore_file.name}:{e.lineno}: stale entry, '{e.path}' no longer exists")
+        elif full and relevant and e.lineno not in used:
+            warnings.append(f"{ignore_file.name}:{e.lineno}: stale entry, {e.path} no longer has a {e.rule} finding")
+    for f in unignored:
+        out(f.format())
+    if not quiet:
+        for w in warnings:
+            print(f"warning: {w}", file=sys.stderr)
+        print(f"scan_secrets: {len(unignored)} finding(s)", file=sys.stderr)
+    return 1 if unignored else 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] if __doc__ else None)
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--staged", action="store_true", help="scan the staged content of the index")
+    mode.add_argument("--tree", action="store_true", help="scan all git-tracked files in the working tree")
+    mode.add_argument("--commit", metavar="SHA", help="scan every blob a commit adds or changes")
+    mode.add_argument("--paths", nargs="+", metavar="FILE", help="scan explicit files")
+    ap.add_argument("--quiet", action="store_true", help="findings only: no warnings, no summary")
+    ap.add_argument("--ignore-file", type=Path, help=f"default: <repo root>/{IGNORE_FILE}")
+    ap.add_argument("--raw-only", action="store_true", help="diagnostic: skip the densified view")
+    ap.add_argument("--no-suppress", action="store_true", help="diagnostic: also report placeholder values")
+    args = ap.parse_args(argv)
+    root = repo_root()
+    ignore_file = args.ignore_file or root / IGNORE_FILE
+    try:
+        if args.staged:
+            blobs, scope = staged_blobs(root), "tree"
+        elif args.tree:
+            blobs, scope = tree_blobs(root), "tree"
+        elif args.commit:
+            scope = _git(["rev-parse", "--verify", f"{args.commit}^{{commit}}"], root).decode().strip()
+            blobs = commit_blobs(root, scope)
+        else:
+            blobs, scope = path_blobs(root, args.paths), "tree"
+        return run(
+            blobs,
+            scope,
+            ignore_file,
+            root,
+            use_densify=not args.raw_only,
+            suppress=not args.no_suppress,
+            quiet=args.quiet,
+            full=args.tree or bool(args.commit),
+        )
+    except GitError as e:
+        print(f"scan_secrets: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

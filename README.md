@@ -50,6 +50,16 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8010
 ```
 
+Enable the secret-scan pre-commit hook once per clone (stdlib Python only, takes under a second):
+
+```bash
+git config core.hooksPath .githooks
+```
+
+It runs `python scripts/scan_secrets.py --staged` and blocks a commit that adds a credential,
+including one split over two adjacent string literals. CI runs `--tree`. Triaged non-secrets
+go in `.secretscanignore` with a reason.
+
 After startup, open:
 
 - <http://127.0.0.1:8010/health>
