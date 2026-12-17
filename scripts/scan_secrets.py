@@ -68,7 +68,8 @@ EXCERPT_MAX = 160
 # Values that are looked up at run time, not stored.
 _DYNAMIC_WHOLE = re.compile(
     r"^\$\{?[A-Za-z_]\w*\}?$"  # $VAR, ${VAR}
-    r"|^\$\(.+\)$"  # $(cmd)
+    r"|^\$\(.+\)$"  # $(cmd), including $(cat /run/secrets/db)
+    r"|^\$\{\{.*\}\}$"  # ${{ secrets.GITHUB_TOKEN }}: GitHub Actions expression
     r"|^\{\{.*\}\}$"  # {{ jinja }}
     r"|^\{[A-Za-z_]\w*\}$"  # {name}: the whole value is one format / f-string field
     r"|^%\(\w+\)s$"  # %(name)s
@@ -84,8 +85,13 @@ _PLACEHOLDER_WHOLE = re.compile(
     r"|^<.*>$"  # <password>
     r"|^x{3,}$|^\*{3,}$|^[.\-_]{3,}$"  # xxxx, ****, ....
     r"|^change[-_ ]?me$"
+    r"|^(?:replace|set|fill)[-_ ]?me(?:[-_ ]?in)?$"
     r"|^your[-_ ]"  # your-api-key-here
-    r"|^(?:example|dummy|fake)$",
+    r"|^(?:example|dummy|fake|sample)$"
+    # Both halves are fixed vocabulary on purpose. A bare `dummy[-_]` prefix rule would
+    # silently drop a real password such as `dummy-Zebra7Quartz!x` -- the round-1 hole.
+    r"|^(?:example|dummy|fake|sample|test)[-_](?:secret|password|passwd|pass|key|token|value|data|here)$"
+    r"|^(?:todo|fixme|tbd|none|null|nil|unset|placeholder|notset|no[-_ ]?value)$",
     re.IGNORECASE,
 )
 
@@ -115,7 +121,13 @@ _PREFIX = re.compile(r"[rRbBfFuU]{0,2}")
 # Whitespace, line continuations and `+` are not the only things a language lets sit
 # between two literals it still joins: a comment does too, and a comment between the
 # halves of a split DSN would otherwise defeat densification entirely.
-_JOINER = re.compile(r"(?:\s|\\\n|\+|\#[^\n]*\n|//[^\n]*\n|/\*[\s\S]*?\*/)*")
+_COMMENT = r"\#[^\n]*\n|//[^\n]*\n|/\*[\s\S]*?\*/"
+_JOINER = re.compile(rf"(?:\s|\\\n|\+|{_COMMENT})*")
+# A second, looser joiner: `"".join(["scheme://u:", "pw", "@host"])` and
+# `f(a, "scheme://u:", "pw", "@host")` split a credential exactly like adjacent literals do,
+# only with a separator in between. The view this builds is noisier (it joins any two
+# literals in a list), so `Rule.check` is called with strict=True on it.
+_JOINER_COMMA = re.compile(rf"(?:\s|\\\n|\+|,|\]|\)|{_COMMENT})*")
 
 
 @dataclass(frozen=True)
@@ -131,17 +143,20 @@ class Dense:
         return self.origins[max(i, 0)] + (offset - self.starts[max(i, 0)])
 
 
-def densify(text: str) -> Dense | None:
+def densify(text: str, joiner: re.Pattern[str] = _JOINER) -> Dense | None:
     """Join adjacent string literals ("a" "b", "a" + "b", across newlines). None if no join.
 
     Handles Python-ish and JS-ish quoting. Escapes are left as written and a quote inside
     a comment can pair with a later quote on the same line, so this is a matching aid, not a
     parser; it only ever adds a second view of the text next to the raw one.
+
+    `joiner` is what may sit between two literals that are still treated as one value; pass
+    `_JOINER_COMMA` for the looser view that also crosses `,`, `]` and `)`.
     """
     cuts: list[tuple[int, int]] = []  # (start, end) ranges removed: closing quote .. opening quote
     prev_end = -1
     for m in _LITERAL.finditer(text):
-        if prev_end >= 0 and _JOINER.fullmatch(text, prev_end, m.start()):
+        if prev_end >= 0 and joiner.fullmatch(text, prev_end, m.start()):
             prefix_len = _PREFIX.match(text, m.start()).end() - m.start()  # type: ignore[union-attr]
             quote_len = 3 if text.startswith(('"""', "'''"), m.start() + prefix_len) else 1
             cuts.append((prev_end - quote_len_of_close(text, prev_end), m.start() + prefix_len + quote_len))
@@ -214,12 +229,18 @@ def decode_escapes(view: str, back: Callable[[int], int]) -> Dense | None:
 # --------------------------------------------------------------------------- rules
 
 
+def _always(m: re.Match[str], strict: bool) -> bool:
+    return True
+
+
 @dataclass(frozen=True)
 class Rule:
     id: str
-    pattern: re.Pattern[str]
+    patterns: tuple[re.Pattern[str], ...]  # alternatives; all share the redact group names
     redact: tuple[str, ...]  # group names whose span is replaced; () = nothing, "" = whole match
-    check: Callable[[re.Match[str]], bool] = lambda m: True  # True when the match is a real finding
+    # True when the match is a real finding. `strict` is set on the comma-joined view, which
+    # is the only one where a value that begins at a separator is routinely an artefact.
+    check: Callable[[re.Match[str], bool], bool] = _always
     # Only for rules that match bare KEY=value lines: restrict to config-like files.
     files: Callable[[str], bool] | None = None
 
@@ -228,8 +249,45 @@ class Rule:
 # for a literal value.
 _VALUE = r"""['"]?(?P<v>[^\s'"`<>,;]+)"""
 _SCHEMES = r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|amqps?|rediss?|https?|ftps?|mqtts?|smtps?)(?:\+[a-z0-9]+)?"
-_SECRET_WORDS = r"(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL)"
-_KEY = rf"(?<![A-Za-z0-9])[A-Za-z0-9_.\-]*?{_SECRET_WORDS}(?![A-Za-z0-9_])"
+
+# --- the key half of `KEY = value` ----------------------------------------------------
+# Three independent decisions, because getting any one of them wrong is a silent miss or a
+# CI-breaking false positive:
+#
+#   head  a secret word must start a new word. `tiktoken`, `jsonwebtoken`, `gtoken` and
+#         `nextToken` are packages, not credentials; requiring a separator (or the start of
+#         the identifier) in front is what keeps `tiktoken==0.8.0` out of a requirements
+#         file. The cost is camelCase (`authToken`), which is indistinguishable from
+#         `nextToken` without a dictionary.
+#   tail  a secret word may carry a word tail, so SECRET_KEY, AWS_SECRET_ACCESS_KEY,
+#         DJANGO_SECRET_KEY, PASSWORD_PROD and TOKEN_VALUE are keys and not, as they were,
+#         invisible. A tail segment naming a location or a knob (TOKEN_URL,
+#         SECRET_KEY_FILE, PASSWORD_LENGTH) disqualifies the whole key instead.
+#   exact PASS and PWD are secret words only as the final segment of a longer name (DB_PASS,
+#         DB_PWD). Bare `pass:` is prose ("a first pass: ..."), and BYPASS, COMPASS and
+#         PASSPORT are not credentials either.
+_SEP = r"[_.\-]"
+_SEG = r"[A-Za-z0-9]+"
+_S = r"[_.\-]?"  # optional separator inside a multi-word secret name
+_SECRET_WORDS = (
+    rf"(?:PASSWORD|PASSWD|SECRET|AUTH{_S}TOKEN|TOKEN|API{_S}KEY|CREDENTIALS?|"
+    rf"SERVICE{_S}ROLE{_S}KEY|PRIVATE{_S}KEY|ACCESS{_S}KEY|SIGNING{_S}KEY|ENCRYPTION{_S}KEY)"
+)
+_SECRET_WORDS_EXACT = r"(?:PASS|PWD)"
+_BENIGN_TAIL = (
+    r"(?:URLS?|URIS?|PATHS?|FILES?|FILENAMES?|DIRS?|NAMES?|IDS?|TYPES?|KINDS?|ENVS?|"
+    r"HEADERS?|ENDPOINTS?|SCOPES?|ISSUERS?|AUDIENCES?|ALG|ALGORITHMS?|TTL|EXPIRY|EXPIRES|"
+    r"EXPIRATION|LENGTHS?|LEN|COUNTS?|ENABLED|DISABLED|REQUIRED|PREFIXES?|PREFIX|SUFFIX|"
+    r"FIELDS?|PARAMS?|PATTERNS?|REGEX|FORMATS?|PLACEHOLDERS?|LABELS?|COLUMNS?|TABLES?|"
+    r"VERSIONS?|MODES?|METHODS?|VARS?|KEYS|HASH|SALT|ROUNDS?)"
+)
+_TAIL = rf"(?:{_SEP}(?!{_BENIGN_TAIL}(?![A-Za-z0-9])){_SEG})*"
+_KEY_BODY = (
+    rf"(?:{_SEG}{_SEP})*(?:{_SECRET_WORDS}{_TAIL}|(?<={_SEP}){_SECRET_WORDS_EXACT})(?![A-Za-z0-9_])"
+)
+# `_` is allowed in front so npmrc's `:_authToken=` and a plain `_PASSWORD` still match;
+# a letter, digit, `.` or `-` is not, so a secret word glued to a longer word is skipped.
+_KEY = rf"(?<![A-Za-z0-9.\-]){_KEY_BODY}"
 # Files that legitimately hold bare `KEY=value` deployment config. Matched on the
 # *basename*, not on a suffix whitelist: the ones that leak most often have no plain
 # suffix (.env.production, .env.local, .env.example) or an unremarkable one
@@ -251,6 +309,14 @@ _ENVISH_GLOBS = (
     "*.cfg",
     "*.properties",
     "*.service",
+    # Credential files that carry bare KEY=value but are not deployment config.
+    ".npmrc",
+    "*.npmrc",
+    ".netrc",
+    "_netrc",
+    ".pgpass",
+    ".pypirc",
+    ".dockercfg",
 )
 
 
@@ -262,7 +328,7 @@ def is_envish(path: str) -> bool:
     return any(fnmatch.fnmatchcase(name.lower(), g) for g in _ENVISH_GLOBS)
 
 
-def _basic_ok(m: re.Match[str]) -> bool:
+def _basic_ok(m: re.Match[str], strict: bool = False) -> bool:
     raw = m.group("b64")
     try:
         decoded = base64.b64decode(raw + "=" * (-len(raw) % 4), validate=True).decode("utf-8", "replace")
@@ -271,95 +337,144 @@ def _basic_ok(m: re.Match[str]) -> bool:
     return ":" in decoded  # a bare token without user:password is not this rule
 
 
-def _v_real(m: re.Match[str]) -> bool:
+def _v_real(m: re.Match[str], strict: bool = False) -> bool:
     return _real(m.group("v"))
 
 
-def _assign_ok(m: re.Match[str]) -> bool:
+# The one documented way a value can be an artefact rather than a value: the regex paired the
+# closing quote of one literal with the opening quote of the next, so what it captured is the
+# code between them (`f("KEY=", pw, " x")` captures `, pw, `). That shape begins at a
+# separator AND ends at one. Rejecting every value that merely *begins* at a separator dropped
+# 1 random password in 17 -- `)Zq7Mandrake42` is a password, not an artefact.
+_MISPAIRED = re.compile(r"^[,;)\]}][^\n]*[\s,(\[+]$")
+
+
+def _assign_ok(m: re.Match[str], strict: bool = False) -> bool:
     v = m.group("v")
-    # A value starting with `,` or a closing bracket is the gap between two literals that the
-    # regex paired up the wrong way round (`f("KEY=", pw, " x")`), not a value.
-    return len(v) >= 4 and v[0] not in ",;)]}" and _real(v)
+    if len(v) < 4 or not _real(v):
+        return False
+    if strict:
+        # The comma-joined view removes the code between two literals, so a value that starts
+        # at a separator there really is a seam. Nothing is lost: the raw view sees it too.
+        return v[0] not in ",;)]}"
+    return not _MISPAIRED.match(v)
 
 
-def _url_ok(m: re.Match[str]) -> bool:
+def _url_ok(m: re.Match[str], strict: bool = False) -> bool:
     return _real(m.group("pw")) and not m.group("user").startswith(("{", "$", "<"))
 
 
-def _pair_ok(m: re.Match[str]) -> bool:
+def _pair_ok(m: re.Match[str], strict: bool = False) -> bool:
     return _real(m.group("p"))
 
+
+# A quoted string value, used by every rule that reads `... = "value"`.
+_QUOTED = r"(?P<q>['\"])(?P<v>(?:(?!(?P=q))[^\n])*)(?P=q)"
+# What a language lets sit between `=` and the opening quote: whitespace, a line
+# continuation, and the brackets black inserts when it splits a long literal --
+#     DB_PASSWORD = (
+#         "Zq7!Mandr"
+#         "ake#42"
+#     )
+# which is the exact shape of the leak this scanner exists for.
+_OPEN = r"[\s(\[\\]*"
 
 RULES: tuple[Rule, ...] = (
     Rule(
         "url-credentials",
-        re.compile(
-            rf"(?i)\b{_SCHEMES}://(?P<user>[^\s:/@'\"`<>]{{1,80}}):(?P<pw>[^\s/@'\"`<>]{{1,200}})@(?P<host>[A-Za-z0-9._\[\]-]+)"
+        (
+            re.compile(
+                rf"(?i)\b{_SCHEMES}://(?P<user>[^\s:/@'\"`<>]{{1,80}}):(?P<pw>[^\s/@'\"`<>]{{1,200}})@(?P<host>[A-Za-z0-9._\[\]-]+)"
+            ),
         ),
         ("user", "pw"),
         _url_ok,
     ),
     Rule(
         "curl-user",
-        re.compile(
-            r"\b(?:curl|wget)\b[^\n|;&]*?\s(?:-u|--user)[ =]\s*['\"]?(?P<u>[^\s:'\"$]+):(?P<p>[^\s'\"]+)"
+        (
+            re.compile(
+                r"\b(?:curl|wget)\b[^\n|;&]*?\s(?:-u|--user)[ =]\s*['\"]?(?P<u>[^\s:'\"$]+):(?P<p>[^\s'\"]+)"
+            ),
         ),
         ("u", "p"),
         _pair_ok,
     ),
-    Rule("pgpassword", re.compile(rf"\bPGPASSWORD=\s*{_VALUE}"), ("v",), _v_real),
-    Rule("mysql-pwd", re.compile(rf"\bMYSQL_PWD=\s*{_VALUE}"), ("v",), _v_real),
-    Rule("sshpass", re.compile(rf"\bsshpass\s+-p\s*{_VALUE}"), ("v",), _v_real),
+    Rule("pgpassword", (re.compile(rf"\bPGPASSWORD=\s*{_VALUE}"),), ("v",), _v_real),
+    Rule("mysql-pwd", (re.compile(rf"\bMYSQL_PWD=\s*{_VALUE}"),), ("v",), _v_real),
+    Rule("sshpass", (re.compile(rf"\bsshpass\s+-p\s*{_VALUE}"),), ("v",), _v_real),
     Rule(
         "docker-login",
-        re.compile(rf"\bdocker\s+login\b[^\n]*?\s(?:-p|--password)[ =]\s*{_VALUE}"),
+        (re.compile(rf"\bdocker\s+login\b[^\n]*?\s(?:-p|--password)[ =]\s*{_VALUE}"),),
         ("v",),
         _v_real,
     ),
     Rule(
         "basic-auth-header",
-        re.compile(r"(?i)Authorization['\"\]]*\s*(?:==|[:=,])\s*['\"]?Basic\s+(?P<b64>[A-Za-z0-9+/]{8,}={0,2})"),
+        (re.compile(r"(?i)Authorization['\"\]]*\s*(?:==|[:=,])\s*['\"]?Basic\s+(?P<b64>[A-Za-z0-9+/]{8,}={0,2})"),),
         ("b64",),
         _basic_ok,
     ),
-    Rule("pem-private-key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"), ()),
-    Rule("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), ("",)),
-    Rule("slack-token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"), ("",)),
-    Rule("github-token", re.compile(r"\b(?:gh[pos]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"), ("",)),
-    Rule("stripe-live-key", re.compile(r"\b[sr]k_live_[A-Za-z0-9]{16,}"), ("",)),
-    Rule("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}"), ("",)),
-    Rule("openai-key", re.compile(r"\bsk-(?!ant-)[A-Za-z0-9_-]{32,}"), ("",)),
-    Rule("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"), ("",)),
-    Rule("render-key", re.compile(r"\brnd_[A-Za-z0-9]{20,}"), ("",)),
+    Rule("pem-private-key", (re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"),), ()),
+    Rule("aws-access-key", (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),), ("",)),
+    Rule("slack-token", (re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),), ("",)),
+    Rule("github-token", (re.compile(r"\b(?:gh[pos]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"),), ("",)),
+    Rule("stripe-live-key", (re.compile(r"\b[sr]k_live_[A-Za-z0-9]{16,}"),), ("",)),
+    Rule("anthropic-key", (re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}"),), ("",)),
+    Rule("openai-key", (re.compile(r"\bsk-(?!ant-)[A-Za-z0-9_-]{32,}"),), ("",)),
+    Rule("jwt", (re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"),), ("",)),
+    Rule("render-key", (re.compile(r"\brnd_[A-Za-z0-9]{20,}"),), ("",)),
     Rule(
         # A lookup with a hard-coded default: the call reads as safe, the fallback is not.
         # `_KEY` keeps the whole variable name in view, so a `..._TOKEN_URL` default is not
         # mistaken for a credential.
         "getenv-fallback",
-        re.compile(
-            rf"(?i)(?:os\.environ\.get|os\.getenv|getenv)\(\s*['\"]{_KEY}['\"]\s*,\s*"
-            r"(?P<q>['\"])(?P<v>(?:(?!(?P=q))[^\n])*)(?P=q)"
+        (
+            # os.environ.get / os.environ.setdefault / os.getenv / getenv / cfg.get / d.pop
+            re.compile(
+                rf"(?i)(?:[A-Za-z_][\w.]*\.)?(?:get|getenv|get_?env|setdefault|pop)\("
+                rf"\s*['\"]{_KEY_BODY}['\"]\s*,\s*{_QUOTED}"
+            ),
+            # argparse: add_argument("--db-password", ..., default="x")
+            re.compile(
+                rf"(?i)add_argument\(\s*['\"]-{{1,2}}{_KEY_BODY}['\"][^)]*?\bdefault\s*=\s*{_QUOTED}"
+            ),
+            # pydantic: DB_PASSWORD: str = Field("x") / Field(default="x")
+            re.compile(
+                rf"(?i){_KEY}\s*(?::\s*[\w\[\], .|]+)?\s*=\s*Field\(\s*(?:default\s*=\s*)?{_QUOTED}"
+            ),
         ),
         ("v",),
         _assign_ok,
     ),
     Rule(
         "secret-assignment",
-        re.compile(
-            rf"(?i){_KEY}['\"]?\s*(?:(?::\s*[\w\[\], .|]+)?\s*:?=|:|=>)\s*"
-            r"(?P<q>['\"])(?P<v>(?:(?!(?P=q))[^\n])*)(?P=q)"
+        (
+            # KEY = "v", KEY: type = "v", KEY := "v", key => "v". Only here are the opening
+            # brackets allowed: in a mapping (`"api-key": ("x.py", ...)`) a `(` starts a
+            # tuple of unrelated values, not a parenthesised literal.
+            re.compile(rf"(?i){_KEY}['\"]?\s*(?:(?::\s*[\w\[\], .|]+)?\s*:?=|=>)\s*{_OPEN}{_QUOTED}"),
+            # "key": "v" in JSON, YAML and dict literals.
+            re.compile(rf"(?i){_KEY}['\"]?\s*:\s*{_QUOTED}"),
         ),
         ("v",),
         _assign_ok,
     ),
     Rule(
         "secret-assignment-bare",
-        re.compile(
-            # KEY=value at the start of a line (env file, yaml), as a compose list item
-            # (`- KEY=value`), after `export`, as a Dockerfile `ENV KEY=value`, or as a
-            # docker `-e KEY=value` flag.
-            rf"(?im)(?:^[ \t]*(?:-[ \t]+|export[ \t]+|ENV[ \t]+)?|[ \t](?:-e|--env)[ \t]+)"
-            rf"{_KEY}[ \t]*[=:][ \t]*(?P<v>[^\s#\"'][^\s#]*)"
+        (
+            re.compile(
+                # KEY=value at the start of a line (env file, yaml), as a compose list item
+                # (`- KEY=value`, quoted or not), after `export`, as a Dockerfile
+                # `ENV KEY=value`, as a docker `-e KEY=value` flag, or as an npmrc
+                # `//registry.example.org/:_authToken=value`.
+                rf"(?im)(?:^[ \t]*(?:-[ \t]+|export[ \t]+|ENV[ \t]+)?|[ \t](?:-e|--env)[ \t]+|^[^\s=]*/:)"
+                rf"(?P<q2>['\"])?_?{_KEY}[ \t]*[=:][ \t]*"
+                # `$(cmd)` and `${{ expr }}` hold spaces, so they are read as one value and
+                # then suppressed as dynamic; anything else runs to the first space or `#`.
+                rf"(?P<v>\$\([^)\n]*\)|\$\{{\{{[^}}\n]*\}}\}}|[^\s#\"'][^\s#]*?)"
+                rf"(?(q2)(?P=q2)|)(?=[\s#]|$)"
+            ),
         ),
         ("v",),
         _assign_ok,
@@ -417,30 +532,34 @@ def scan_text(path: str, text: str, *, use_densify: bool = True, suppress: bool 
     scrubbed or templated line would look like to the rules.
     """
     line_starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
-    views: list[tuple[str, Dense | None]] = [(text, None)]
+    views: list[tuple[str, Dense | None, bool]] = [(text, None, False)]  # (text, offset map, strict)
     dense = densify(text) if use_densify else None
     if dense is not None:
-        views.append((dense.text, dense))
-    for base_text, base_view in list(views):  # and the same views with \xNN / \uNNNN decoded
+        views.append((dense.text, dense, False))
+    comma = densify(text, _JOINER_COMMA) if use_densify else None
+    if comma is not None and (dense is None or comma.text != dense.text):
+        views.append((comma.text, comma, True))
+    for base_text, base_view, strict in list(views):  # and the same views with \xNN / \uNNNN decoded
         back: Callable[[int], int] = base_view.origin if base_view is not None else _identity
         decoded = decode_escapes(base_text, back)
         if decoded is not None:
-            views.append((decoded.text, decoded))
+            views.append((decoded.text, decoded, strict))
     findings: list[Finding] = []
     seen: set[tuple[str, int]] = set()
-    for view_text, dview in views:
+    for view_text, dview, strict in views:
         for rule in RULES:
             if rule.files is not None and not rule.files(path):
                 continue
-            for m in rule.pattern.finditer(view_text):
-                if (suppress or rule.id == "basic-auth-header") and not rule.check(m):
-                    continue
-                offset = dview.origin(m.start()) if dview else m.start()
-                line = bisect.bisect_right(line_starts, offset)
-                if (rule.id, line) in seen:
-                    continue
-                seen.add((rule.id, line))
-                findings.append(Finding(path, line, rule.id, _excerpt(view_text, m, rule), dview is not None))
+            for pattern in rule.patterns:
+                for m in pattern.finditer(view_text):
+                    if (suppress or rule.id == "basic-auth-header") and not rule.check(m, strict):
+                        continue
+                    offset = dview.origin(m.start()) if dview else m.start()
+                    line = bisect.bisect_right(line_starts, offset)
+                    if (rule.id, line) in seen:
+                        continue
+                    seen.add((rule.id, line))
+                    findings.append(Finding(path, line, rule.id, _excerpt(view_text, m, rule), dview is not None))
     # PGPASSWORD=... is also a KEY=value line: keep the specific rule, drop the generic duplicate.
     specific = {f.line for f in findings if f.rule != "secret-assignment-bare"}
     findings = [f for f in findings if f.rule != "secret-assignment-bare" or f.line not in specific]
@@ -550,17 +669,37 @@ def commit_blobs(root: Path, sha: str) -> Iterable[Blob]:
             yield name.decode(), text
 
 
+def _file_blob(root: Path, p: Path) -> Blob | None:
+    try:
+        rel = p.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        rel = p.as_posix()
+    text = _decode(p.read_bytes())
+    return None if text is None else (rel, text)
+
+
 def path_blobs(root: Path, paths: Sequence[str]) -> Iterable[Blob]:
+    """Explicit files, and every file under an explicit directory.
+
+    A directory used to yield nothing at all, so `--paths app tests` printed `0 finding(s)`
+    and exited 0 while scanning not one byte. A path that is neither file nor directory is a
+    typo, and a typo that exits 0 is worse than useless, so it is a usage error (exit 2).
+    """
     for raw in paths:
         p = Path(raw)
-        try:
-            rel = p.resolve().relative_to(root.resolve()).as_posix()
-        except ValueError:
-            rel = p.as_posix()
-        if p.is_file():
-            text = _decode(p.read_bytes())
-            if text is not None:
-                yield rel, text
+        if p.is_dir():
+            for sub in sorted(p.rglob("*")):
+                if ".git" in sub.parts or not sub.is_file():
+                    continue
+                blob = _file_blob(root, sub)
+                if blob is not None:
+                    yield blob
+        elif p.is_file():
+            blob = _file_blob(root, p)
+            if blob is not None:
+                yield blob
+        else:
+            raise GitError(f"no such file or directory: {raw}")
 
 
 # --------------------------------------------------------------------------- driver

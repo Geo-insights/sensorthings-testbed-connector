@@ -70,6 +70,27 @@ in one local clone: with default settings the scanner exited 1 with a redacted
 `url-credentials` finding on the split DSN, and `--raw-only` on the same commit found nothing.
 Those objects go at the next `git gc`, so no test depends on them.
 
+### Known gaps in the secret scan
+
+The scanner is a tripwire for the common shapes, not a proof of absence. These are known
+misses, left open deliberately; a credential in one of these forms is not reported:
+
+- **Character escapes other than `\xNN` and `\uNNNN`** — an octal `\100` or a `chr(64)`
+  call standing in for the `@` of a DSN.
+- **ODBC / ADO keyword connection strings** — `Server=...;UID=...;PWD=...` is matched only
+  where the file already counts as config, not inside source.
+- **URL schemes outside the known list** — `ldap://`, `ssh://`, `sftp://`, `ws://` and
+  `clickhouse://` credentials are not matched as URL credentials.
+- **YAML block scalars** — `password: |` with the value on the following line.
+- **Backslash-escaped quotes inside `.ipynb` source arrays** — notebook JSON escapes the
+  quotes, so the value does not read as a string literal.
+- **Secrets in a URL query string** — `?api_key=...` rather than `user:pass@host`.
+- **A new value in an already-triaged file** — `.secretscanignore` entries are (path, rule)
+  granular, so once a file is listed for a rule, a *real* credential added to that file under
+  the same rule stays suppressed. Keep entries on files whose values were all checked, and
+  re-check the file when it changes.
+
+
 After startup, open:
 
 - <http://127.0.0.1:8010/health>
