@@ -14,8 +14,6 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from conftest import Target, error_body
 
-from mcp_server.validation import CATEGORIES
-
 pytestmark = [pytest.mark.asyncio, pytest.mark.inprocess_only]
 
 NASTY = [
@@ -66,7 +64,11 @@ async def test_category_must_be_one_of_the_categories(fakes: Target, value: str)
     assert "permeable_surfaces" in body["valid_values"]
 
 
-@pytest.mark.parametrize("value", CATEGORIES)
+# Written out, not taken from mcp_server.validation.CATEGORIES: a category dropped there must fail here.
+CATALOGUE_CATEGORIES = ["water_retention", "heat_mitigation", "surface_water", "biodiversity", "permeable_surfaces"]
+
+
+@pytest.mark.parametrize("value", CATALOGUE_CATEGORIES)
 async def test_every_category_is_accepted_and_forwarded(fakes: Target, value: str) -> None:
     """fails_when: a category the catalogue uses is refused or not passed on as one eq. filter
     (fix 15: permeable_surfaces, three measures after platform migration 088)."""
