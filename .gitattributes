@@ -7,3 +7,5 @@ deploy/frost/frost-restore-test text eol=lf
 deploy/frost/frost-offsite      text eol=lf
 deploy/server_health.py         text eol=lf
 docs/designs/lasting-sensor-storage/*.sql text eol=lf
+# The hook runs under sh, so CRLF would break it on Windows checkouts.
+.githooks/* text eol=lf
