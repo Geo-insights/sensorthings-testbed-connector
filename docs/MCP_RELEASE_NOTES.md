@@ -12,6 +12,23 @@ under "After the #52 review", which change the login model of Phase 1.
 | `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
 | `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
 
+## 1.6.1: category permeable_surfaces (17 Dec 2026)
+
+Fix 15 of the Provincie Zuid-Holland walkthrough, owner decisions of 17 Dec 2026. Platform
+migration 088 moves grass pavers (`grass-paver-grid`), permeable parking (`permeable-parking`)
+and permeable paving (`permeable-pavement`) from surface_water to permeable_surfaces, and the
+facade garden (`depaved-garden`) to biodiversity.
+
+- **`search_bgi_measures`**: `category` accepts `permeable_surfaces` (tools/list enum and
+  input check). Without it no client could filter on those three measures. Before 088 runs
+  the filter finds nothing; the other categories are unchanged.
+- Nothing else in the server names categories: the ranking works on goal scores, and the
+  surface each measure needs (`MEASURE_SURFACE`) is by slug.
+- 088 also renames `stormwater-planter`'s Dutch name to "Infiltrerende plantenbak". The
+  keyword search matches name, name_nl and description, not `aliases`, so "regenwaterbak"
+  no longer finds it by name.
+- `tests/mcp_eval/catalog_snapshot.json` stays the 11 Dec production copy.
+
 ## 1.6.0: the order follows the place, policy rules say what they are about (12 Dec 2026)
 
 Owner decisions of 12 Dec 2026: the ranking should differ per place, and a condition of a whole

@@ -61,6 +61,21 @@ async def test_category_must_be_one_of_the_categories(fakes: Target, value: str)
     body = error_body(result)
     assert body["error"] == "invalid_category"
     assert "water_retention" in body["valid_values"]
+    assert "permeable_surfaces" in body["valid_values"]
+
+
+# Written out, not taken from mcp_server.validation.CATEGORIES: a category dropped there must fail here.
+CATALOGUE_CATEGORIES = ["water_retention", "heat_mitigation", "surface_water", "biodiversity", "permeable_surfaces"]
+
+
+@pytest.mark.parametrize("value", CATALOGUE_CATEGORIES)
+async def test_every_category_is_accepted_and_forwarded(fakes: Target, value: str) -> None:
+    """fails_when: a category the catalogue uses is refused or not passed on as one eq. filter
+    (fix 15: permeable_surfaces, three measures after platform migration 088)."""
+    result = await _call(fakes, "search_bgi_measures", {"category": value})
+    assert not result.is_error
+    sent = [p["category"] for p in _supabase_params(fakes) if "category" in p]
+    assert sent == [[f"eq.{value}"]]
 
 
 @pytest.mark.parametrize("value", [*NASTY, "Balanced,Cost-efficient"])
