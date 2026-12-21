@@ -20,7 +20,7 @@ Same as main Geo Insights project:
 - `app/services/polling_source.py` — Abstract base class (PollingSource ABC)
 - `app/sta/models.py` — Pydantic models for OGC SensorThings entities (Sensor, Thing, Datastream, Observation, etc.)
 - `app/sta/canonical.py` — Canonical datastream enum (36 members) + unit/CF metadata + resolve()
-- `app/frost/` — Per-target FROST stack: HTTP client, entity cache, entity manager, v2 adapter, circuit breaker
+- `app/frost/` — Per-target FROST stack: HTTP client, entity cache, entity manager, circuit breaker, OData field names (`odata_fields.py`), nextLink URL rewriting (`url_rewriter.py`)
 - `app/sources/` — Source-specific parsers, normalizers, and entity builders
 - `data/` — Persistent entity caches (`registered_entities.json`, `entities_{target}.json`)
 - `scripts/` — Utility scripts (catchup, discovery, demo reset)
@@ -53,7 +53,7 @@ All REST polling sources extend `RestPollingSource` and are disabled by default 
 
 ## Key constraints
 - **Multi-target FROST fan-out** — each target server gets its own TargetStack (HTTP client + cache + entity manager)
-- **FROST v1.1 + v2.0** — v2 adapter rewrites payloads at the HTTP boundary; v1.1 servers require integer `@iot.id`
+- **FROST v1.1 + v2.0** — v2.0 payload shaping lives in the `*V2` subclasses in `app/sta/models.py` (there is no v2 adapter; `app/frost/v2_adapter.py` was deleted by 9c9f51b), with annotation names dispatched from `app/frost/odata_fields.py`; v1.1 servers require integer `@iot.id`
 - **Dual datastream source (D9)** — `SENSORTHINGS_DATASTREAM_IDS_JSON` env var and `data/registered_entities.json` can both provide mappings; precedence is env var first, then cache
 - **Entity caches are persistent** — stored on Render's persistent disk; losing them means re-registering all entities
 - **Kafka consumer is single-threaded** — runs in a background thread, decoupled from FROST push via queue
