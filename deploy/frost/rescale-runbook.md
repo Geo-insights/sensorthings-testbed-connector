@@ -190,7 +190,7 @@ Chosen on 2026-12-16 and in the calendar:
 
 | When (UTC) | What | Runbook |
 |---|---|---|
-| **Mon 2026-12-21, 10:00** | Compose + boot changes, two days of soak | §2.6, §2.7 |
+| **Mon 2026-12-21, 10:00** | Compose + boot changes, two days of soak — **done 18:02–18:04Z**, ~1.6 days of soak | §2.6, §2.7 |
 | **Tue 2026-12-22, 15:00** | Pre-checks | §2.1–2.5 |
 | **Wed 2026-12-23, 09:00–11:00** | **The window** | §3, §4 |
 
@@ -370,19 +370,55 @@ default 64 MB `/dev/shm` and already logged
 `could not resize shared memory segment … No space left on device` on 2026-12-16 00:28Z.
 
 Then validate, apply, and **prove it took** — `docker compose config -q` alone is not a check,
-because an unreferenced anchor passes it with exit 0:
+because an unreferenced anchor passes it with exit 0.
+
+**This recreate restarts `frost-db` too, under the *old* stop budget.** Compose stops the
+existing container with the timeout it was created with — Docker's 10 s default — so a plain
+`up -d` can SIGKILL Postgres mid-shutdown and leave crash recovery for the next start. Run a
+`CHECKPOINT` first so the shutdown checkpoint is short, and pass `--timeout 600` so the stop
+that happens *now* gets the budget the new container will have. `--no-build` makes the `mcp`
+service fail rather than rebuild if its image were ever missing (§3.8).
+
+Parse the resolved config **on the server**: `config --format json` contains the interpolated
+`FROST_DB_PASSWORD`, so don't pipe it back to the laptop.
 
 ```bash
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose config -q && echo COMPOSE_OK'
-ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose up -d'
-ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose config --format json' \
-  | python3 -c 'import json,sys; s=json.load(sys.stdin)["services"]; print({k: v.get("logging",{}).get("options") for k,v in s.items()})'
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
+  'cd /opt/frost && docker compose config --format json | python3 -c "import json,sys; s=json.load(sys.stdin)[\"services\"]; [print(k, v.get(\"logging\"), v.get(\"stop_grace_period\")) for k,v in sorted(s.items())]"'
+# Want: no "Building" or "Pulling" lines, all four "Recreate"
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose up -d --no-build --timeout 600 --dry-run'
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
+  'cd /opt/frost && docker exec frost-frost-db-1 psql -X -U sensorthings -d sensorthings -c CHECKPOINT \
+   && docker compose up -d --no-build --timeout 600'
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
   'docker inspect -f "{{.Name}} {{.HostConfig.LogConfig.Config}} {{.Config.StopTimeout}}" $(docker ps -q)'
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
+  'docker logs frost-frost-db-1 2>&1 | grep -E "shut down at|interrupted|ready to accept"'
 ```
 
-Want all four containers reporting `map[max-file:3 max-size:10m]`, and `frost-db` reporting a
-600-second stop timeout. `python3` is on the server; `jq` is not.
+Want all four containers reporting `map[max-file:3 max-size:10m]`, `frost-db` reporting a
+600-second stop timeout, and Postgres saying `database system was shut down at` (clean) — not
+`was interrupted` (crash recovery). `python3` is on the server; `jq` is not.
+
+A recreate deletes each container's json log. Copy them first if you want them
+(`docker inspect -f '{{.LogPath}}' <name>`).
+
+**Done 2026-12-21, 18:02–18:03Z.** Backup `/opt/frost/docker-compose.yml.bak-20261221-logging`;
+old json logs kept in `/root/compose-recreate-20261221/`. `shm_size` was **not** added.
+
+| Step | Measured |
+|---|---|
+| `docker compose up -d --no-build --timeout 600`, end to end | **40 s** |
+| Postgres shutdown after `CHECKPOINT` | 1 s, clean (`was shut down at`, no recovery) |
+| `frost-db` healthy after start | ~5 s — warm OS page cache, host not rebooted |
+| `frost-server` healthy | 22 s (Tomcat 12.6 s), Liquibase `Run: 0`, lock released |
+| Image IDs before → after | unchanged on all four; nothing built or pulled |
+| `docker inspect` | all four `map[max-file:3 max-size:10m]`; `frost-db` `StopTimeout=600` |
+| Connector | DLQ 0 bytes, no `circuit_open`, 0 FROST errors; 84 POSTs since, all `201` |
+
+The `frost-db` figure is a *warm* restart. The cold start on 53 GB after the rescale is still
+unmeasured (D3).
 
 **2.7 — Prepare the boot, the day before.** Two one-line changes decide whether the first boot
 after the rescale is survivable.
@@ -392,15 +428,41 @@ verifying (§1):
 
 ```bash
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
-  'systemctl disable --now apt-daily.timer apt-daily-upgrade.timer; systemctl list-timers "apt-daily*" --all --no-pager'
+  'systemctl mask --now apt-daily.timer apt-daily-upgrade.timer \
+   && systemctl reset-failed apt-daily.timer apt-daily-upgrade.timer; \
+   systemctl is-enabled apt-daily.timer apt-daily-upgrade.timer; systemctl list-timers "apt-daily*" --all --no-pager'
 ```
+
+**Mask, not disable.** A disabled timer can still be started by anything that asks for it; a
+masked one cannot be started at all. Two side effects, both expected: masking a *running* timer
+with `--now` leaves it `failed` ("Unit to trigger vanished"), which `reset-failed` clears; and
+`systemctl is-system-running` was already `degraded` before this, from an unrelated
+`cloud-init-hotplugd.service` failure. `server-health` does not read failed units. Want both
+timers `masked` and `inactive`.
 
 *Make the GRUB menu reachable.* §3.6 offers the old `-30` kernel as your fallback if `-48`
 misbehaves — but `/etc/default/grub` has `GRUB_DEFAULT=0`, `GRUB_TIMEOUT=0` and
 `GRUB_TIMEOUT_STYLE=hidden`, so no menu is ever drawn and that fallback does not exist. Set
-`GRUB_TIMEOUT=10` and `GRUB_TIMEOUT_STYLE=menu`, run `update-grub`.
+`GRUB_TIMEOUT=10` and `GRUB_TIMEOUT_STYLE=menu`, run `update-grub`. `/etc/default/grub.d/` is
+empty on this host, so nothing there overrides the two lines.
+
+```bash
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'set -e
+cp -p /etc/default/grub /etc/default/grub.bak-$(date -u +%Y%m%d)-menu
+sed -i -e "s/^GRUB_TIMEOUT_STYLE=hidden$/GRUB_TIMEOUT_STYLE=menu/" -e "s/^GRUB_TIMEOUT=0$/GRUB_TIMEOUT=10/" /etc/default/grub
+update-grub
+grep -nE "set timeout|timeout_style|with Linux 7" /boot/grub/grub.cfg'
+```
+
+Want `timeout_style=menu` and `timeout=10` in the non-recordfail branch of `grub.cfg`, and both
+the `-48` and `-30` entries under *Advanced options*.
 
 Both are reverted in §8. Neither restarts a container.
+
+**Done 2026-12-21, 18:04Z.** Backup `/etc/default/grub.bak-20261221-menu`; `grub.cfg` checked
+as above; both timers `masked` / `inactive` after `reset-failed`. The last `apt-daily-upgrade`
+run was 2026-12-21 06:53Z and installed nothing that restarted Docker (all containers were up
+3–8 days at 18:00Z).
 
 ---
 
@@ -938,9 +1000,25 @@ and in `frost-frost-db-1:/tmp`.
 
 ## 8. Afterwards
 
-- **Put §2.7 back:** `systemctl enable --now apt-daily.timer apt-daily-upgrade.timer`, and
-  restore `GRUB_TIMEOUT=0` / `GRUB_TIMEOUT_STYLE=hidden` followed by `update-grub`. Both are
-  easy to forget, and neither announces itself afterwards.
+- **Put §2.7 back.** The timers are *masked*, so unmask first — `enable` on a masked unit
+  fails:
+
+  ```bash
+  ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
+    'systemctl unmask apt-daily.timer apt-daily-upgrade.timer \
+     && systemctl enable --now apt-daily.timer apt-daily-upgrade.timer \
+     && systemctl list-timers "apt-daily*" --all --no-pager'
+  ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
+    'cp /etc/default/grub.bak-20261221-menu /etc/default/grub && update-grub \
+     && grep -nE "^GRUB_TIMEOUT" /etc/default/grub'
+  ```
+
+  Want both timers with a `NEXT` time again, and `GRUB_TIMEOUT=0` /
+  `GRUB_TIMEOUT_STYLE=hidden`. Restore the GRUB backup only if nothing else changed
+  `/etc/default/grub` since 12-21 — `diff` it first. Both reverts are easy to forget, and
+  neither announces itself afterwards. Expect `apt-daily-upgrade` to catch up soon after,
+  with `docker-ce` in its queue: do the revert at a moment when a dockerd restart is fine.
+- §2.6 stays: the log caps and `stop_grace_period` are permanent, not window-only.
 - Raise `MIN_FREE_GB` in `server-health` for server 2 — 6 GB was sized for a 75 GB disk.
 - Re-enable the Healthchecks.io check if you paused it, and the platform alert loop if you did.
 - Record the new type, the date and the measured timings in
