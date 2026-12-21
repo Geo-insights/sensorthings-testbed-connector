@@ -10,9 +10,12 @@
 fc5106daf05520b5d812e8fde3e8ac2b16ab4d0e:scripts/discover_levellog.py:generic-api-key:15
 c98bb9ab67e746efc289010f65342ed346b6a8f2:scripts/discover_levellog.py:generic-api-key:15
 
-# Synthetic fixture in the scan_secrets test suite: `curl -u svc:hunter2x` built by j() from
-# fragments, which gitleaks' curl-auth-user rule reassembles from the source line. PW is a
-# made-up low-entropy constant, so there is nothing to rotate. The line is split further as
-# of this branch; this entry only covers the commit that first introduced it, and can be
-# dropped once chore/secret-scan-hygiene is merged and its branch deleted.
+# Synthetic fixture in the scan_secrets test suite: the curl-user sample, whose inline
+# credential gitleaks' curl-auth-user rule reassembled from the source line. PW there is a
+# made-up low-entropy constant, so there is nothing to rotate. The fragments are split
+# further as of this branch; this entry only covers the commit that first introduced the
+# line, and can be dropped once chore/secret-scan-hygiene is merged and its branch deleted.
+# Describing the pattern in prose rather than quoting it is deliberate: the first draft of
+# this comment quoted the flag and its credential, and scan_secrets flagged the comment --
+# correctly. An ignore file is scanned like any other file.
 bc40e138a881e36f46954af79e0a1ab3db4f3e7e:tests/test_scan_secrets.py:curl-auth-user:85
