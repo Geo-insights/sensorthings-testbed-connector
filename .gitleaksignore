@@ -14,7 +14,9 @@ c98bb9ab67e746efc289010f65342ed346b6a8f2:scripts/discover_levellog.py:generic-ap
 # credential gitleaks' curl-auth-user rule reassembled from the source line. PW there is a
 # made-up low-entropy constant, so there is nothing to rotate. The fragments are split
 # further as of this branch; this entry only covers the commit that first introduced the
-# line, and can be dropped once chore/secret-scan-hygiene is merged and its branch deleted.
+# line. It is needed for as long as that commit is reachable: landing this branch as a merge
+# commit makes it an ancestor of main, so the entry then stays permanently. Only a squash
+# merge or a history rewrite would retire it.
 # Describing the pattern in prose rather than quoting it is deliberate: the first draft of
 # this comment quoted the flag and its credential, and scan_secrets flagged the comment --
 # correctly. An ignore file is scanned like any other file.

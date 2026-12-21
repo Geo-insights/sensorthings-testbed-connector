@@ -1,4 +1,11 @@
-mcp>=2.3.0,<3.0
+# Pinned exactly, not a range: mcp 2.4.0 stopped emitting the Pydantic `title` keys that
+# tests/snapshots/mcp_tools_list.json asserts, so an open range silently changes the schema
+# this server advertises to its clients -- with no commit to review. CI caught it only because
+# the snapshot test exists; the Docker gate did not, because its cached venv kept 2.3.0.
+# To upgrade, bump this pin and regenerate the snapshot in the SAME commit:
+#   MCP_UPDATE_SNAPSHOTS=1 python -m pytest tests/mcp_contract
+# Run that in the Docker gate, never on local Python 3.14 (it dedents every description).
+mcp==2.3.0
 httpx>=0.27,<1.0
 pydantic>=2.8,<3.0
 python-dotenv>=1.0,<2.0
