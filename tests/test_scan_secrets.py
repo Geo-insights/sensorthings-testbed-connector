@@ -135,7 +135,13 @@ BASIC = base64.b64encode(f"svc:{PW}".encode()).decode()
 
 RULE_SAMPLES: dict[str, tuple[str, str]] = {
     "url-credentials": ("x.py", j("u = 'mysql://svc:", PW, "@db.internal/app'")),
-    "curl-user": ("x.sh", j("curl -u svc:", PW, " https://x.internal/api")),
+    # The flag itself is split, not just the value: gitleaks' curl-auth-user rule reads this
+    # file's source in CI and reassembles the curl user flag with its inline credential, even
+    # though j() only builds the string at run time. GAP is required, not decorative -- with
+    # two adjacent literals instead, our own densification rejoins them and the file trips its
+    # own scanner (test_this_file_does_not_trip_the_scanner). Describe the pattern in prose
+    # here rather than spelling it out: a literal example in a comment is a finding too.
+    "curl-user": ("x.sh", j("curl -", GAP, "u svc:", PW, " https://x.internal/api")),
     "pgpassword": ("x.sh", j("PGPASS", GAP, "WORD=", PW, " psql -h db")),
     "mysql-pwd": ("x.sh", j("MYSQL_", GAP, "PWD=", PW, " mysql -h db")),
     "sshpass": ("x.sh", j("sshpass -p ", PW, " ssh svc@host")),
