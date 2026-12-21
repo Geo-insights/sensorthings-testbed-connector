@@ -41,7 +41,10 @@ GOALS = ("flood", "heat", "drought", "biodiversity", "social", "economic")
 #   SELECT DISTINCT category FROM bgi_catalog.bgi_measures WHERE status = 'active';
 #   SELECT name FROM bgi_catalog.policy_profiles;
 # before release (MCP release checklist, open items for Mathis).
-CATEGORIES = ("water_retention", "heat_mitigation", "surface_water", "biodiversity")
+# permeable_surfaces (fix 15, owner 2026-12-17): platform migration 088 moves grass pavers,
+# permeable parking and permeable paving out of surface_water. Accepted before 088 runs too:
+# until then the filter simply finds nothing.
+CATEGORIES = ("water_retention", "heat_mitigation", "surface_water", "biodiversity", "permeable_surfaces")
 POLICY_PROFILES = ("Balanced", "Flood-focused", "Heat-focused", "Drought-focused",
                    "Biodiversity-first", "Cost-efficient")
 

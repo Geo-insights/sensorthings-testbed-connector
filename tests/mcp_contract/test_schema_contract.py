@@ -73,6 +73,12 @@ async def test_closed_sets_are_enums(mcp_target: Target) -> None:
         assert schemas[tool]["properties"][prop].get("enum"), f"{tool}.{prop}"
 
 
+async def test_category_enum_offers_every_catalogue_category(mcp_target: Target) -> None:
+    """fails_when: a client cannot pick a category the catalogue uses (fix 15: permeable_surfaces)."""
+    enum = (await _schemas(mcp_target))["search_bgi_measures"]["properties"]["category"]["enum"]
+    assert {"water_retention", "heat_mitigation", "surface_water", "biodiversity", "permeable_surfaces"} <= set(enum)
+
+
 # -- Examples work -------------------------------------------------------------------
 
 

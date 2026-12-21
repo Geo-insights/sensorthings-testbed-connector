@@ -133,8 +133,9 @@ class OAuth2ClientCredentials:
             resp.raise_for_status()
             data = resp.json()
 
-        self._token = data["access_token"]
+        token: str = data["access_token"]
+        self._token = token
         expires_in = int(data.get("expires_in", 1800))
         self._expires_at = time.monotonic() + expires_in - 60  # refresh 60s early
         logger.info("OAuth2 token refreshed (expires_in=%ds)", expires_in)
-        return self._token
+        return token
