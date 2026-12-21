@@ -50,6 +50,47 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8010
 ```
 
+Enable the secret-scan pre-commit hook once per clone (stdlib Python only, takes under a second):
+
+```bash
+git config core.hooksPath .githooks
+```
+
+It runs `python scripts/scan_secrets.py --staged` and blocks a commit that adds a credential,
+including one split over two adjacent string literals, over a comment between them, or behind
+a `\x40` escape. CI runs `--tree`. Triaged non-secrets go in `.secretscanignore` with a reason.
+Any exit status other than 0 blocks the commit, so a broken interpreter cannot wave a
+credential through; only the complete absence of a Python interpreter skips the scan.
+
+Running `--commit <sha>` over the *published* history proves nothing about the leak this
+scanner was written for: `git filter-repo` rewrote 120 commits on 2026-11-14 and replaced that
+password with the literal `***REMOVED***`, which the scanner deliberately suppresses. Detection
+was proved instead against the pre-rewrite blob, which survived only as an unreachable object
+in one local clone: with default settings the scanner exited 1 with a redacted
+`url-credentials` finding on the split DSN, and `--raw-only` on the same commit found nothing.
+Those objects go at the next `git gc`, so no test depends on them.
+
+### Known gaps in the secret scan
+
+The scanner is a tripwire for the common shapes, not a proof of absence. These are known
+misses, left open deliberately; a credential in one of these forms is not reported:
+
+- **Character escapes other than `\xNN` and `\uNNNN`** — an octal `\100` or a `chr(64)`
+  call standing in for the `@` of a DSN.
+- **ODBC / ADO keyword connection strings** — `Server=...;UID=...;PWD=...` is matched only
+  where the file already counts as config, not inside source.
+- **URL schemes outside the known list** — `ldap://`, `ssh://`, `sftp://`, `ws://` and
+  `clickhouse://` credentials are not matched as URL credentials.
+- **YAML block scalars** — `password: |` with the value on the following line.
+- **Backslash-escaped quotes inside `.ipynb` source arrays** — notebook JSON escapes the
+  quotes, so the value does not read as a string literal.
+- **Secrets in a URL query string** — `?api_key=...` rather than `user:pass@host`.
+- **A new value in an already-triaged file** — `.secretscanignore` entries are (path, rule)
+  granular, so once a file is listed for a rule, a *real* credential added to that file under
+  the same rule stays suppressed. Keep entries on files whose values were all checked, and
+  re-check the file when it changes.
+
+
 After startup, open:
 
 - <http://127.0.0.1:8010/health>

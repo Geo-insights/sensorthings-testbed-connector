@@ -1,0 +1,51 @@
+#!/bin/sh
+# Block commits that add credentials. Enable once per clone:
+#   git config core.hooksPath .githooks
+# POSIX sh; works in Git Bash on Windows and on Linux.
+
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
+
+py=""
+for cand in python3 python py; do
+    if command -v "$cand" >/dev/null 2>&1; then
+        py=$cand
+        break
+    fi
+done
+if [ -z "$py" ]; then
+    echo "pre-commit: no python interpreter on PATH, secret scan skipped" >&2
+    exit 0
+fi
+
+"$py" scripts/scan_secrets.py --staged --quiet
+status=$?
+
+if [ "$status" -eq 0 ]; then
+    exit 0
+fi
+
+# Anything other than 0 fails the commit. Exit 1 is a finding; any other code means the
+# scan did not run (a usage or git error, a Microsoft Store python stub exiting 9009, an
+# interpreter that is on PATH but unusable). Failing open there is how an unscanned
+# credential lands, so the commit is blocked either way and the bypass is spelled out.
+if [ "$status" -eq 1 ]; then
+    cat >&2 <<'MSG'
+
+pre-commit: possible credential in the staged changes (listed above, values redacted).
+  Inspect:  python scripts/scan_secrets.py --staged
+  Fix:      read it from the environment instead, and rotate it if it was ever real.
+  Not a secret (test fixture, doc example)? Add a reasoned line to .secretscanignore.
+  Bypass deliberately, once:  git commit --no-verify
+MSG
+else
+    cat >&2 <<MSG
+
+pre-commit: the secret scan did not run (interpreter '$py' exited $status); commit blocked.
+  Diagnose: $py scripts/scan_secrets.py --staged
+  On Windows a 'python' that is the Microsoft Store stub does this; install a real
+  Python, or point the hook at one by putting it first on PATH.
+  Bypass deliberately, once:  git commit --no-verify
+MSG
+fi
+exit 1

@@ -7,11 +7,14 @@ coverage.xml
 htmlcov/
 data/*.json
 data/*.jsonl
+# Local backups of the above (data/failed_observations.jsonl.bak): runtime state, never source.
+data/*.bak
 data/validation/
 # Created by every test run and local start: app/main.py makes data/sensor_images/
 # at import, app/logging_config.py writes logs/connector.log.
 data/sensor_images/
 logs/
-deserializing-consumer-example/projectsecrets.py
+# Kafka credentials; a glob so a renamed copy or editor backup (projectsecrets.py.bak) stays unstageable.
+deserializing-consumer-example/projectsecrets*
 .claude/
 TASK_LEDGER.md

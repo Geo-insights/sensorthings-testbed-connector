@@ -70,6 +70,9 @@ jobs:
           curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
             | tar -xz gitleaks
           ./gitleaks git --redact --verbose --exit-code 1 .
+      - name: scan_secrets (tree)
+        # Stdlib only. Joins split string literals first, which gitleaks' line regexes cannot see.
+        run: python3 scripts/scan_secrets.py --tree
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
