@@ -194,6 +194,15 @@ class PolicyRequirement(BaseModel):
             "gives no end date. Do not present an unknown subsidy as open: check the source"
         ),
     )
+    validity_warning: str | None = Field(
+        default=None,
+        description=(
+            "Set on a rule with validity unknown when another rule of the same document has expired (e.g. "
+            "the scheme's subsidy ceiling for 2021/2022): the rule is possibly expired, with the reason. "
+            "validity stays unknown, because the rule has no end date of its own. Mention it whenever you "
+            "show the rule, and do not present it as open"
+        ),
+    )
     issuer_level: IssuerLevel = Field(
         default="unknown",
         description=(

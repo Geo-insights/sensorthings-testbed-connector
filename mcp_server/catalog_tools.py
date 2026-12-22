@@ -52,7 +52,7 @@ from mcp_server.catalog_schemas import (
     UnitPrice,
 )
 from mcp_server.performance import performance_params, range_text
-from mcp_server.supabase_client import SupabaseReadClient
+from mcp_server.supabase_client import SupabaseCircuitOpen, SupabaseReadClient
 from mcp_server.validation import (
     CATEGORIES,
     GOALS,
@@ -424,6 +424,58 @@ def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid",
     return "valid" if end >= today else "expired"
 
 
+def _document_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    """One published document: the title, date and URL that also group a rule's rows."""
+    return row.get("document_title"), row.get("document_date"), row.get("source_url")
+
+
+# Columns of the expired-rules read: only what the warning names.
+_EXPIRED_SELECT = "requirement_text,document_title,document_date,source_url,valid_until"
+_WARNING_QUOTE_CHARS = 120
+
+
+async def _expired_by_document(
+    client: SupabaseReadClient, gemeente_code: str, today: datetime.date,
+) -> dict[tuple[Any, ...], list[Mapping[str, Any]]]:
+    """Every expired rule of the municipality, per document, whatever measure or issuer it has.
+
+    A read of its own: the main read may be narrowed to one measure (!inner), one issuer or the
+    row cap, and the expired rule of a document (a 2021/2022 subsidy ceiling) is often linked to
+    no measure or another one. Empty when the read fails, e.g. before mcp_04 adds valid_until:
+    the answer is then what it was without warnings.
+    """
+    try:
+        rows = await client.get("measure_policy_context", params={
+            "select": _EXPIRED_SELECT,
+            "gemeente_code": f"eq.{gemeente_code}",
+            "valid_until": f"lt.{today.isoformat()}",
+            "order": "valid_until.desc",
+            "limit": str(_POLICY_ROW_CAP),
+        })
+    except (httpx.HTTPError, SupabaseCircuitOpen) as exc:
+        logger.warning("get_policy_requirements: expired-rules read failed for %s: %s",
+                       gemeente_code, type(exc).__name__)
+        return {}
+    by_document: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
+    for r in rows or []:
+        # The filter is re-checked here: a rule counts only if it has really expired.
+        if _validity(r.get("valid_until"), today) == "expired":
+            by_document.setdefault(_document_key(r), []).append(r)
+    return by_document
+
+
+def _possibly_expired_warning(expired: list[Mapping[str, Any]]) -> str:
+    """Why a rule without an end date is possibly expired: the latest-ending expired rule of its document."""
+    last = max(expired, key=lambda r: str(r.get("valid_until") or ""))
+    text = " ".join(str(last.get("requirement_text") or "").split())
+    if len(text) > _WARNING_QUOTE_CHARS:
+        text = text[:_WARNING_QUOTE_CHARS - 1].rstrip() + "…"
+    others = f" (and {len(expired) - 1} other expired rule(s))" if len(expired) > 1 else ""
+    return (f"Possibly expired: another rule of the same document expired on {str(last['valid_until'])[:10]}: "
+            f"\"{text}\"{others}. This rule has no end date of its own, so its validity stays unknown; "
+            "check the source before presenting it as open.")
+
+
 async def get_policy_requirements(
     client: SupabaseReadClient,
     gemeente_code_or_name: str,
@@ -547,6 +599,14 @@ async def get_policy_requirements(
             validity=_validity(valid_until, today),
             issuer_level=row_issuer_level(r),
         )
+    # A rule without an end date in a document whose other rule has expired is possibly expired.
+    # Decided on every rule of the document (a read of its own), before the issuer filter and limit.
+    unknown = {key: q for key, q in grouped.items() if q.validity == "unknown"}
+    if unknown:
+        expired = await _expired_by_document(client, gemeente_code, today)
+        for (_, _, title, date, url), q in unknown.items():
+            if siblings := expired.get((title, date, url)):
+                q.validity_warning = _possibly_expired_warning(siblings)
     requirements = [q for q in grouped.values() if level is None or q.issuer_level == level]
     # The municipality's own rules first, then those of other authorities; the sort is
     # stable, so within each issuer the order stays by type and newest document first.

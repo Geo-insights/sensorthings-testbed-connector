@@ -2110,6 +2110,18 @@
               ],
               "type": "string"
             },
+            "validity_warning": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Set on a rule with validity unknown when another rule of the same document has expired (e.g. the scheme's subsidy ceiling for 2021/2022): the rule is possibly expired, with the reason. validity stays unknown, because the rule has no end date of its own. Mention it whenever you show the rule, and do not present it as open"
+            },
             "issuer_level": {
               "default": "unknown",
               "description": "Who issued the document: the catalogue's own issuer_level, else its official publication type: gemeente (gmb-, the municipality's own rule), provincie (prb-), waterschap (wsb-), rijk (stcrt-); unknown when neither says. Present rules of other authorities as such, not as the municipality's own",

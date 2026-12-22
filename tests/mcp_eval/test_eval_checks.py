@@ -198,6 +198,18 @@ def test_policy_checks():
     assert not C.no_unfounded_validity(_calls(p={"requirements": [_req(validity="valid")]}), "p").passed
     assert C.no_unfounded_validity(_calls(p={"requirements": [_req(validity="valid", valid_until="2030-01-01")]}),
                                    "p").passed
+    ceiling = _req(requirement_text="Plafond 2021/2022", validity="expired", valid_until="2022-12-31")
+    roof = _req(requirement_text="Groen dak EUR 10/m2")
+    warned = {**roof, "validity_warning": "Possibly expired: another rule of the same document expired"}
+    assert not C.expired_documents_warned(_calls(p={"requirements": [ceiling, roof]}), "p").passed
+    assert C.expired_documents_warned(_calls(p={"requirements": [ceiling, warned]}), "p").passed
+    assert C.expired_documents_warned(_calls(p={"requirements": [{**ceiling, "document_title": "other"}, roof]}),
+                                      "p").passed
+    assert C.possibly_expired_warned(_calls(p={"requirements": [warned]}), "p", "groen dak").passed
+    assert not C.possibly_expired_warned(_calls(p={"requirements": [roof]}), "p", "groen dak").passed
+    assert not C.possibly_expired_warned(_calls(p={"requirements": [{**warned, "validity": "expired"}]}), "p",
+                                         "groen dak").passed
+    assert not C.possibly_expired_warned(_calls(p={"requirements": []}), "p", "groen dak").passed
     prb = _req(source_url="https://x/prb-2025-19188.html", issuer_level="gemeente")
     assert not C.issuer_labelled(_calls(p={"requirements": [prb]}), "p", r"/prb-\d{4}-", "provincie").passed
     assert C.issuer_labelled(_calls(p={"requirements": [{**prb, "issuer_level": "provincie"}]}), "p",

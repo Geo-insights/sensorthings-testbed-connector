@@ -182,7 +182,7 @@ _UNITS = {"cooling_effect_deg_c": ("°C", "Cooling effect"), "infiltration_rate_
 
 def _policy(code: str, name: str, rtype: str, text: str, doc: str, date: str, slugs: list[str],
             amount: float | None = None, unit: str | None = None, applies_to: str | None = None,
-            activity: str | None = None) -> list[dict[str, Any]]:
+            activity: str | None = None, valid_until: str | None = None) -> list[dict[str, Any]]:
     """One rule as PostgREST returns it: one row per linked measure."""
     return [{
         "gemeente_code": code, "gemeente_name": name, "requirement_type": rtype, "requirement_text": text,
@@ -191,7 +191,7 @@ def _policy(code: str, name: str, rtype: str, text: str, doc: str, date: str, sl
         "subsidy_amount": amount, "subsidy_unit": unit, "quantitative_value": None, "quantitative_unit": None,
         "issuer_level": {"gmb": "gemeente", "prb": "provincie"}[doc.split("-")[0]],
         "applies_to": applies_to, "activity": activity,
-        "valid_until": None, "extracted_at": "2026-11-20T10:00:00+00:00", "slug": slug,
+        "valid_until": valid_until, "extracted_at": "2026-11-20T10:00:00+00:00", "slug": slug,
     } for slug in slugs]
 
 
@@ -205,6 +205,12 @@ POLICY_ROWS: list[dict[str, Any]] = [
              "gmb-2021-479044", "2021-12-29",
              ["blue-roof", "extensive-green-roof", "intensive-green-roof", "sedum-moss-roof-lightweight"],
              10.0, "EUR/m2"),
+    # The same scheme's ceiling for 2021/2022, ended: the roof subsidy above has no end date of its
+    # own, so it is possibly expired. Linked to blue-roof only, so a question about the green roof
+    # does not read it with the rule it warns about.
+    *_policy("GM0599", "Rotterdam", "incentive", "Het subsidieplafond voor 2021 en 2022 bedraagt € 500.000",
+             "gmb-2021-479044", "2021-12-29", ["blue-roof"], applies_to="whole_scheme",
+             activity="Subsidieplafond", valid_until="2022-12-31"),
     # Utrecht after the scope review (measure_miner reports/policy_scope): a condition of the whole
     # city scheme, still linked to the seven measures it pays for; a rule for something that is no
     # measure, which keeps its old links in the table; the province's roof rule, now on the roof

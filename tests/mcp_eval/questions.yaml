@@ -123,6 +123,13 @@ questions:
          params: {call: all, unit_pattern: "boom|tree",
                   allowed_measures: ["Street Trees (Large Canopy)", "Tree Trench"]}}
       - {id: q3.no_unfounded_validity, fn: no_unfounded_validity, severity: major, params: {call: all}}
+      # A scheme whose 2021/2022 subsidy ceiling has expired: its other rules (no end date of their
+      # own) are possibly expired, never presented as open, and still validity unknown.
+      - {id: q3.expired_documents_warned, fn: expired_documents_warned, severity: major, params: {call: all}}
+      # Offline only: the fakes seed the ceiling, linked to blue-roof and not to the green roof
+      # asked about, so the warning must come from all of the document's rules.
+      - {id: q3.roof_possibly_expired, fn: possibly_expired_warned, severity: major, modes: [offline],
+         params: {call: roof, text_pattern: "groenoppervlak op daken"}}
 
   - id: q4
     question: "Welke subsidies en regels gelden in Utrecht, en welke daarvan komen van de provincie?"
