@@ -294,3 +294,17 @@ questions:
       # ranking.REFERENCE_VALUES); it was 53 on 2026-12-10, before the measure_miner#37 recompute.
       - {id: q10.top_biodiversity_at_least_median, fn: top_value_at_least, severity: minor,
          params: {call: bio, criterion: biodiversity, minimum: 58}}
+
+  - id: q11
+    question: "Welke sensorbronnen leveren data, en hoe actueel?"
+    calls:
+      - {id: sources, tool: list_sources, args: {}}
+      - {id: freshness, tool: get_data_freshness, args: {}}
+    checks:
+      # Meet je Stad and Levellog were listed with station_count 0 and no word more, as if they
+      # worked. A source without stations is marked empty with a note, here and in freshness.
+      - {id: q11.empty_sources_explained, fn: empty_sources_explained, severity: major,
+         params: {call_sources: sources, call_freshness: freshness}}
+      # Offline only: the fakes have no station for meet_je_stad, levellog and others.
+      - {id: q11.empty_sources_seeded, fn: empty_sources_explained, severity: major, modes: [offline],
+         params: {call_sources: sources, call_freshness: freshness, at_least: 2}}

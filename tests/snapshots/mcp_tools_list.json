@@ -590,6 +590,18 @@
                 }
               ],
               "default": null
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "With status no_data: why, in words"
             }
           },
           "required": [
@@ -2726,6 +2738,23 @@
                 }
               ],
               "default": null
+            },
+            "empty": {
+              "default": false,
+              "description": "True when the source has no stations at all (station_count 0): it is registered here but has nothing to read, anywhere. Do not present it as a working source",
+              "type": "boolean"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Why the source is empty, in words; null when it is not"
             }
           },
           "required": [

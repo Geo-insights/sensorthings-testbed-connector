@@ -192,6 +192,23 @@ def test_value_has_unit():
     assert C.value_has_unit(_calls(c={"avg_income": None}), *args).passed  # nothing given, nothing to label
 
 
+def test_empty_sources_explained():
+    def run(listed: list[dict[str, Any]], fresh: list[dict[str, Any]], at_least: int = 0) -> bool:
+        return C.empty_sources_explained(_calls(s={"sources": listed}, f={"sources": fresh}), "s", "f",
+                                         at_least).passed
+
+    note = "No stations: ..."
+    empty = {"name": "levellog", "station_count": 0, "empty": True, "note": note}
+    full = {"name": "knmi_weather", "station_count": 3, "empty": False}
+    no_data = {"source": "levellog", "status": "no_data", "note": note}
+    assert run([empty, full], [no_data], at_least=1)
+    assert not run([{**empty, "empty": False}], [no_data])  # station_count 0 shown as a working source
+    assert not run([{**empty, "note": None}], [no_data])
+    assert not run([{**full, "empty": True}], [])
+    assert not run([empty], [{**no_data, "note": None}])
+    assert not run([full], [], at_least=1)
+
+
 def test_policy_checks():
     calls = _calls(p={"requirements": [_req()]})
     assert C.at_least_one(calls, "p", "requirements").passed

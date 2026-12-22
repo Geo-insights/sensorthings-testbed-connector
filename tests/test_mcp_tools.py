@@ -103,6 +103,36 @@ async def test_list_sources_counts_every_known_source():
 
 
 @pytest.mark.asyncio
+async def test_a_source_without_stations_is_marked_empty_with_a_reason():
+    """Meet je Stad and Levellog were listed with station_count 0 and nothing more, as if they worked.
+    They stay in the list (no field or item removed), marked empty with a note."""
+    frost = SourceFrost({"knmi_weather": (2, 5), "meet_je_stad": (0, 0), "levellog": (0, 0)})
+    result = await tool_impls.list_sources(frost)  # type: ignore[arg-type]
+    by_name = {s.name: s for s in result.sources}
+    for name in ("meet_je_stad", "levellog"):
+        empty = by_name[name]
+        assert (empty.station_count, empty.empty) == (0, True)
+        assert empty.note and "no stations" in empty.note.lower()
+    knmi = by_name["knmi_weather"]
+    assert (knmi.empty, knmi.note) == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_could_not_be_counted_is_not_called_empty():
+    import httpx
+
+    class Failing(SourceFrost):
+        async def get_things(self, top=1000, skip=0, expand=None, filter_=None, count=False, source=None):  # type: ignore[no-untyped-def]
+            if "levellog" in (filter_ or ""):
+                raise httpx.ReadTimeout("timeout")
+            return await super().get_things(top, skip, expand, filter_, count, source)
+
+    result = await tool_impls.list_sources(Failing({"knmi_weather": (2, 5)}))  # type: ignore[arg-type]
+    levellog = next(s for s in result.sources if s.name == "levellog")
+    assert (levellog.available, levellog.station_count, levellog.empty) == (False, None, False)
+
+
+@pytest.mark.asyncio
 async def test_list_sources_circuit_open():
     """protects=circuit breaker propagation; fails_when=no exception raised; no_claim=none"""
     mock_client = AsyncMock()
@@ -257,6 +287,19 @@ async def test_get_data_freshness_classifies_status():
     assert [r.status for r in result.sources][:3] == ["fresh", "stale", "offline"]
     obs_filters = [f for f in frost.filters if f.startswith("Datastream/")]
     assert obs_filters and all("phenomenonTime ge " in f for f in obs_filters)
+
+
+@pytest.mark.asyncio
+async def test_freshness_of_a_source_without_stations_explains_no_data():
+    now = datetime.datetime.now(datetime.UTC)
+    frost = SourceFrost(counts={"knmi_weather": (1, 1)},
+                        latest={"knmi_weather": (now - datetime.timedelta(minutes=5)).isoformat()})
+    result = await tool_impls.get_data_freshness(frost)  # type: ignore[arg-type]
+    by_source = {r.source: r for r in result.sources}
+    for name in ("meet_je_stad", "levellog"):
+        assert by_source[name].status == "no_data"
+        assert by_source[name].note and "no stations" in by_source[name].note.lower()
+    assert by_source["knmi_weather"].note is None
 
 
 @pytest.mark.asyncio

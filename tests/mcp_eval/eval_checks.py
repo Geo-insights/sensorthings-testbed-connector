@@ -486,6 +486,24 @@ def no_unfounded_validity(calls: Calls, call: str) -> CheckResult:
     return _fail(f"valid without valid_until: {bad}") if bad else _ok()
 
 
+def empty_sources_explained(calls: Calls, call_sources: str, call_freshness: str, at_least: int = 0) -> CheckResult:
+    """A source without stations is marked empty with a note in list_sources, and its no_data in
+    get_data_freshness says why; at_least: how many such sources there must be."""
+    listed = _first(calls, call_sources).get("sources") or []
+    fresh = _first(calls, call_freshness).get("sources") or []
+    zero = [s for s in listed if s.get("station_count") == 0]
+    bad = [s.get("name") for s in zero if not s.get("empty") or not s.get("note")]
+    bad += [f"{s.get('name')} (empty but has stations)" for s in listed
+            if s.get("empty") and s.get("station_count") != 0]
+    bad += [f"{s.get('source')} (no_data without note)" for s in fresh
+            if s.get("status") == "no_data" and not s.get("note")]
+    if bad:
+        return _fail(f"not explained: {bad}")
+    if len(zero) < at_least:
+        return _fail(f"{len(zero)} source(s) without stations, expected at least {at_least}")
+    return _ok(f"{len(zero)} empty source(s)")
+
+
 def value_has_unit(calls: Calls, call: str, field: str, unit_field: str, source_field: str) -> CheckResult:
     """A number that is given comes with its unit and source (avg_income 31.4 came without either)."""
     data = _first(calls, call)
@@ -783,7 +801,7 @@ CHECKS: dict[str, Callable[..., CheckResult]] = {
         contributions_sum, top_differs, top_value_at_least,
         declares_methodology, at_least_one, requirements_have_issuer_and_validity, unit_links_match,
         no_unfounded_validity, expired_documents_warned, possibly_expired_warned, value_has_unit,
-        issuer_labelled, link_cap,
+        empty_sources_explained, issuer_labelled, link_cap,
         first_match, single_value_per_fact, not_more_than,
         readings_within_bounds, outliers_flagged, stale_flagged, empty_has_reason, parameter_display,
         max_size, total_size, sensor_counted_once, no_name_prefix, withheld_reported, history_accounted,
