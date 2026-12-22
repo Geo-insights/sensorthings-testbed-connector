@@ -514,6 +514,10 @@ def value_has_unit(calls: Calls, call: str, field: str, unit_field: str, source_
 
 
 def _document(r: dict[str, Any]) -> tuple[Any, ...]:
+    """One document: the publication number in its URL (gmb-2024-170067), else title, date and URL."""
+    match = re.search(r"/((?:gmb|prb|wsb|stcrt)-\d{4}-\d+)(?!\d)", str(r.get("source_url") or ""), re.IGNORECASE)
+    if match:
+        return ("publication", match.group(1).lower())
     return r.get("document_title"), r.get("document_date"), r.get("source_url")
 
 

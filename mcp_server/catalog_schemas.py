@@ -231,6 +231,10 @@ class PolicyResult(BaseModel):
         default=False,
         description="More requirements are on record than were returned: raise limit or filter by measure_slug",
     )
+    validity_note: str | None = Field(
+        default=None,
+        description="Set when the check for possibly expired rules could not run: then no rule with validity "
+                    "unknown carries validity_warning, whether it is possibly expired or not. Say so")
     last_updated: str | None = None
 
 

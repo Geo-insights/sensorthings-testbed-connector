@@ -229,8 +229,11 @@ def test_policy_checks():
     warned = {**roof, "validity_warning": "Possibly expired: another rule of the same document expired"}
     assert not C.expired_documents_warned(_calls(p={"requirements": [ceiling, roof]}), "p").passed
     assert C.expired_documents_warned(_calls(p={"requirements": [ceiling, warned]}), "p").passed
-    assert C.expired_documents_warned(_calls(p={"requirements": [{**ceiling, "document_title": "other"}, roof]}),
-                                      "p").passed
+    # Another publication number is another document; the same one with another title is not.
+    other_doc = {**ceiling, "source_url": "https://x/gmb-2024-2.html"}
+    assert C.expired_documents_warned(_calls(p={"requirements": [other_doc, roof]}), "p").passed
+    retitled = {**ceiling, "document_title": "other", "source_url": "https://x/gmb-2024-1.pdf"}
+    assert not C.expired_documents_warned(_calls(p={"requirements": [retitled, roof]}), "p").passed
     assert C.possibly_expired_warned(_calls(p={"requirements": [warned]}), "p", "groen dak").passed
     assert not C.possibly_expired_warned(_calls(p={"requirements": [roof]}), "p", "groen dak").passed
     assert not C.possibly_expired_warned(_calls(p={"requirements": [{**warned, "validity": "expired"}]}), "p",

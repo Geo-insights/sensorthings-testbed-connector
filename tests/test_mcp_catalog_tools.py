@@ -456,6 +456,53 @@ async def test_a_failing_expired_read_leaves_the_answer_as_it_was():
     client.get.side_effect = get
     result = await catalog_tools.get_policy_requirements(client, "GM0599")
     assert result.requirements[0].validity_warning is None
+    # ... but the answer says the check did not run, so no rule looks checked and open.
+    assert result.validity_note is not None and "not checked" in result.validity_note.lower()
+
+
+@pytest.mark.asyncio
+async def test_a_checked_answer_has_no_validity_note():
+    rows = [_policy_row(_CEILING, None, valid_until="2022-12-31"), _policy_row("Subsidie groen dak", "Green roof")]
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, rows[:1]), "GM0599")
+    assert result.validity_note is None
+
+
+_PUB = "https://zoek.officielebekendmakingen.nl/gmb-2024-170067"
+
+
+@pytest.mark.asyncio
+async def test_the_same_publication_number_is_the_same_document():
+    """Rows of one document with a different title or URL form (.html, .pdf) are one document."""
+    ceiling = _policy_row(_CEILING, None, valid_until="2022-12-31", source_url=f"{_PUB}.pdf",
+                          document_title="Subsidieregeling (geconsolideerd)")
+    roof = _policy_row("Subsidie groen dak", "Green roof", source_url=f"{_PUB}.html",
+                       document_title="Subsidieregeling Duurzaam Dak", document_date="2024-03-01")
+    result = await catalog_tools.get_policy_requirements(_policy_client([ceiling, roof], [ceiling]), "GM0599")
+    rules = {r.requirement_text: r for r in result.requirements}
+    assert rules["Subsidie groen dak"].validity_warning is not None
+
+
+@pytest.mark.asyncio
+async def test_another_publication_number_is_another_document():
+    """Same title and date, but another publication: not the same document."""
+    ceiling = _policy_row(_CEILING, None, valid_until="2022-12-31",
+                          source_url="https://zoek.officielebekendmakingen.nl/gmb-2021-1.html")
+    roof = _policy_row("Subsidie groen dak", "Green roof",
+                       source_url="https://zoek.officielebekendmakingen.nl/gmb-2021-2.html")
+    result = await catalog_tools.get_policy_requirements(_policy_client([ceiling, roof], [ceiling]), "GM0599")
+    rules = {r.requirement_text: r for r in result.requirements}
+    assert rules["Subsidie groen dak"].validity_warning is None
+
+
+@pytest.mark.asyncio
+async def test_without_a_publication_number_title_date_and_url_decide():
+    ceiling = _policy_row(_CEILING, None, valid_until="2022-12-31", source_url="https://example.test/regeling.pdf")
+    roof = _policy_row("Subsidie groen dak", "Green roof", source_url="https://example.test/regeling.pdf")
+    other = _policy_row("Andere", "Green roof", source_url="https://example.test/andere.pdf")
+    result = await catalog_tools.get_policy_requirements(_policy_client([ceiling, roof, other], [ceiling]), "GM0599")
+    rules = {r.requirement_text: r for r in result.requirements}
+    assert rules["Subsidie groen dak"].validity_warning is not None
+    assert rules["Andere"].validity_warning is None
 
 
 @pytest.mark.asyncio

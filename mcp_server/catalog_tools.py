@@ -424,9 +424,19 @@ def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid",
     return "valid" if end >= today else "expired"
 
 
+# The publication number in an official URL (gmb-2024-170067): one document, whatever the title or
+# URL form (.html, .pdf) of a row.
+_PUBLICATION_RE = re.compile(r"/((?:gmb|prb|wsb|stcrt)-\d{4}-\d+)(?!\d)", re.IGNORECASE)
+
+
 def _document_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
-    """One published document: the title, date and URL that also group a rule's rows."""
-    return row.get("document_title"), row.get("document_date"), row.get("source_url")
+    """One published document: its publication number when the URL holds one, else the title,
+    date and URL that also group a rule's rows."""
+    url = row.get("source_url")
+    match = _PUBLICATION_RE.search(url) if isinstance(url, str) else None
+    if match:
+        return ("publication", match.group(1).lower())
+    return row.get("document_title"), row.get("document_date"), url
 
 
 # Columns of the expired-rules read: only what the warning names.
@@ -436,13 +446,13 @@ _WARNING_QUOTE_CHARS = 120
 
 async def _expired_by_document(
     client: SupabaseReadClient, gemeente_code: str, today: datetime.date,
-) -> dict[tuple[Any, ...], list[Mapping[str, Any]]]:
+) -> dict[tuple[Any, ...], list[Mapping[str, Any]]] | None:
     """Every expired rule of the municipality, per document, whatever measure or issuer it has.
 
     A read of its own: the main read may be narrowed to one measure (!inner), one issuer or the
     row cap, and the expired rule of a document (a 2021/2022 subsidy ceiling) is often linked to
-    no measure or another one. Empty when the read fails, e.g. before mcp_04 adds valid_until:
-    the answer is then what it was without warnings.
+    no measure or another one. None when the read fails (e.g. before mcp_04 adds valid_until):
+    the answer then says its rules were not checked.
     """
     try:
         rows = await client.get("measure_policy_context", params={
@@ -455,7 +465,7 @@ async def _expired_by_document(
     except (httpx.HTTPError, SupabaseCircuitOpen) as exc:
         logger.warning("get_policy_requirements: expired-rules read failed for %s: %s",
                        gemeente_code, type(exc).__name__)
-        return {}
+        return None
     by_document: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
     for r in rows or []:
         # The filter is re-checked here: a rule counts only if it has really expired.
@@ -474,6 +484,12 @@ def _possibly_expired_warning(expired: list[Mapping[str, Any]]) -> str:
     return (f"Possibly expired: another rule of the same document expired on {str(last['valid_until'])[:10]}: "
             f"\"{text}\"{others}. This rule has no end date of its own, so its validity stays unknown; "
             "check the source before presenting it as open.")
+
+
+VALIDITY_NOT_CHECKED = (
+    "Validity not checked: the expired rules of this municipality could not be read just now, so a rule "
+    "with validity unknown may belong to a document whose other rules have expired (it would carry "
+    "validity_warning). Do not present any of them as open; check the source.")
 
 
 async def get_policy_requirements(
@@ -601,11 +617,15 @@ async def get_policy_requirements(
         )
     # A rule without an end date in a document whose other rule has expired is possibly expired.
     # Decided on every rule of the document (a read of its own), before the issuer filter and limit.
-    unknown = {key: q for key, q in grouped.items() if q.validity == "unknown"}
+    unknown = [q for q in grouped.values() if q.validity == "unknown"]
+    checked = True
     if unknown:
         expired = await _expired_by_document(client, gemeente_code, today)
-        for (_, _, title, date, url), q in unknown.items():
-            if siblings := expired.get((title, date, url)):
+        checked = expired is not None
+        for q in unknown:
+            document = _document_key({"document_title": q.document_title, "document_date": q.document_date,
+                                      "source_url": q.source_url})
+            if siblings := (expired or {}).get(document):
                 q.validity_warning = _possibly_expired_warning(siblings)
     requirements = [q for q in grouped.values() if level is None or q.issuer_level == level]
     # The municipality's own rules first, then those of other authorities; the sort is
@@ -616,6 +636,7 @@ async def get_policy_requirements(
         issuer_counts[q.issuer_level] = issuer_counts.get(q.issuer_level, 0) + 1
     truncated = rows_cut or len(requirements) > limit
     requirements = requirements[:limit]
+    not_checked = not checked and any(q.validity == "unknown" for q in requirements)
 
     return PolicyResult(
         gemeente_code=gemeente_code,
@@ -625,6 +646,7 @@ async def get_policy_requirements(
         issuer_counts=issuer_counts,
         count=len(requirements),
         truncated=truncated,
+        validity_note=VALIDITY_NOT_CHECKED if not_checked else None,
         # When the requirements were extracted from their documents (document_date is per rule).
         last_updated=_latest(r.get("extracted_at") for r in rows),
     )
