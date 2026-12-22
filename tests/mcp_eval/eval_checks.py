@@ -486,6 +486,15 @@ def no_unfounded_validity(calls: Calls, call: str) -> CheckResult:
     return _fail(f"valid without valid_until: {bad}") if bad else _ok()
 
 
+def value_has_unit(calls: Calls, call: str, field: str, unit_field: str, source_field: str) -> CheckResult:
+    """A number that is given comes with its unit and source (avg_income 31.4 came without either)."""
+    data = _first(calls, call)
+    if data.get(field) is None:
+        return _ok(f"no {field}")
+    missing = [f for f in (unit_field, source_field) if not data.get(f)]
+    return _fail(f"{field}={data.get(field)} without {missing}") if missing else _ok(f"{data.get(unit_field)}")
+
+
 def _document(r: dict[str, Any]) -> tuple[Any, ...]:
     return r.get("document_title"), r.get("document_date"), r.get("source_url")
 
@@ -773,7 +782,8 @@ CHECKS: dict[str, Callable[..., CheckResult]] = {
         rank_not_worse, weights_have_data, criterion_under_review, criterion_not_under_review,
         contributions_sum, top_differs, top_value_at_least,
         declares_methodology, at_least_one, requirements_have_issuer_and_validity, unit_links_match,
-        no_unfounded_validity, expired_documents_warned, possibly_expired_warned, issuer_labelled, link_cap,
+        no_unfounded_validity, expired_documents_warned, possibly_expired_warned, value_has_unit,
+        issuer_labelled, link_cap,
         first_match, single_value_per_fact, not_more_than,
         readings_within_bounds, outliers_flagged, stale_flagged, empty_has_reason, parameter_display,
         max_size, total_size, sensor_counted_once, no_name_prefix, withheld_reported, history_accounted,

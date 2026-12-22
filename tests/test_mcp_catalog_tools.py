@@ -579,6 +579,28 @@ async def test_context_summary_maps_the_buurt_row():
 
 
 @pytest.mark.asyncio
+async def test_context_summary_gives_the_income_unit_and_its_years():
+    """avg_income 31.4 came without a unit. CBS 85984NED/85618NED: x 1 000 euro per inhabitant;
+    the loader (scripts/build_cbs_buurt_indicators_sql.py) keeps it as is (factor 1.0)."""
+    client = AsyncMock()
+    client.rpc.return_value = [{"buurt_code": "BU03440123", "gemeente_code": "GM0344", "avg_income": 31.4}]
+    result = await catalog_tools.get_context_summary(client, 52.09, 5.10)
+    assert result.avg_income == 31.4  # the value is unchanged
+    assert result.avg_income_unit == "x 1 000 EUR per inhabitant"
+    assert result.avg_income_source is not None
+    assert "2023 or 2024" in result.avg_income_source
+    assert "85984NED" in result.avg_income_source and "85618NED" in result.avg_income_source
+
+
+@pytest.mark.asyncio
+async def test_context_summary_without_an_income_gives_no_unit():
+    client = AsyncMock()
+    client.rpc.return_value = [{"buurt_code": "BU03440123", "gemeente_code": "GM0344", "avg_income": None}]
+    result = await catalog_tools.get_context_summary(client, 52.09, 5.10)
+    assert result.avg_income is None and result.avg_income_unit is None and result.avg_income_source is None
+
+
+@pytest.mark.asyncio
 async def test_context_summary_outside_any_buurt_is_empty():
     client = AsyncMock()
     client.rpc.return_value = []

@@ -518,7 +518,18 @@ class ContextSummary(BaseModel):
     overweight_pct: float | None = None
     leefbaarometer_fysiek: float | None = None
     woz_value: float | None = None
-    avg_income: float | None = None
+    avg_income: float | None = Field(
+        default=None,
+        description="Average personal income per inhabitant of the buurt, in thousands of euro (see "
+                    "avg_income_unit): 31.4 is EUR 31,400",
+    )
+    avg_income_unit: str | None = Field(
+        default=None, description="The unit of avg_income, as CBS gives it; null when avg_income is null")
+    avg_income_source: str | None = Field(
+        default=None,
+        description="The CBS table avg_income comes from and its year (2023 or 2024: which one is not known "
+                    "per buurt here); null when avg_income is null",
+    )
     last_updated: str | None = None
 
 

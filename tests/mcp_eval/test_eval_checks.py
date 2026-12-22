@@ -183,6 +183,15 @@ def _req(**kw: Any) -> dict[str, Any]:
             "validity": "unknown", "issuer_level": "gemeente", "source_url": "https://x/gmb-2024-1.html", **kw}
 
 
+def test_value_has_unit():
+    args = ("c", "avg_income", "avg_income_unit", "avg_income_source")
+    full = {"avg_income": 31.4, "avg_income_unit": "x 1 000 EUR per inhabitant", "avg_income_source": "CBS"}
+    assert C.value_has_unit(_calls(c=full), *args).passed
+    assert not C.value_has_unit(_calls(c={"avg_income": 31.4}), *args).passed
+    assert not C.value_has_unit(_calls(c={**full, "avg_income_source": None}), *args).passed
+    assert C.value_has_unit(_calls(c={"avg_income": None}), *args).passed  # nothing given, nothing to label
+
+
 def test_policy_checks():
     calls = _calls(p={"requirements": [_req()]})
     assert C.at_least_one(calls, "p", "requirements").passed

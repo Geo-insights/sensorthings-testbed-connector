@@ -71,7 +71,9 @@ MUNICIPALITIES = [
 # one containing the point, here: the nearest within 2 km.
 BUURTEN = [
     (52.0905, 5.0960, {"buurt_code": "BU03440123", "buurt_name": "Lombok-West", "wijk_code": "WK034401",
-                       "gemeente_code": "GM0344", "gemeente_name": "Utrecht", "population_density": 17750.0}),
+                       "gemeente_code": "GM0344", "gemeente_name": "Utrecht", "population_density": 17750.0,
+                       # As CBS gives it (x 1 000 euro); 31.4 is the value of the report that had no unit.
+                       "avg_income": 31.4}),
     (53.2194, 6.5665, {"buurt_code": "BU00140000", "buurt_name": "Binnenstad-Zuid", "wijk_code": "WK001400",
                        "gemeente_code": "GM0014", "gemeente_name": "Groningen", "population_density": 9800.0}),
     (51.9225, 4.4792, {"buurt_code": "BU05990110", "buurt_name": "Stadsdriehoek", "wijk_code": "WK059901",

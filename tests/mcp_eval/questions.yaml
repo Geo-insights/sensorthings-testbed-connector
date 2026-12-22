@@ -61,6 +61,9 @@ questions:
     checks:
       - {id: q1.context_resolves, fn: context_resolves, severity: blocker,
          params: {call: context, gemeente_code: GM0344, buurt_contains: Lombok}}
+      # avg_income 31.4 came without a unit: CBS gives it in x 1 000 euro per inhabitant.
+      - {id: q1.income_has_unit, fn: value_has_unit, severity: major,
+         params: {call: context, field: avg_income, unit_field: avg_income_unit, source_field: avg_income_source}}
       - {id: q1.costs_carry_units, fn: costs_carry_units, severity: blocker, params: {call: rank}}
       - {id: q1.feasibility_not_claimed, fn: feasibility_not_claimed, severity: blocker, params: {call: rank}}
       - {id: q1.site_declared, fn: site_declared, severity: blocker, params: {call: rank_site}}

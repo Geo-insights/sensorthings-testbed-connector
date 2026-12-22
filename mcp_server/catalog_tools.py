@@ -1319,6 +1319,18 @@ async def rank_measures(
     )
 
 
+# avg_income in geo_context.buurt_indicators is CBS "Gemiddeld inkomen per inwoner", loaded as is
+# (scripts/build_cbs_buurt_indicators_sql.py, factor 1.0). CBS gives its unit as "x 1 000 euro" in
+# both tables (DataProperties of 85984NED and 85618NED, checked 2026-12-22). The year per buurt is
+# in buurt_indicators.source, which mcp_context_at does not return.
+AVG_INCOME_UNIT = "x 1 000 EUR per inhabitant"
+AVG_INCOME_SOURCE = (
+    "CBS Kerncijfers wijken en buurten, 'Gemiddeld inkomen per inwoner': the arithmetic mean personal "
+    "income per person in private households. From 85984NED (2024, provisional figures) where CBS has "
+    "it, else 85618NED (2023): 2023 or 2024, which one is not known per buurt here."
+)
+
+
 async def get_context_summary(
     client: SupabaseReadClient,
     lat: float,
@@ -1339,6 +1351,7 @@ async def get_context_summary(
     # EPSG:28992 table and queried geo_context, which REST does not expose.
     rows = await client.rpc("mcp_context_at", params={"p_lat": lat, "p_lon": lon})
     row: dict[str, Any] = rows[0] if isinstance(rows, list) and rows else {}
+    has_income = row.get("avg_income") is not None
 
     return ContextSummary(
         buurt_code=row.get("buurt_code"),
@@ -1355,6 +1368,8 @@ async def get_context_summary(
         leefbaarometer_fysiek=row.get("leefbaarometer_fysiek"),
         woz_value=row.get("woz_value"),
         avg_income=row.get("avg_income"),
+        avg_income_unit=AVG_INCOME_UNIT if has_income else None,
+        avg_income_source=AVG_INCOME_SOURCE if has_income else None,
     )
 
 
