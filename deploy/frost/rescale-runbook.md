@@ -92,7 +92,7 @@ against that schema on every boot.
 The measured evidence says it will be fine:
 
 - `databasechangelog` holds **130 changesets, all `EXECUTED` or `MARK_RAN`, zero NULL
-  md5sums**, newest executed 2026-11-11 15:30:14.
+  md5sums**, newest executed 2026-11-11 15:30:14. (140 since the 2026-12-23 ROLES fix, §3.10.)
 - `databasechangeloglock` is `id=1, locked=false` — no stale lock. (A stale lock hangs FROST
   startup forever, so this is the precondition that matters.)
 - The image is pinned at `fraunhoferiosb/frost-server:2.8.2`, so the changelog files Liquibase
@@ -1041,6 +1041,24 @@ it. Liquibase rolls the changeset back, releases the lock and FROST starts; basi
 `USER_ROLES` and works (401 anonymous). A fix would insert the five role names into `ROLES` so
 the changeset applies on the next boot; that is a write, the owner's call, and not urgent.
 
+**Fixed 2026-12-23 (owner OK).** Cause: an upstream ordering bug. `pluginprojects/sta1/liquibase/tables.xml`
+includes `foreignKeys.xml` before `data.xml`, and `data.xml`'s first changeset (`ROLES-data-1`,
+`insert into "ROLES" ... select distinct "ROLE_NAME" ... from "USER_ROLES"`) exists for exactly
+this case but never got to run. Because Liquibase stops a changelog at its first failure, five
+more FKs (`USER_PROJECT_ROLE` x3, `ACTUATOR_PROJECTS` x2) and `ROLES-data-3/-4` were stuck behind it.
+- 11:28Z: a dry run of all ten pending changesets in one rolled-back transaction applied cleanly
+  (`ACTUATOR_PROJECTS` 0 rows, so no orphans); then only `ROLES-data-1` was committed, verbatim
+  (`ROLES` = admin, create, delete, read, update; `USER_ROLES` unchanged at 10).
+- 11:41:14Z `docker restart frost-frost-server-1`, healthy after 17 s. Liquibase ran the ten:
+  `databasechangelog` **130 -> 140** (fk #11-#16 and data-3/-4 `EXECUTED`, data-1/-2 `MARK_RAN`),
+  lock `f`, no migration failure. Connector: 502s during the restart, every push succeeded on
+  retry, 0 DLQ lines, no circuit open.
+- The FKs are `ON DELETE CASCADE`. **Never `DELETE` from `ROLES`**: it would delete the matching
+  `USER_ROLES` rows and break basic auth for the connector.
+- Not a problem: every boot also logs Tomcat `SEVERE ... Unable to create directory for
+  deployment` and, on stop, `checkThreadLocalMapForLeaks` SEVERE lines. Both are in every boot of
+  this image.
+
 **The `docker-ce` warning in §1 was wrong for this host.** `50unattended-upgrades` allows only
 Ubuntu origins (`${distro_id}:${distro_codename}` and `-security`, plus ESM); the Docker packages
 come from `download.docker.com`, so unattended-upgrades never installs them. Docker upgrades
@@ -1084,7 +1102,7 @@ SELECT id, locked, lockedby, lockgranted FROM databasechangeloglock;
 SELECT count(*) AS changesets FROM databasechangelog;
 SQL
 ```
-Want `locked = f` and `changesets = 130`. **If `locked = t` and FROST is not starting, stop and
+Want `locked = f` and `changesets = 140` (130 before the 2026-12-23 ROLES fix, §3.10). **If `locked = t` and FROST is not starting, stop and
 read §7.2 — clearing that lock is a write and needs the owner.**
 
 **4.4 — The schema survived.** Catalog only. **Never `count(*)` on `OBSERVATIONS` or any
