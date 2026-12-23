@@ -92,7 +92,11 @@ FUTURE_ROWS_QUERY = 'select exists (select 1 from only public."OBS_FUTURE" limit
 # retention_execute=on in UPKEEP_CONF; only then is a missing or idle job a problem.
 RETENTION_STATUS = Path("/var/lib/frost-upkeep/retention.json")
 UPKEEP_CONF = Path("/etc/frost-upkeep.conf")
-RETIRED_MAX_DAYS = 14.0  # weeks are dropped after 8 days, OBS_OLD after 7 plus the backup check
+# A week may be dropped 8 x 24 h after its swap (OBS_OLD 7 days plus the backup check), but only the
+# Tuesday 09:45 cron drops: a week swapped by hand on a Monday after 09:45 is just under 8 days old at
+# the Tuesday run 8 days later and goes a week after that, on day 15 at 09:45 (review H4: 14 alarmed).
+# The age counts whole days since the date in the name, so 15 is silent until the day after.
+RETIRED_MAX_DAYS = 15.0
 UNDONE_MAX_DAYS = 14.0
 STAGE_MAX_HOURS = 24.0  # a keeper being built: the copy takes under an hour, so this is a crash
 COPIED_MAX_HOURS = 72.0  # a finished keeper waiting for its swap: before G8 the swap may be a day or two later
@@ -331,10 +335,13 @@ def retention_problems(status: Any, status_age_hours: float | None, catalog: str
         if status.get("result") in ("FAIL", "STOP"):
             verb = "failed" if status["result"] == "FAIL" else "stopped"
             out.append(f"retention: frost-retention {verb}{what}: {str(status.get('message', ''))[:200]}")
-        elif status.get("unresolved_fail"):
-            week = f" of {status['unresolved_slice']}" if status.get("unresolved_slice") else ""
-            out.append(f"retention: frost-retention failed or stopped{week} and no run of that week has cleared it "
-                       f"since: {str(status['unresolved_fail'])[:200]}")
+        for e in status.get("unresolved") or []:  # one per week and command (frost-retention's carry_forward)
+            if not isinstance(e, dict) or not e.get("fail"):
+                continue
+            week = f" of {e['slice']}" if e.get("slice") else ""
+            ran = f" ({e['command']})" if e.get("command") else ""
+            out.append(f"retention: frost-retention failed or stopped{week}{ran} and no run of that week has cleared it "
+                       f"since: {str(e['fail'])[:200]}")
 
     runs = {r.get("slice"): r for r in cat.get("runs") or []}
 

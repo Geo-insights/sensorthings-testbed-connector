@@ -84,7 +84,7 @@ Rules that make a run FAIL on purpose:
 - **Fewer links.** No legacy or platform links at all, or more than 10 % fewer (owner, 12-23) than the newest OK run, fails as a likely short read. After a person has checked that the links really went, `--allow-fewer` accepts the run, and it becomes the new baseline: after an accepted run with no links, the next run with none is OK.
 - **A Thing that hides SC datastreams.** A link by Thing name to a Thing that is not Sensor.Community by its name and properties, but holds Sensor.Community datastreams, is `mismatch:thing_has_sc`. The drop list is made per datastream, so calling that link non-SC would let those datastreams go.
 - **`--now`** (a pretend time) is for dry runs only: it moves the cutover rule, so `--execute --now` is refused.
-- **The platform cutover.** The links read here are staging's and the legacy monitoring's (one Supabase project until staging step 8). Production's platform links are not, because no reader for them exists yet. From the date `platform_cutover` in `/etc/frost-keeplist.conf` (default 2027-01-18 when the file is missing) every run fails with nothing sent, so retention stops, until a production reader is written and `production_reader = <name>` names it. If the cutover moves, move the date:
+- **The platform cutover.** The links read here are staging's and the legacy monitoring's (one Supabase project until staging step 8). Production's platform links are not, because no reader for them exists yet. From the date `platform_cutover` in `/etc/frost-keeplist.conf` (default 2027-01-18 when the file is missing) every run fails with nothing sent, so retention stops, until a production reader is written and `production_reader = <name>` names it. Building and testing that reader is a gate step before G2 (owner, 12-23, review H2): it is separate work that needs the platform's production tables, so G2 waits for it. If the cutover moves, move the date:
 
 ```ini
 # /etc/frost-keeplist.conf
@@ -117,7 +117,7 @@ It never deletes from a live slice. For one slice:
 1. **`report`** (read-only, the default): keep and remove counts per source, the classifier check, the keep list and free disk. It writes `report-<slice>-<date>.json` in `/var/lib/frost-upkeep`. A copy needs a report from the last 7 days.
 2. **`copy`**: puts a `retention_log` trigger on the slice and copies the kept rows into `obs_stage."<slice>_keep"`. Then it builds the same indexes, foreign keys, grants and a CHECK on the slice's bounds, and catches up on the rows that changed meanwhile. The parent is not locked.
 3. **`swap`**: one transaction of about a second. It catches up once more, detaches the slice into `obs_retired."<slice>_retired_<date>"` and attaches the keeper under the old name with the same bounds. Then it refreshes the time ranges of the removed datastreams and checks that the per-source counts of kept rows are equal.
-4. **`drop`**, which cannot be undone: a week 8 days after its swap, and `OBS_OLD` 7 days after it once the backup check (plan 6.3) is done, with `--backup-checked`. Until then **`undo`** puts the old slice back, with every change made since the swap. Because the cron runs on Tuesdays, a week's retired copy in practice stays about 14 days (8 days, then the next Tuesday). Dropping the retired `OBS_OLD` also drops `OBSERVATIONS_ID_seq`, the old identity sequence it still owns; FROST takes new ids from `OBSERVATIONS_ID_PSEQ`, so nothing uses it.
+4. **`drop`**, which cannot be undone: one short transaction that removes the retired table's foreign keys and the table, after checking that no station of its drop list has joined the keep list since the swap (then it STOPs: run `undo`). A week 8 days after its swap, and `OBS_OLD` 7 days after it once the backup check (plan 6.3) is done, with `--backup-checked`. Until then **`undo`** puts the old slice back, with every change made since the swap. Because the cron runs on Tuesdays, a week's retired copy in practice stays 8 to 15 days (8 days, then the next Tuesday run). Dropping the retired `OBS_OLD` also drops `OBSERVATIONS_ID_seq`, the old identity sequence it still owns; FROST takes new ids from `OBSERVATIONS_ID_PSEQ`, so nothing uses it.
 
 **`clean`** removes what an interrupted copy or an undo left in `obs_stage`. Without `--slice` it leaves a finished copy that waits for its swap; `clean --slice <slice>` removes that one too. **`auto`** is what the cron runs.
 
@@ -128,7 +128,7 @@ It ends with **STOP** (exit 1, nothing changed) when:
 - the keep list has fewer stations than a sync once recorded, misses a signed-off station, or has fewer than 20 full-rate datastreams;
 - the list has not been signed off, or has stations added since the sign-off (until G8);
 - the two SC classifiers disagree;
-- the SC datastream count moved more than 10 % since the last report;
+- the SC datastream count moved more than 10 % since the last report that passed this check (a report that stopped on it, or was run again the same day, is no baseline). After a person has checked the count, `report --accept-sc-count` accepts it and becomes the new baseline;
 - free disk is under 1.5 × the keeper + 25 GB;
 - there is no report of the slice from the last 7 days, or the report found a problem;
 - another slice is halfway through, or `obs_stage` is not empty.
@@ -139,9 +139,9 @@ Each `--execute` run, and the cron's `--record` dry run, writes `/var/lib/frost-
 - a FAIL or STOP;
 - a copy still `copying` after 24 h, or `copied` after 72 h;
 - a table in `obs_stage` that belongs to no copy under way;
-- a retired or undone table older than 14 days;
+- a retired table older than 15 days or an undone table older than 14 days;
 - a swap whose per-source check failed (only SC may go down: run `undo` before the drop), or a swap more than 6 h old with no per-source check (run `refresh --slice <slice>`);
-- a FAIL or STOP that no later run of the same week has cleared (a success on another week does not clear it; a clean `auto` clears a failed hand-run command);
+- each FAIL or STOP that no later run of the same week has cleared, one line per week and command (a success on another week does not clear it; a clean dry run of `auto` or `report` clears only a failed `report`, `auto` or `copy`, never a failed `swap`, `drop`, `undo`, `refresh` or `clean`);
 - a `retention_log` trigger left over;
 - after G8, no finished run for 8 days.
 
@@ -150,10 +150,11 @@ Each `--execute` run, and the cron's `--record` dry run, writes `/var/lib/frost-
 ```bash
 git -C /opt/frost/sensorthings-testbed-connector pull --ff-only
 cd /opt/frost/sensorthings-testbed-connector/deploy/frost
-# G2: the schema (it only creates geo_retention, obs_stage and obs_retired), then the server-1 sync.
+# Before G2: the production platform-link reader is built, tested and named (production_reader in /etc/frost-keeplist.conf).
+# G2: the schema (it only creates geo_retention, obs_stage and obs_retired; all or nothing), then the server-1 sync.
 # Removing a keep-list station by hand (owner only) is one transaction with SET LOCAL, never a session SET:
 #   begin; set local geo_retention.allow_remove = on; delete from geo_retention.keep_stations where ...; commit;
-docker exec -i frost-frost-db-1 psql -X -v ON_ERROR_STOP=1 -U sensorthings -d sensorthings < retention/schema.sql
+docker exec -i frost-frost-db-1 psql -X -v ON_ERROR_STOP=1 --single-transaction -U sensorthings -d sensorthings < retention/schema.sql
 # G4: the job, next to frost-partitions, and production dry runs
 install -m 755 frost-retention /usr/local/sbin/frost-retention
 frost-retention report --slice OBS_20261222

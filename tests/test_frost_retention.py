@@ -324,11 +324,28 @@ def test_swap_and_drop_refuse_a_station_that_was_kept_since_the_copy():
     swap = fr.swap_sql("OBS_20261222", COLS, BOUND, dt.date(2027, 2, 3), 3)
     assert f"if exists ({fr.newly_kept('OBS_20261222')}) then" in swap
     assert swap.index("if exists (select distinct") < swap.index("detach partition")
-    drop = fr.drop_table_sql("OBS_20261222", "OBS_20261222_retired_20270203")
+    drop = fr.drop_table_sql("OBS_20261222", "OBS_20261222_retired_20270203", [FK])
     assert f"if exists ({fr.newly_kept('OBS_20261222')}) then" in drop
-    assert drop.index("still has foreign keys") < drop.index('drop table obs_retired."OBS_20261222_retired_20270203"')
+    assert drop.index("did not lock") < drop.index('drop table obs_retired."OBS_20261222_retired_20270203"')
     assert drop.index("array['geo_retention.keep_stations', 'share']") < drop.index("array['obs_retired.")
     assert drop.index("end $lock$") < drop.index("if exists (select distinct")
+
+
+FEAT_FK = {"name": "OBS_FEATURE_FKEY",
+           "def": 'FOREIGN KEY ("FEATURE_ID") REFERENCES "FEATURES"("ID") ON UPDATE CASCADE ON DELETE CASCADE'}
+
+
+def test_the_drop_removes_keys_and_table_in_one_transaction_with_the_keep_list_check():
+    """Review R1 (12-23): no committed FK drop before the keep-list check, so a station that joins the
+    keep list leaves a slice undo can still attach. Parents in the swap's order, then the keep list."""
+    drop = fr.drop_table_sql("OBS_20261222", "OBS_20261222_retired_20270203", [FEAT_FK, FK])
+    assert "drop constraint" not in drop and drop.count("commit;") == 1
+    loop = drop[drop.index("do $lock$"):drop.index("end $lock$")]
+    order = ["public.\"DATASTREAMS\"', 'access exclusive", "public.\"FEATURES\"', 'access exclusive",
+             "geo_retention.keep_stations', 'share", "obs_retired.\"OBS_20261222_retired_20270203\"', 'access exclusive"]
+    assert [loop.index(o) for o in order] == sorted(loop.index(o) for o in order)
+    assert "confrelid not in ('public.\"DATASTREAMS\"'::regclass, 'public.\"FEATURES\"'::regclass)" in drop
+    assert drop.index("is now on the keep list") < drop.index("drop table")
 
 
 def test_a_drop_needs_a_clean_per_source_check():
@@ -377,50 +394,77 @@ CLEAN = {"diff": [], "kept": {"GEO_KNMI": 1000}, "dropped_in_new": 0, "retired_r
 
 # ------------------------------------------------------------------------------- status
 
+def fails(out: dict[str, Any]) -> list[tuple[str | None, str | None, str]]:
+    return [(e["slice"], e["command"], e["fail"]) for e in out.get("unresolved", [])]
+
+
 def test_status_carry_forward():
     first = fr.carry_forward({"result": "STOP", "message": "no sign-off"}, {})
-    assert first["first_run"] and first["last_progress"] is None
+    assert first["first_run"] and first["last_progress"] is None and "unresolved" not in first
     dry = fr.carry_forward({"result": "DRYRUN", "message": "x"}, first)
-    assert dry["unresolved_fail"] == "STOP: no sign-off"
+    assert fails(dry) == [(None, None, "STOP: no sign-off")]
     again = fr.carry_forward({"result": "DRYRUN", "message": "x"}, dry)
-    assert again["unresolved_fail"] == "STOP: no sign-off"
+    assert fails(again) == [(None, None, "STOP: no sign-off")]
     ok = fr.carry_forward({"result": "OK", "message": "y"}, again)
-    assert "unresolved_fail" not in ok and ok["last_progress"]
+    assert "unresolved" not in ok and ok["last_progress"]
 
 
 def test_a_clean_dry_run_of_auto_or_report_clears_a_failure_one_of_a_change_does_not():
-    failed = fr.carry_forward({"result": "STOP", "message": "no sign-off", "command": "auto"}, {})
+    failed = fr.carry_forward({"result": "STOP", "message": "no sign-off", "command": "report"}, {})
     for command in ("auto", "report"):
-        assert "unresolved_fail" not in fr.carry_forward({"result": "DRYRUN", "message": "x", "command": command}, failed)
+        out = fr.carry_forward({"result": "DRYRUN", "message": "x", "command": command}, failed)
+        assert "unresolved" not in out, command
     for command in ("copy", "swap", "drop", "undo", "clean", "refresh"):
         out = fr.carry_forward({"result": "DRYRUN", "message": "x", "command": command}, failed)
-        assert out["unresolved_fail"] == "STOP: no sign-off", command
-    assert fr.carry_forward({"result": "SKIP", "message": "q", "command": "auto"}, failed)["unresolved_fail"]
+        assert fails(out) == [(None, "report", "STOP: no sign-off")], command
+    assert fails(fr.carry_forward({"result": "SKIP", "message": "q", "command": "auto"}, failed))
+    # auto's own failure before it reached a week needs auto: a report's clean dry run keeps it
+    auto = fr.carry_forward({"result": "STOP", "message": "no sign-off", "command": "auto"}, {})
+    assert fails(fr.carry_forward({"result": "DRYRUN", "message": "x", "command": "report"}, auto))
+    assert "unresolved" not in fr.carry_forward({"result": "DRYRUN", "message": "x", "command": "auto"}, auto)
+
+
+def outcome(result: str, command: str, slice_: str | None, slices: Sequence[str] = (), message: str = "m") -> dict[str, Any]:
+    return {"result": result, "message": message, "command": command, "slice": slice_,
+            "slices": list(slices) or ([slice_] if slice_ else [])}
 
 
 def test_a_success_on_another_week_keeps_a_failure_of_its_own_week():
-    def run(result: str, command: str, slice_: str | None, slices: Sequence[str] = ()) -> dict[str, Any]:
-        return {"result": result, "message": "m", "command": command, "slice": slice_,
-                "slices": list(slices) or ([slice_] if slice_ else [])}
-
-    drop_a = fr.carry_forward(dict(run("STOP", "drop", "OBS_20261222"), message="sync is fail"), {})
-    for other in (run("OK", "report", "OBS_20261229"), run("DRYRUN", "report", "OBS_20261229"),
-                  run("NOOP", "clean", None), run("SKIP", "drop", "OBS_20261222")):
+    drop_a = fr.carry_forward(outcome("STOP", "drop", "OBS_20261222", message="sync is fail"), {})
+    for other in (outcome("OK", "report", "OBS_20261229"), outcome("DRYRUN", "report", "OBS_20261229"),
+                  outcome("NOOP", "clean", None), outcome("SKIP", "drop", "OBS_20261222"),
+                  outcome("DRYRUN", "auto", "OBS_20270105"), outcome("DRYRUN", "report", "OBS_20261222")):
         out = fr.carry_forward(other, drop_a)
-        assert out["unresolved_fail"] == "STOP: sync is fail" and out["unresolved_slice"] == "OBS_20261222", other
-        assert "unresolved_fail" in fr.carry_forward(run("OK", "report", "OBS_20261229"), out)  # and stays
-    assert "unresolved_fail" not in fr.carry_forward(run("OK", "drop", "OBS_20261222"), drop_a)
-    # a hand-run failure: the next clean auto re-checks all it would touch
-    assert "unresolved_fail" not in fr.carry_forward(run("DRYRUN", "auto", "OBS_20270105"), drop_a)
+        assert fails(out) == [("OBS_20261222", "drop", "STOP: sync is fail")], other
+        assert fails(fr.carry_forward(outcome("OK", "report", "OBS_20261229"), out))  # and stays
+    assert "unresolved" not in fr.carry_forward(outcome("OK", "drop", "OBS_20261222"), drop_a)
     # auto's own failure on a week clears only when a run covers that week again
-    auto_a = fr.carry_forward(run("STOP", "auto", "OBS_20261222"), {})
-    assert fr.carry_forward(run("NOOP", "auto", None), auto_a)["unresolved_fail"]
-    assert "unresolved_fail" not in fr.carry_forward(
-        run("OK", "auto", "OBS_20270105", ["OBS_20261222", "OBS_20270105"]), auto_a)
-    # auto's failure before it reached a week: a report of one week does not clear it, auto does
-    auto_none = fr.carry_forward(run("FAIL", "auto", None), {})
-    assert fr.carry_forward(run("DRYRUN", "report", "OBS_20261229"), auto_none)["unresolved_fail"]
-    assert "unresolved_fail" not in fr.carry_forward(run("NOOP", "auto", None), auto_none)
+    auto_a = fr.carry_forward(outcome("STOP", "auto", "OBS_20261222"), {})
+    assert fails(fr.carry_forward(outcome("NOOP", "auto", None), auto_a))
+    assert "unresolved" not in fr.carry_forward(
+        outcome("OK", "auto", "OBS_20270105", ["OBS_20261222", "OBS_20270105"]), auto_a)
+    # auto's failure before it reached a week: a report of one week or a clean does not clear it, auto does
+    auto_none = fr.carry_forward(outcome("FAIL", "auto", None), {})
+    assert fails(fr.carry_forward(outcome("DRYRUN", "report", "OBS_20261229"), auto_none))
+    assert fails(fr.carry_forward(outcome("NOOP", "clean", None), auto_none))
+    assert "unresolved" not in fr.carry_forward(outcome("NOOP", "auto", None), auto_none)
+
+
+def test_every_week_keeps_its_own_failure():
+    """Review H1 (12-23): a failure on week B no longer replaces week A's, B's success clears only B's,
+    and a clean dry run of auto never clears a failed undo, swap or drop."""
+    a = fr.carry_forward(outcome("FAIL", "undo", "OBS_20261222", message="undo failed"), {})
+    b = fr.carry_forward(outcome("STOP", "copy", "OBS_20261229", message="disk"), a)
+    after = fr.carry_forward(outcome("SKIP", "auto", None), b)
+    assert fails(after) == [("OBS_20261222", "undo", "FAIL: undo failed"), ("OBS_20261229", "copy", "STOP: disk")]
+    b_ok = fr.carry_forward(outcome("DRYRUN", "report", "OBS_20261229"), after)
+    assert fails(b_ok) == [("OBS_20261222", "undo", "FAIL: undo failed")]
+    dry = fr.carry_forward(outcome("DRYRUN", "auto", "OBS_20261222", ["OBS_20261222"]), b_ok)
+    assert fails(dry) == [("OBS_20261222", "undo", "FAIL: undo failed")]
+    # a new failure of another command on the same week is kept next to the undo's
+    rep = fr.carry_forward(outcome("SKIP", "auto", None), fr.carry_forward(outcome("STOP", "report", "OBS_20261222"), dry))
+    assert [f[:2] for f in fails(rep)] == [("OBS_20261222", "report"), ("OBS_20261222", "undo")]
+    assert "unresolved" not in fr.carry_forward(outcome("OK", "undo", "OBS_20261222"), rep)
 
 
 def test_the_status_names_every_week_auto_worked_on(env: dict[str, Any]):
@@ -450,11 +494,12 @@ class FakeRun:
 
     def __init__(self, state: dict[str, Any] | None = None, *, states: Sequence[dict[str, Any]] = (),
                  kept: Sequence[str] = (), fks: Sequence[dict[str, str]] = (), compare: dict[str, Any] | None = None,
-                 shape_: dict[str, Any] | None = None) -> None:
+                 shape_: dict[str, Any] | None = None, fail_on: dict[str, str] | None = None) -> None:
         # successive STATE_QUERY answers; the last one repeats
         self.states = list(states) or [state or good_state()]
         self.kept, self.fks, self.compare = list(kept), list(fks), compare if compare is not None else CLEAN
         self.shape = shape_ or shape()
+        self.fail_on = dict(fail_on or {})  # a write containing the key fails with psql's stderr (value)
         self.calls: list[str] = []
         self.writes: list[str] = []
 
@@ -493,6 +538,9 @@ class FakeRun:
             return ok(json.dumps(self.shape))
         if "'dropped_in_new'" in stdin:
             return ok(json.dumps(self.compare))
+        for needle, stderr in self.fail_on.items():
+            if needle in stdin:
+                return subprocess.CompletedProcess(command, 3, "", stderr)  # rolled back: nothing written
         self.writes.append(stdin)
         return ok("")
 
@@ -566,6 +614,28 @@ def test_report_writes_its_file_and_changes_nothing(env: dict[str, Any]):
 def test_a_report_with_problems_stops_and_is_recorded(env: dict[str, Any]):
     assert go(env, FakeRun(good_state(signoff=None)), "report", "--slice", "OBS_20261222", "--record") == 1
     assert status(env)["result"] == "STOP" and "signed off" in status(env)["message"]
+
+
+def test_a_report_that_stopped_on_the_sc_count_is_not_the_next_baseline(env: dict[str, Any]):
+    """Review R2 (12-23): re-running the report must not clear a jump in the SC datastream count;
+    only --accept-sc-count (a person checked it) makes the new count the baseline."""
+    (env["dir"] / "report-OBS_20261215-20270127.json").write_text(json.dumps(
+        {"slice": "OBS_20261215", "time": "2027-01-27T09:45:00+00:00", "sc_ds": 6996, "sc_baseline": True}))
+    jumped = good_state(sc_ds=8000)
+    for _ in range(2):
+        assert go(env, FakeRun(jumped), "report", "--slice", "OBS_20261222") == 1
+        rep = json.loads((env["dir"] / "report-OBS_20261222-20270203.json").read_text())
+        assert rep["sc_baseline"] is False and "8000 SC datastreams against 6996" in rep["problems"][0]
+    assert go(env, FakeRun(jumped), "report", "--slice", "OBS_20261222", "--accept-sc-count") == 0
+    rep = json.loads((env["dir"] / "report-OBS_20261222-20270203.json").read_text())
+    assert rep["sc_baseline"] is True and rep["sc_accepted"] is True and rep["problems"] == []
+    assert go(env, FakeRun(jumped), "report", "--slice", "OBS_20261222") == 0
+
+
+def test_accept_sc_count_is_for_reports_only(env: dict[str, Any]):
+    fake = FakeRun()
+    assert go(env, fake, "copy", "--slice", "OBS_20261222", "--execute", "--accept-sc-count") == 1
+    assert "report only" in status(env)["message"] and fake.calls == []
 
 
 def test_a_dry_run_copy_reads_only(env: dict[str, Any]):
@@ -642,16 +712,28 @@ def index_of(writes: list[str], needle: str) -> int:
     return hits[0]
 
 
-def test_drop_removes_the_foreign_keys_then_the_table_then_the_log(env: dict[str, Any]):
+def test_drop_removes_the_table_with_its_keys_then_the_log(env: dict[str, Any]):
     fake = FakeRun(with_run(swapped_run()), fks=[FK])
     assert go(env, fake, "drop", "--slice", "OBS_20261222", "--execute") == 0
     assert status(env)["result"] == "OK" and f"obs_retired.{RET} dropped" in status(env)["message"]
     w = fake.writes
+    assert not [x for x in w if "drop constraint" in x]
     counts = index_of(w, "update geo_retention.runs set counts")
-    fk = index_of(w, f'alter table obs_retired."{RET}" drop constraint "OBS_DS_FKEY"')
     table = index_of(w, f'drop table obs_retired."{RET}"')
     log = index_of(w, "state = 'dropped'")
-    assert counts < fk < table < log == len(w) - 1
+    assert counts < table < log == len(w) - 1
+    assert "array['public.\"DATASTREAMS\"', 'access exclusive']" in w[table]
+
+
+def test_a_station_kept_during_the_drop_stops_it_with_the_keys_still_in_place(env: dict[str, Any]):
+    """Review R1: the in-transaction check fires, the transaction rolls back, nothing was committed
+    before it, so undo can still put the slice back."""
+    err = "ERROR:  P0001: a station of the drop list is now on the keep list: run undo\n"
+    fake = FakeRun(with_run(swapped_run()), fks=[FK], fail_on={f'drop table obs_retired."{RET}"': err})
+    assert go(env, fake, "drop", "--slice", "OBS_20261222", "--execute") == 1
+    st = status(env)
+    assert st["result"] == "STOP" and "joined the keep list just now: run undo" in st["message"]
+    assert [x for x in fake.writes if "update geo_retention.runs set counts" not in x] == []
 
 
 def test_a_dry_run_drop_changes_nothing(env: dict[str, Any]):
@@ -761,6 +843,22 @@ def test_undo_catches_up_into_the_retired_slice_then_swaps_back(env: dict[str, A
     catch = index_of(w, f'delete from obs_retired."{RET}" k using caught')
     undo = index_of(w, "state = 'undone'")
     assert catch < undo < index_of(w, 'analyze public."OBSERVATIONS"') < index_of(w, "do $refresh$")
+
+
+@pytest.mark.parametrize("after, result, expect", [
+    ("undone", "OK", "OBS_20261222_undone_20270203"),
+    ("swapped", "FAIL", "ended unclearly"),
+])
+def test_an_undo_that_times_out_is_checked_in_the_catalog(env: dict[str, Any], after: str, result: str, expect: str):
+    """Review R3 (12-23): like swap, an undo whose connection is lost reads the state again instead of
+    reporting "nothing changed"; when it did commit, the follow-up (analyze + refresh) still runs."""
+    later = good_state(runs=[dict(swapped_run(), state=after)])
+    fake = TimesOut("state = 'undone'", states=[with_run(swapped_run()), later])
+    assert go(env, fake, "undo", "--slice", "OBS_20261222", "--execute") == (0 if result == "OK" else 1)
+    st = status(env)
+    assert st["result"] == result and expect in st["message"] and "nothing changed" not in st["message"]
+    assert sum("state = 'undone'" in w for w in fake.writes) == 1  # not retried
+    assert any('analyze public."OBSERVATIONS"' in w for w in fake.writes) == (result == "OK")
 
 
 @pytest.mark.parametrize("change, expect", [

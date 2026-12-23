@@ -452,19 +452,21 @@ def test_retention_fail_and_stop_are_reported():
     assert _retention(status={**OK_STATUS, "result": "STOP", "command": "copy", "slice": None,
                               "message": "classifiers disagree"}) == [
         "retention: frost-retention stopped (copy): classifiers disagree"]
-    assert _retention(status={**OK_STATUS, "result": "SKIP", "unresolved_fail": "keep list changed"}) == [
+    assert _retention(status={**OK_STATUS, "result": "SKIP", "unresolved": [
+            {"fail": "keep list changed", "slice": None, "command": None}]}) == [
         "retention: frost-retention failed or stopped and no run of that week has cleared it since: "
         "keep list changed"]
 
 
 def test_retention_forgotten_retired_slices_are_reported():
-    """protects=a retired slice nobody dropped (up to 52 GB held) is named after 14 days; fails_when=the phase 4
+    """protects=a retired slice nobody dropped (up to 52 GB held) is named after 15 days; fails_when=the phase 4
     drop is forgotten and the disk fills; a table not named by the job is not ignored."""
-    # NOW is 2027-01-12 09:30Z: 2026-12-29 is 14 whole days ago, 2026-12-28 is 15
-    assert _retention(catalog=_catalog(retired=("OBS_OLD_retired_20261229",))) == []
-    assert _retention(catalog=_catalog(retired=("OBS_OLD_retired_20261228", "OBS_20261208_retired_20261222"))) == [
-        "retention: retired slice OBS_OLD_retired_20261228 is 15 days old (limit 14; not dropped)",
-        "retention: retired slice OBS_20261208_retired_20261222 is 21 days old (limit 14; not dropped)",
+    # NOW is 2027-01-12 09:30Z: 2026-12-28 is 15 whole days ago, 2026-12-27 is 16. A week swapped by hand on
+    # Mon 12-28 after 09:45 is under 8 days old at the 01-05 run and is dropped at 01-12 09:45 (review H4)
+    assert _retention(catalog=_catalog(retired=("OBS_OLD_retired_20261229", "OBS_20261214_retired_20261228"))) == []
+    assert _retention(catalog=_catalog(retired=("OBS_OLD_retired_20261227", "OBS_20261208_retired_20261222"))) == [
+        "retention: retired slice OBS_OLD_retired_20261227 is 16 days old (limit 15; not dropped)",
+        "retention: retired slice OBS_20261208_retired_20261222 is 21 days old (limit 15; not dropped)",
     ]
     assert _retention(catalog=_catalog(retired=("OBS_OLD", "OBS_OLD_retired_20261399"))) == [
         "retention: obs_retired holds OBS_OLD, not named <slice>_retired_<YYYYMMDD>",
@@ -526,10 +528,15 @@ def test_retention_a_bad_or_missing_per_source_check_after_a_swap_is_reported():
 
 
 def test_retention_an_unresolved_failure_names_its_week():
-    """protects=a failure of one week stays visible while other weeks succeed; fails_when=the slice is lost."""
-    status = dict(OK_STATUS, unresolved_fail="STOP: sync is fail", unresolved_slice="OBS_20261222")
+    """protects=a failure of each week stays visible while other weeks succeed; fails_when=the slice is lost or one
+    week's failure replaces another's (review H1)."""
+    status = dict(OK_STATUS, unresolved=[
+        {"fail": "STOP: sync is fail", "slice": "OBS_20261222", "command": "drop"},
+        {"fail": "FAIL: undo failed", "slice": "OBS_20261229", "command": "undo"}])
     found = _retention(status=status)
-    assert len(found) == 1 and "of OBS_20261222" in found[0] and "sync is fail" in found[0]
+    assert len(found) == 2
+    assert "of OBS_20261222 (drop)" in found[0] and "sync is fail" in found[0]
+    assert "of OBS_20261229 (undo)" in found[1] and "undo failed" in found[1]
 
 
 def test_retention_automatic_mode_needs_progress():

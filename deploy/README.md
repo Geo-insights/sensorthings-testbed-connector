@@ -95,8 +95,10 @@ On the FROST server it also runs the `partitions` check:
 Install this version after the first `frost-partitions --execute` run. Installed earlier, it says nothing about the job while `/var/lib/frost-upkeep` does not exist, and "has never run" every 15 minutes once it does. It also reports today's slices, which end on 2027-01-19, from 2026-12-29 on.
 
 On the FROST server it also runs the `retention` check (Sensor.Community retention, plan Part B). It says nothing while neither `/var/lib/frost-upkeep/retention.json` nor the schema `geo_retention` exists. It reads the status file and one catalog query (no scan of `OBSERVATIONS`), and reports:
-- the last `frost-retention` run ended FAIL or STOP, or only SKIPs followed one;
-- a table in `obs_retired` whose `_retired_<YYYYMMDD>` date is more than 14 days ago (a forgotten drop holding disk);
+- the last `frost-retention` run ended FAIL or STOP;
+- each FAIL or STOP that no later run of the same week has cleared, one line per week and command (a success on another week does not clear it);
+- a swap whose per-source check failed (only SC may go down: run `undo` before the drop), or a swap more than 6 hours old with no per-source check (run `refresh --slice <slice>`);
+- a table in `obs_retired` whose `_retired_<YYYYMMDD>` date is more than 15 days ago (a forgotten drop holding disk; the Tuesday cron drops a week by day 15 at 09:45);
 - a copy still `copying` 24 hours after it began or still `copied` (waiting for its swap) after 72 hours, a table in `obs_stage` that belongs to no copy under way, or an `_undone_<YYYYMMDD>` table there older than 14 days;
 - a `retention_log` trigger on a slice swapped more than 14 days ago, or on a slice with no copy or swap under way.
 

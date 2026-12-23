@@ -206,6 +206,7 @@ rollback;
   - the resolved keep list;
   - free disk.
   It is copied to server 1 and shown to the owner.
+- **SC count check:** the number of SC datastreams may move at most 10 % from the last report that passed this check. A report that stopped on it, or one run again the same day, is no baseline (review R2, 12-23: otherwise a second run would pass). After a person has checked the count, `report --accept-sc-count` accepts it, and that report becomes the new baseline.
 - **Cost:** for `OBS_OLD` this is one full scan of about 42 GB. It also measures the real scan time.
 
 ### 4.4 Phase 1: copy (no lock on the parent)
@@ -290,9 +291,8 @@ create trigger retention_log after insert or update or delete on public."OBS_OLD
   - weeks: at least 8 days after the swap;
   - `OBS_OLD`: at least 7 days, plus the backup check in §6.3.
 - **Order:**
-  1. Drop the retired table's two FKs, one at a time, each with `lock_timeout 3s` and retries. Dropping an FK takes a strong lock on `DATASTREAMS`/`FEATURES`, so it is kept short and separate.
-  2. `drop table`.
-  3. Drop the change-log trigger on the new slice, and empty `geo_retention.changed`.
+  1. One short transaction (each lock with its own `lock_timeout` and retries, `DATASTREAMS` before `FEATURES` as in the swap and undo): check that the run is still swapped, that the retired table has no FK to a table this drop did not lock, and that no station of the drop list has joined the keep list since the swap (if one has, STOP: run `undo`); then `drop table`, which takes its FKs with it. *Changed after the review of 12-23 (R1):* the FKs used to be dropped one at a time before the table, so an interrupted drop left a table that `undo` refused and `drop` could not finish.
+  2. Drop the change-log trigger on the new slice, and empty `geo_retention.changed`.
 - Dropping the retired `OBS_OLD` frees about 52 GB.
 
 ### 4.8 Undo
@@ -337,8 +337,6 @@ create trigger retention_log after insert or update or delete on public."OBS_OLD
 - **Per station (D1):** all datastreams of a linked location are kept, so temperature and humidity are kept next to PM.
 - **Append-only (D2):** once a station is on the list it stays, even after it is unlinked. Removing one is a manual owner step.
 
-- the sync sent no legacy or platform links at all, or more than 10 % fewer than the newest OK run (a likely short read). `--allow-fewer` accepts it after a person checked that the links really went; that run becomes the new baseline (10 %: owner confirmed 12-23);
-- the platform cutover date has come and no production link reader exists;
 **Owner sign-off:** before the first real run, and again after cutover, the owner signs off the resolved list itself (stations, the project behind each, the source), not just counts. The list is stored next to each dry-run report.
 
 **STOP rules.** Retention does nothing and reports FAIL when any of these holds (Part A is not affected):
@@ -349,6 +347,8 @@ create trigger retention_log after insert or update or delete on public."OBS_OLD
 - any of the 20 full-rate datastreams is missing;
 - the resolved list differs from the last signed-off list. Additions need a new sign-off until G8; after G8 additions are fine.
 - **An empty project-link list** is a STOP unless the owner has signed off exactly that state (D4). Today production may genuinely have 0 project links.
+- the sync sent no legacy or platform links at all, or more than 10 % fewer than the newest OK run (a likely short read). `--allow-fewer` accepts it after a person checked that the links really went; that run becomes the new baseline (10 %: owner confirmed 12-23);
+- the platform cutover date has come and no production link reader exists.
 
 **Where the jobs run:** on server 2, as `sensorthings`.
 - That role is the owner and a superuser, and the DDL needs it.
@@ -412,12 +412,15 @@ create trigger retention_log after insert or update or delete on public."OBS_OLD
   - a slice lacks a valid pkey or time-index leaf;
   - a DEFAULT slice exists;
   - FROST logged `no partition of relation` in the last 16 min.
-- **`retention`** (reads `/var/lib/frost-upkeep/*.json`). A problem when:
-  - the last run is FAIL;
+- **`retention`** (reads `/var/lib/frost-upkeep/retention.json` and the catalog). A problem when:
+  - the last run is FAIL or STOP;
+  - a FAIL or STOP that no later run of the same week has cleared, one per week and command (review H1, 12-23: a failure on one week no longer hides another's; a clean dry run of `auto` or `report` clears only a failed `report`, `auto` or `copy`);
   - after G8, there has been no successful run for more than 8 days;
-  - `obs_retired` holds a table older than 14 days (a forgotten drop holding disk);
-  - `obs_stage` has been non-empty for more than 24 h;
-  - a `retention_log` trigger is older than 14 days.
+  - `obs_retired` holds a table older than 15 days (a forgotten drop holding disk; the Tuesday cron drops a week by day 15 at 09:45);
+  - a copy is still `copying` after 24 h, or `copied` (waiting for its swap) after 72 h;
+  - `obs_stage` holds a table of no copy under way, or an `_undone_` table older than 14 days;
+  - a swap's per-source check failed (only SC may go down), or a swap more than 6 h old has no per-source check;
+  - a `retention_log` trigger is older than 14 days, or sits on a slice with no copy or swap under way.
 - **Server 1:** the sync writes a status. FAIL, or older than 36 h, is a problem.
 - All of these use the existing alert path, including its rule that a problem must still be there 2 minutes later.
 
@@ -432,15 +435,16 @@ create trigger retention_log after insert or update or delete on public."OBS_OLD
   - the keep list is fresh and signed off;
   - `obs_stage` is empty.
 - **If a run is interrupted:**
+  - in phase 1, only `obs_stage` and the change-log trigger exist. The next run removes both and starts over;
+  - phase 2 is all or nothing; so are the drop (one transaction since R1) and the undo. A lost connection after COMMIT is an unclear ending: the job reads the state again and reports what it finds (R3);
+  - an interrupted `drop` leaves no marker of its own: the next run sees the retired table gone or still there in the catalog and reports that (R7).
 - **Removing a keep-list station by hand** (owner only): one transaction with `SET LOCAL geo_retention.allow_remove = on`, never a session `SET`, so the override ends with the transaction.
 - **Known limits, accepted (review of 12-23):**
   - calibration links (`monitoring.calibration_*`) are not read: production has 0 mappings and calibration stays off until the Monitor cutover; add them to the reader before switching it on;
   - a link made after the 09:00 sync is not on the list for that day's 09:45 run on a Tuesday; the 8-day undo window covers it (undo, sync, copy again);
   - a link to a known other server keeps the station its id points to on ours, which may be one nobody uses (owner chose the safe side, 12-23);
   - the fewer-links limit is 10 % below the newest OK run (owner confirmed 12-23);
-  - an interrupted `drop` leaves no marker of its own: the next run sees the retired table gone or still there in the catalog and reports that (R7).
-  - in phase 1, only `obs_stage` and the change-log trigger exist. The next run removes both and starts over;
-  - phase 2 is all or nothing.
+  - the keep-list sync takes no lock of its own: two syncs started at once both append, which is harmless because the list is append-only (review 12-23);
 - **Do not count on a clean Liquibase log.** Until 12-23 `fk_USER_ROLES_ROLE_NAME` failed on every FROST boot. `ROLES` was filled on 12-23 and FROST restarted at 11:41Z: Liquibase then added the missing FKs and roles, and booted clean. A later FROST version may still run changesets on boot.
   - **Never `DELETE FROM "ROLES"`**: it cascades into `USER_ROLES` and breaks FROST's authentication.
   - The jobs do not run within 10 min of a FROST restart.
@@ -491,7 +495,8 @@ create trigger retention_log after insert or update or delete on public."OBS_OLD
 | G1 | **Tue 01-12, 09:30** | Deploy the three. First top-up runs with the owner watching (weeks 01-19 → 02-23, future from 03-02). Then check the 01-13 meta and the 01-17 full | **yes** |
 | — | by Mon 01-18 | **Fallback if G1 slips:** run the §3.3 SQL by hand, owner watching | **yes** |
 | 2 | 01-11 → 01-20 | Read-only: what `metadata` holds, which Supabase projects the containers use, `idGenerationMode`, `DATASTREAMS` column names. Build the `geo_retention` sync and the retention job | review |
-| G2 | ~01-20 | Create `geo_retention` on production; sync on (it writes only that schema) | **yes** |
+| 2a | before G2 | **The production platform-link reader** (owner, 12-23, review H2): the sync FAILs from the cutover (01-18) until it exists, so retention cannot start without it. Build it on the platform's production tables (separate work, after the platform's production lane), test it, add it to `PRODUCTION_READERS` in `frost-keeplist-sync` and name it with `production_reader` in `/etc/frost-keeplist.conf` | review |
+| G2 | ~01-20, after 2a | Create `geo_retention` on production (`psql --single-transaction`); sync on (it writes only that schema) | **yes** |
 | 3 | 01-18 → 01-27 | Full local rehearsal (tests 2–13) | — |
 | G3 | ~01-26 | **After the platform cutover:** re-check the link sources; the owner signs off the resolved station list | **yes** |
 | G4 | Tue 01-26 | Production dry runs (`OBS_20261222` and `OBS_OLD`), reports reviewed | **yes** |
@@ -543,9 +548,6 @@ create trigger retention_log after insert or update or delete on public."OBS_OLD
 - **D11. Sweep late SC rows** from retained slices (4.9)? Recommend **yes, after G8**, capped at 50 k rows a run.
 - **D12. Merge kept weeks** into monthly slices with the same copy-and-swap, so the number of slices stops growing (about 52 a year now)? Decide from test 13. The deadline is mid-2027.
 - **D13. Outside this plan:** DB memory settings still sized for CPX22 (`shared_buffers` 1 GB; changing it needs a restart), and `temp_file_limit` (-1 today).
-| Does the monitoring container's `DATABASE_URL` name the project ref (pooler user `postgres.<ref>` or host `db.<ref>.supabase.co`)? The sync reads the ref from it only and FAILs without one. The 12-23 check saw the pooler with ref `upjxsqjnrnamsexrlkqx`; confirm with the real reader | `--no-push` run on server 1 (prints the ref only) | G2 |
-| Can the role in that `DATABASE_URL` see every row of `monitoring.sensors` and `monitoring.frost_project_mappings` (BYPASSRLS, or RLS off / a policy that lets it)? Otherwise the read is short and looks clean | read-only catalog check: `rolbypassrls`, `relrowsecurity`, policies; names only | G2 |
-| Server 1's clock zone is UTC (cron runs the 09:00 sync in the system zone) | `timedatectl` on server 1 | G2 |
 
 ## 12. Still unknown (each settled before the gate it blocks)
 
@@ -556,6 +558,9 @@ create trigger retention_log after insert or update or delete on public."OBS_OLD
 | ~~What `monitoring.sensors.metadata` holds; which Supabase projects the containers use~~ settled 12-23: 75 platform links (`frost_datastream_id`, `frost_thing_id`, `frost_source`, `frost_grade` in `metadata`; `server_url` and the id column empty), 17 of them SC (4 Things, 2 projects); `frost_project_mappings` empty; monitoring and api both on `upjxsqjnrnamsexrlkqx` | read-only check (host names only) | ~~G2~~ |
 | ~~`persistence_idGenerationMode`, PSEQ cache size~~ settled 12-23: `ServerAndClientGenerated`, cache 1. Harmless here: the connector never sends an `@iot.id` for observations, and the catch-up and undo match rows by `"ID"` within one slice, where the slice's own primary key keeps it unique | read-only check | ~~G2~~ |
 | ~~`DATASTREAMS` column names, and any triggers of its own~~ settled 12-23: one extra column `RESTRICTED` on production, no triggers of its own on `DATASTREAMS`, `FEATURES` or `THINGS`; week slices have no ACL of their own (the keeper copies the source's) | catalog read | ~~G2~~ |
+| Does the monitoring container's `DATABASE_URL` name the project ref (pooler user `postgres.<ref>` or host `db.<ref>.supabase.co`)? The sync reads the ref from it only and FAILs without one. The 12-23 check saw the pooler with ref `upjxsqjnrnamsexrlkqx`; confirm with the real reader | `--no-push` run on server 1 (prints the ref only) | G2 |
+| Can the role in that `DATABASE_URL` see every row of `monitoring.sensors` and `monitoring.frost_project_mappings` (BYPASSRLS, or RLS off / a policy that lets it)? Otherwise the read is short and looks clean | read-only catalog check: `rolbypassrls`, `relrowsecurity`, policies; names only | G2 |
+| Server 1's clock zone is UTC (cron runs the 09:00 sync in the system zone) | `timedatectl` on server 1 | G2 |
 | Does anything UPDATE or DELETE observations (connector, platform, monitoring, scripts)? | grep; the change log covers it either way | G5 |
 | Copy and index time for `OBS_OLD` on CPX32 | G4 dry run and rehearsal | G6 |
 | Real keep share of weekly slices (the sample ranged 29–65%) | G4 dry run | G5 |
