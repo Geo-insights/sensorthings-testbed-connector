@@ -18,6 +18,7 @@ back after a rebuild.
 | [`frost-log-cleanup`](frost-log-cleanup) | Deletes FROST request logs older than 7 days (`-mtime +6`), daily. |
 | [`frost-offsite`](frost-offsite) | Pushes the backups to the Hetzner Storage Box with restic, run **on server 1**. |
 | [`frost-partitions`](frost-partitions) | Adds weekly `OBSERVATIONS` slices ahead of time, daily at 09:30 UTC from [`frost-partitions.cron`](frost-partitions.cron). Dry run unless `--execute`. |
+| [`frost-keeplist-sync`](frost-keeplist-sync) | Sends the project links that keep Sensor.Community stations to `geo_retention`, run **on server 1**, daily at 09:00 UTC from [`frost-keeplist-sync.cron`](frost-keeplist-sync.cron), with [`keeplist_read.py`](keeplist_read.py). Dry run unless `--execute`. Not installed yet (gate G2). |
 | [`partition-test/`](partition-test/README.md) | A local copy of this stack to test `frost-partitions` under load, with the results. |
 | [`rescale-runbook.md`](rescale-runbook.md) | How to move this server to a bigger disk: decisions, the clean stop, the console steps, verification. |
 
@@ -60,6 +61,39 @@ install -m 644 frost-partitions.cron /etc/cron.d/frost-partitions
 Install the job first and the `partitions` health check (a new `server_health.py`) after its first `--execute` run. Today's slices end on 2027-01-19, so before the first top-up the check reports "slices end in N days" from 2026-12-29 on, and once `/var/lib/frost-upkeep` exists it reports "has never run" until that run. Installing the job before 2027-01-12 is safe, but it adds weeks at once: fewer than 42 days are ready from now on.
 
 Results: `journalctl -t frost-partitions`, and the status file.
+
+## Keep list: `frost-keeplist-sync` (not installed yet, gate G2)
+
+Retention (plan Part B) removes old Sensor.Community rows except for stations a project uses. Which stations those are is kept in FROST's own database, schema `geo_retention` (table `keep_stations`, append-only). [`frost-keeplist-sync`](frost-keeplist-sync) fills it from server 1, where the link sources are. The plan is [`docs/designs/frost-partition-upkeep.md`](../../docs/designs/frost-partition-upkeep.md), sections 5 and 6.
+
+What it reads, on server 1 (compose project `/opt/geo-insights`):
+- **The monitoring Supabase**, through [`keeplist_read.py`](keeplist_read.py), run inside the `monitoring` container with the script on stdin (`docker exec -i <id> python3 -`). Nothing is copied into the container and its credentials never leave it. One read-only transaction over `monitoring.sensors` and `monitoring.frost_project_mappings`:
+  - a sensor whose `metadata` has `frost_source` is a **platform** link (datastream id, Thing id and source from `metadata`);
+  - a sensor with a datastream id (column or `metadata`) but no `frost_source` is a **legacy** link, on the server its `server_url` (or `metadata.server`) names; empty means this server;
+  - every `frost_project_mappings` row is a **legacy** link by Thing name (`GEO_` put back in front, as FROST names it).
+  - A link it cannot read (an id that is not a whole number, two ids that disagree, a URL without a host) is **sent anyway with nothing to resolve by**, so `apply_sync` records it as `mismatch:empty`, and it is counted as unreadable. Either one makes the run FAIL.
+- **`SENSOR_COMMUNITY_FULL_RATE_LOCATIONS`** of the `connector` service (`docker compose exec -T connector printenv` of that one variable): one `env` row per station.
+
+It refuses, with FAIL and **nothing sent**, when a source cannot be read, the full-rate list is empty or holds anything but numbers, or the links come from another Supabase project than `--expected-ref` (default `upjxsqjnrnamsexrlkqx`). The project ref is read from `DATABASE_URL` (pooler user `postgres.<ref>` or host `db.<ref>.supabase.co`), else from `SUPABASE_URL`; when the two name different projects, that is a FAIL too.
+
+Where it writes: over SSH to server 2, with the key and options `frost-backup` uses, into `frost-frost-db-1`'s psql (SQL on stdin; the rows travel base64-encoded and are decoded in SQL). It calls `geo_retention.apply_sync(ref, sha256, rows, our hosts, 20)`, which checks every link against this FROST server and appends the stations of good SC links. A dry run (the default) runs that call inside `BEGIN ... ROLLBACK` and prints the verdict. `--no-push` only reads the sources and prints counts. `--execute` commits (`psql --single-transaction`) and writes `/var/lib/frost-keeplist/sync.json`: `result` (OK or FAIL; SKIP in 02:45-06:30 UTC), `message`, `supabase_ref`, `counts`, `apply` (apply_sync's result), `payload_sha256`, `first_run` and `last_ok`. It is FAIL when `apply_sync` says `fail` (the message names its reason and each mismatch kind), when the counts `apply_sync` stored differ from those sent, or when ssh or psql fail. It logs only counts, verdict counts, host names and the project ref.
+
+**Install on server 1, later (gate G2, owner OK; needs `deploy/frost/retention/schema.sql` on server 2 first):**
+
+```bash
+# from a checkout of this repo on server 1
+cd <checkout>/deploy/frost
+install -d -m 755 /usr/local/lib/frost-keeplist /var/lib/frost-keeplist
+install -m 755 frost-keeplist-sync /usr/local/lib/frost-keeplist/frost-keeplist-sync
+install -m 644 keeplist_read.py /usr/local/lib/frost-keeplist/keeplist_read.py
+ln -sf /usr/local/lib/frost-keeplist/frost-keeplist-sync /usr/local/sbin/frost-keeplist-sync
+frost-keeplist-sync --no-push        # reads the sources only; prints counts and the project ref
+frost-keeplist-sync                  # dry run against server 2: prints the verdict, stores nothing
+frost-keeplist-sync --execute        # the first stored sync, owner watching
+install -m 644 frost-keeplist-sync.cron /etc/cron.d/frost-keeplist-sync
+```
+
+The script finds `keeplist_read.py` next to itself (symlinks resolved); `--reader` overrides that. The `server_health.py` check of the status file (FAIL, or older than 36 h; plan 6.4) is not built yet.
 
 ## OBS_DS_PHENTIME
 
