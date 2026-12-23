@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import json
+import os
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
@@ -196,3 +199,188 @@ def test_ping_target(monkeypatch: pytest.MonkeyPatch):
     sh.ping("https://p/x", [])
     sh.ping("https://p/x", ["disk", "docker"])
     assert calls == [("https://p/x", b"ok"), ("https://p/x/fail", b"disk\ndocker")]
+
+
+# ---- weekly OBSERVATIONS slices (docs/designs/frost-partition-upkeep.md) ----
+
+DAY = 86400.0
+NOW = 1_799_746_200.0  # 2027-01-12 09:30Z
+
+
+def _slices(end_days: float, **changes: Any) -> str:
+    """OBS_OLD, two weeks, OBS_FUTURE from NOW + end_days, as PARTITION_QUERY prints them."""
+    end = NOW + end_days * DAY
+    rows = [
+        {"name": "OBS_OLD", "is_default": False, "lower": None, "upper": end - 14 * DAY, "pkey": True, "leaf": True},
+        {"name": "OBS_A", "is_default": False, "lower": end - 14 * DAY, "upper": end - 7 * DAY, "pkey": True, "leaf": True},
+        {"name": "OBS_B", "is_default": False, "lower": end - 7 * DAY, "upper": end, "pkey": True, "leaf": True},
+        {"name": "OBS_FUTURE", "is_default": False, "lower": end, "upper": None, "pkey": True, "leaf": True},
+    ]
+    for name, fields in changes.items():
+        next(r for r in rows if r["name"] == name).update(fields)
+    return json.dumps(rows)
+
+
+def _partitions(catalog: str, rows: bool = False, log: str = "", status: Any = None, age: float | None = 1.0) -> list[str]:
+    return sh.partition_problems(catalog, rows, log, {"result": "OK"} if status is None else status, age, NOW)
+
+
+def test_partitions_healthy_is_silent():
+    """protects=a normal day mails nothing; fails_when=the check cries wolf and gets ignored."""
+    assert _partitions(_slices(48.6)) == []
+    assert _partitions(_slices(21.0)) == []
+
+
+def test_partitions_running_out_is_reported():
+    """protects=three weeks' notice when the job has stopped working; fails_when=the slices run out unseen
+    (then every new reading lands in OBS_FUTURE and the next top-up refuses to run)."""
+    assert _partitions(_slices(20.4)) == ["partitions: weekly slices end in 20 days (limit 21)"]
+    # rounded down: 20.99 days must not read "21 days (limit 21)"
+    assert _partitions(_slices(20.99)) == ["partitions: weekly slices end in 20 days (limit 21)"]
+
+
+def test_partitions_bad_shapes_are_reported():
+    """protects=a DEFAULT slice or a slice without its key or index is named; fails_when=a hand-made slice
+    slips past the job's checks (no key = duplicate ids; no leaf = seq scans)."""
+    found = _partitions(_slices(48.6, OBS_A={"pkey": False}, OBS_B={"leaf": False, "pkey": False},
+                                OBS_OLD={"is_default": True}))
+    assert found == [
+        "partitions: a DEFAULT partition exists",
+        "partitions: OBS_A has no primary key",
+        "partitions: OBS_B has no primary key or OBS_DS_PHENTIME index",
+    ]
+    assert sh.partition_problems("[]", False, "", {"result": "OK"}, 1.0, NOW) == ["partitions: OBSERVATIONS has no partitions"]
+
+
+def test_partitions_rows_in_future_and_rejected_rows_are_reported():
+    """protects=both ways readings outrun the slices show up; fails_when=OBS_FUTURE fills, or PostgreSQL
+    refuses rows, and nobody hears of it."""
+    log = 'ERROR:  no partition of relation "OBSERVATIONS" found for row\n'
+    assert _partitions(_slices(48.6), rows=True, log=log) == [
+        "partitions: OBS_FUTURE holds rows (readings dated beyond the weekly slices; plan 3.4)",
+        "partitions: FROST's database rejected rows for want of a partition",
+    ]
+
+
+def test_partitions_job_status_is_reported():
+    """protects=a failed, missing or stopped frost-partitions is mailed; fails_when=the job dies quietly and the
+    first sign is the 21-day warning; no_claim=SKIP and NOOP, which are normal."""
+    slices = _slices(48.6)
+    assert sh.partition_problems(slices, False, "", None, None, NOW) == [
+        f"partitions: frost-partitions has never run (no {sh.PARTITION_STATUS})"]
+    failed = _partitions(slices, status={"result": "FAIL", "message": "x" * 500})
+    assert failed == ["partitions: frost-partitions failed: " + "x" * 160]
+    recent = dt.datetime.fromtimestamp(NOW - 30 * 3600, dt.UTC).isoformat()
+    assert _partitions(slices, status={"result": "SKIP", "last_progress": recent}, age=49.0) == []
+    assert _partitions(slices, status={"result": "NOOP"}, age=51.0) == ["partitions: frost-partitions last ran 51 h ago"]
+
+
+def test_partitions_job_not_installed_is_silent():
+    """protects=installing this check before the job sends no mail about the job's missing status file, while
+    the horizon check still runs; fails_when=an early install mails "never run" every 15 minutes."""
+    assert sh.partition_problems(_slices(48.6), False, "", None, None, NOW, installed=False) == []
+    assert sh.partition_problems(_slices(10.0), False, "", None, None, NOW, installed=False) == [
+        "partitions: weekly slices end in 10 days (limit 21)"]
+
+
+def test_partitions_skips_without_progress_are_reported():
+    """protects=a job that only skips (stuck Liquibase lock, a long pg_dump) or skips after a FAIL is mailed
+    within days; fails_when=every SKIP resets the age and nothing shows until the 21-day warning."""
+    slices = _slices(48.6)
+    old = dt.datetime.fromtimestamp(NOW - 80 * 3600, dt.UTC).isoformat()
+    assert _partitions(slices, status={"result": "SKIP", "message": "1 pg_dump session(s) running",
+                                       "last_progress": old}) == [
+        "partitions: frost-partitions has not finished a run for 80 h (last: SKIP: 1 pg_dump session(s) running)"]
+    assert _partitions(slices, status={"result": "SKIP", "message": "m"}) == [
+        "partitions: frost-partitions has not finished a run yet (last: SKIP)"]
+    assert _partitions(slices, status={"result": "SKIP", "unresolved_fail": "locks", "last_progress": old}) == [
+        "partitions: frost-partitions failed, only skipped since: locks"]
+    # before the first OK or NOOP, the three days count from the first status written
+    recent = dt.datetime.fromtimestamp(NOW - 30 * 3600, dt.UTC).isoformat()
+    assert _partitions(slices, status={"result": "SKIP", "message": "m", "first_run": recent}) == []
+    assert _partitions(slices, status={"result": "SKIP", "message": "m", "first_run": old}) == [
+        "partitions: frost-partitions has not finished a run in the 80 h since its first run (last: SKIP: m)"]
+
+
+def test_partitions_odd_status_does_not_hide_other_problems():
+    """protects=a hand-edited or damaged time, and a FAIL that is also old, are reported next to the horizon
+    check; fails_when=one bad field turns the whole check into "check failed" and hides "slices end in N days"."""
+    assert _partitions(_slices(10.0), status={"result": "SKIP", "message": "m", "last_progress": 12}) == [
+        "partitions: weekly slices end in 10 days (limit 21)",
+        "partitions: frost-partitions status has an unreadable time: 12"]
+    assert _partitions(_slices(48.6), status={"result": "SKIP", "last_progress": "yesterday"}) == [
+        "partitions: frost-partitions status has an unreadable time: yesterday"]
+    assert _partitions(_slices(48.6), status={"result": "FAIL", "message": "m"}, age=51.0) == [
+        "partitions: frost-partitions failed: m", "partitions: frost-partitions last ran 51 h ago"]
+
+
+def test_partition_status_file(tmp_path: Path):
+    """protects=the status file is read with its age; fails_when=a missing file raises instead of reporting."""
+    path = tmp_path / "partitions.json"
+    assert sh.read_partition_status(path, NOW) == (None, None)
+    path.write_text('{"result": "OK"}')
+    os.utime(path, (NOW - 3 * 3600, NOW - 3 * 3600))
+    status, age = sh.read_partition_status(path, NOW)
+    assert status == {"result": "OK"} and age == pytest.approx(3.0)
+
+
+def test_partition_commands(monkeypatch: pytest.MonkeyPatch):
+    """protects=run_sql sends the SQL on stdin to psql inside the database container (credentials from the
+    container's environment, never a command line), with a timeout; fails_when=the command line breaks and
+    every check reports "check failed", or a hung docker blocks the cron run."""
+    calls: list[tuple[Any, dict[str, Any]]] = []
+
+    def fake_run(command: Any, **kwargs: Any) -> Any:
+        calls.append((command, kwargs))
+        return sh.subprocess.CompletedProcess(command, 0, "f\n", "")
+
+    monkeypatch.setattr(sh.subprocess, "run", fake_run)
+    assert sh.run_sql(sh.FUTURE_ROWS_QUERY) == "f"
+    command, kwargs = calls[0]
+    assert command == ["docker", "exec", "-i", "frost-frost-db-1", "sh", "-c",
+                       'exec psql -X -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -']
+    assert kwargs["input"] == sh.FUTURE_ROWS_QUERY and kwargs["timeout"] == 60 and kwargs["check"] is True
+
+
+def test_partitions_check_runs_on_the_frost_server_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """protects=the frost role runs the partition check, reads the database log of the last 16 minutes and
+    reports a check that cannot run; fails_when=it is never wired in, or a broken query passes as healthy."""
+    sql_seen: list[str] = []
+    monkeypatch.setattr(sh.shutil, "disk_usage", lambda path: type("U", (), {"free": int(100e9)})())
+    monkeypatch.setattr(sh, "run", lambda *cmd: "1" if cmd[0] == "docker" and "exec" in cmd else "")
+    monkeypatch.setattr(sh, "STATE_FILE", tmp_path / "state")
+    monkeypatch.setattr(sh, "PARTITION_STATUS", tmp_path / "partitions.json")
+    monkeypatch.setattr(sh, "container_problems", lambda role, listing: [])
+    commands: list[Any] = []
+
+    def fake_run(command: Any, **kwargs: Any) -> Any:
+        commands.append((command, kwargs.get("timeout")))
+        return sh.subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(sh.subprocess, "run", fake_run)
+
+    def run_sql(sql: str) -> str:
+        sql_seen.append(sql)
+        if sql == sh.PARTITION_QUERY:
+            return _slices(48.6)
+        return "f"
+
+    monkeypatch.setattr(sh, "run_sql", run_sql)
+    (tmp_path / "partitions.json").write_text('{"result": "OK"}')
+    monkeypatch.setattr(sh.time, "time", lambda: NOW)
+    os.utime(tmp_path / "partitions.json", (NOW, NOW))
+    found, _newest = sh.problems("frost")
+    assert found == [] and sql_seen == [sh.PARTITION_QUERY, sh.FUTURE_ROWS_QUERY]
+    assert (["docker", "logs", "--since", "16m", "frost-frost-db-1"], 60) in commands
+
+    def broken(sql: str) -> str:
+        raise sh.subprocess.CalledProcessError(1, ["docker"])
+
+    monkeypatch.setattr(sh, "run_sql", broken)
+    assert sh.problems("frost")[0] == ["partitions: check failed (CalledProcessError)"]
+    sql_seen.clear()
+    monkeypatch.setattr(sh, "run_sql", run_sql)
+    monkeypatch.setattr(sh, "fetch_json", lambda url: GOOD if url.endswith("/health") else _fresh())
+    monkeypatch.setattr(sh, "backup_problems", lambda now: [])
+    monkeypatch.setattr(sh, "offsite_problems", lambda now: [])
+    assert sh.problems("connector")[0] == [] and sql_seen == []

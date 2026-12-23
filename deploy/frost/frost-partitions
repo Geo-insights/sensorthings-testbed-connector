@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""Keeps weekly OBSERVATIONS partitions ready ahead of time on the FROST database (server 2).
+
+    frost-partitions [--execute] [--now ISO8601] [--container NAME] [--frost-container NAME]
+
+Plan: docs/designs/frost-partition-upkeep.md, Part A (section 3). Without --execute it changes
+nothing: it reads the catalog and prints what it would do (the default, D7 of the plan's
+safety rules). With --execute, when fewer than READY_MIN_DAYS of weekly slices are ready, it
+adds weeks in ONE short transaction: drop the empty catch-all OBS_FUTURE, create the new
+weeks, create OBS_FUTURE again from the new end. Idempotent: on most days it does nothing.
+
+Run daily at 09:30 UTC from /etc/cron.d/frost-partitions (deploy/frost/README.md). Exit code
+0 for OK/NOOP/DRYRUN/SKIP, 1 for FAIL (dry runs too). Runs with --execute also write their
+result to STATUS_FILE, which server_health.py reads: a FAIL there is mailed, and so is a job
+that has not finished a run (OK or NOOP) for three days. A dry run only prints, so looking
+cannot hide a FAIL.
+Standard library only: it runs on the host, outside the containers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import itertools
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+UTC = dt.UTC
+DAY = dt.timedelta(days=1)
+WEEK = dt.timedelta(days=7)
+# Every weekly slice starts a whole number of weeks after this (2_switch.sql's boundary).
+ANCHOR = dt.datetime(2026, 12, 22, tzinfo=UTC)
+# D8: keep at least 42 days of weekly slices ready; when topping up, reach 70.
+READY_MIN_DAYS = 42
+READY_TARGET_DAYS = 70
+# Plan 3.1, option 6: weeks are added a few at a time, because every query by DATASTREAM_ID
+# alone plans and locks every slice. Binds only when the horizon has run low (the first run
+# on 2027-01-12 adds the six weeks 01-19..02-23); a normal top-up adds five.
+MAX_WEEKS_PER_RUN = 6
+# Plan 6.1: nothing during the backup hours, nor while any pg_dump runs.
+QUIET_START = dt.time(2, 45)
+QUIET_END = dt.time(6, 30)
+MIN_FROST_UPTIME = dt.timedelta(minutes=10)
+# Plan 3.2: a lock or deadlock failure changes nothing; wait and try again.
+TRIES = 10
+RETRY_SECONDS = 60
+RETRY_SQLSTATES = {"55P03", "40P01"}  # lock_not_available, deadlock_detected
+
+DB_CONTAINER = "frost-frost-db-1"
+FROST_CONTAINER = "frost-frost-server-1"
+LOCK_FILE = Path("/var/lock/frost-upkeep.lock")  # shared with the retention job (Part B)
+STATUS_FILE = Path("/var/lib/frost-upkeep/partitions.json")
+
+# One row per slice of "OBSERVATIONS", as JSON. Bounds come out as epoch seconds (null for
+# MINVALUE/MAXVALUE), so no time-zone text is parsed here. Keep identical to
+# server_health.PARTITION_QUERY (a unit test compares them).
+CATALOG_QUERY = """\
+select coalesce(json_agg(s order by s.lower nulls first), '[]') from (
+  select c.relname as name,
+         pt.partdefid = c.oid as is_default,
+         extract(epoch from nullif(btrim(m[1], ''''), 'MINVALUE')::timestamptz) as lower,
+         extract(epoch from nullif(btrim(m[2], ''''), 'MAXVALUE')::timestamptz) as upper,
+         exists (select 1 from pg_index x where x.indrelid = c.oid and x.indisprimary and x.indisvalid) as pkey,
+         exists (select 1 from pg_index x join pg_inherits h on h.inhrelid = x.indexrelid
+                 where x.indrelid = c.oid and x.indisvalid
+                   and h.inhparent = 'public."OBS_DS_PHENTIME"'::regclass) as leaf
+  from pg_inherits i
+  join pg_class c on c.oid = i.inhrelid
+  join pg_partitioned_table pt on pt.partrelid = i.inhparent
+  left join lateral regexp_match(pg_get_expr(c.relpartbound, c.oid), 'FROM \\((.*)\\) TO \\((.*)\\)') m on true
+  where i.inhparent = 'public."OBSERVATIONS"'::regclass
+) s;
+"""
+
+# Read-only pre-checks, one row: pg_dump sessions, whether Liquibase holds its lock, and the
+# database's own clock.
+PRECHECK_QUERY = """\
+select json_build_object(
+  'pg_dump', (select count(*) from pg_stat_activity where application_name = 'pg_dump'),
+  'liquibase_table', to_regclass('public.databasechangeloglock') is not null,
+  'now', extract(epoch from now()));
+"""
+LIQUIBASE_QUERY = "select coalesce(bool_or(locked), false) from public.databasechangeloglock;\n"
+
+NAME_WEEK = re.compile(r"^OBS_(\d{8})$")
+NAME_SPAN = re.compile(r"^OBS_(\d{8})_(\d{8})$")  # a closed multi-week slice (plan 3.4)
+
+
+class LayoutError(Exception):
+    """The catalog does not look the way this job expects: stop and let a person look."""
+
+
+@dataclass(frozen=True)
+class Slice:
+    name: str
+    lower: dt.datetime | None  # None = MINVALUE
+    upper: dt.datetime | None  # None = MAXVALUE
+    is_default: bool = False
+    pkey: bool = True
+    leaf: bool = True
+
+
+@dataclass(frozen=True)
+class Plan:
+    future: Slice  # the MAXVALUE slice as it is now
+    ready_until: dt.datetime  # where the finite slices end (= future.lower)
+    new_weeks: tuple[dt.datetime, ...]  # lower bounds of the weeks to add
+
+    @property
+    def new_future(self) -> dt.datetime:
+        return self.new_weeks[-1] + WEEK if self.new_weeks else self.ready_until
+
+
+def _epoch(value: Any) -> dt.datetime | None:
+    return None if value is None else dt.datetime.fromtimestamp(float(value), tz=UTC)
+
+
+def parse_catalog(text: str) -> list[Slice]:
+    """The JSON CATALOG_QUERY prints, as slices ordered by lower bound."""
+    rows = json.loads(text or "[]")
+    return [Slice(r["name"], _epoch(r["lower"]), _epoch(r["upper"]), bool(r["is_default"]),
+                  bool(r["pkey"]), bool(r["leaf"])) for r in rows]
+
+
+def slice_name(lower: dt.datetime) -> str:
+    return "OBS_" + lower.astimezone(UTC).strftime("%Y%m%d")
+
+
+def _day(text: str) -> dt.datetime:
+    return dt.datetime.strptime(text, "%Y%m%d").replace(tzinfo=UTC)
+
+
+def on_grid(t: dt.datetime) -> bool:
+    """A whole number of weeks from ANCHOR, at midnight UTC."""
+    return (t - ANCHOR) % WEEK == dt.timedelta(0)
+
+
+def check_layout(slices: Sequence[Slice]) -> Slice:
+    """Refuse anything but the layout this job knows; returns the MAXVALUE slice.
+
+    Expected: OBS_OLD from MINVALUE, then contiguous slices named for their bounds
+    (OBS_YYYYMMDD for one week, OBS_YYYYMMDD_YYYYMMDD for a closed multi-week slice), and one
+    OBS_FUTURE to MAXVALUE whose lower bound is on the weekly grid. No DEFAULT slice.
+    """
+    if not slices:
+        raise LayoutError("OBSERVATIONS has no partitions")
+    problems: list[str] = []
+    if any(s.is_default for s in slices):
+        problems.append("a DEFAULT partition exists")
+    tops = [s for s in slices if s.upper is None]
+    if len(tops) != 1:
+        problems.append(f"{len(tops)} partitions reach MAXVALUE (expected 1)")
+    bottoms = [s for s in slices if s.lower is None]
+    if len(bottoms) != 1 or bottoms[0].name != "OBS_OLD":
+        problems.append("expected exactly one MINVALUE partition, named OBS_OLD")
+    if problems:
+        raise LayoutError("; ".join(problems))
+    ordered = sorted(slices, key=lambda s: (s.lower is not None, s.lower or ANCHOR))
+    if ordered[-1].upper is not None:
+        problems.append("the MAXVALUE partition is not the last one")
+    for prev, cur in itertools.pairwise(ordered):
+        if prev.upper != cur.lower:
+            problems.append(f"gap or overlap between {prev.name} and {cur.name}")
+    for s in ordered[1:-1]:
+        assert s.lower is not None and s.upper is not None
+        week, span = NAME_WEEK.match(s.name), NAME_SPAN.match(s.name)
+        if week and _day(week[1]) == s.lower and s.upper - s.lower == WEEK:
+            continue
+        if span and _day(span[1]) == s.lower and _day(span[2]) == s.upper:
+            continue
+        problems.append(f"{s.name} does not match its bounds {s.lower:%Y-%m-%d}..{s.upper:%Y-%m-%d}")
+    future = ordered[-1]
+    if future.name != "OBS_FUTURE":
+        problems.append(f"the MAXVALUE partition is {future.name}, not OBS_FUTURE")
+    elif future.lower is None or not on_grid(future.lower):
+        problems.append("OBS_FUTURE does not start a whole number of weeks after 2026-12-22")
+    if problems:
+        raise LayoutError("; ".join(problems))
+    return future
+
+
+def plan_weeks(future: Slice, now: dt.datetime,
+               min_days: int = READY_MIN_DAYS, target_days: int = READY_TARGET_DAYS,
+               max_weeks: int = MAX_WEEKS_PER_RUN) -> Plan:
+    """Which weeks to add: none while min_days are ready, else up to target_days (capped)."""
+    assert future.lower is not None
+    ready = future.lower
+    if ready - now >= dt.timedelta(days=min_days):
+        return Plan(future, ready, ())
+    weeks: list[dt.datetime] = []
+    end = ready
+    while end - now < dt.timedelta(days=target_days) and len(weeks) < max_weeks:
+        weeks.append(end)
+        end += WEEK
+    return Plan(future, ready, tuple(weeks))
+
+
+def _q(name: str) -> str:
+    """A safe double-quoted identifier: only names this job builds or has validated."""
+    if not re.fullmatch(r"OBS_[A-Z0-9_]+", name):
+        raise ValueError(f"refusing identifier {name!r}")
+    return f'public."{name}"'
+
+
+def _ts(t: dt.datetime) -> str:
+    return t.astimezone(UTC).strftime("'%Y-%m-%d %H:%M:%S+00'")
+
+
+def _lit(text: str) -> str:
+    """A SQL string literal (quotes doubled)."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def topup_sql(plan: Plan) -> str:
+    """The one transaction of plan 3.3. Locks first, in the order and modes test 5 measured:
+    DATASTREAMS and FEATURES in SHARE ROW EXCLUSIVE (what CREATE ... PARTITION OF takes on
+    them in PostgreSQL 16; reads of them go on), then OBSERVATIONS in ACCESS EXCLUSIVE (what
+    DROP and CREATE ... PARTITION OF take on it), then OBS_FUTURE in ACCESS EXCLUSIVE (DROP).
+    ONLY: without it LOCK TABLE also locks every slice in turn, and would wait (holding the
+    parent, so writers stall) for an autovacuum on some slice the DDL never touches. OBS_FUTURE
+    is the one slice the DDL does touch, so it is locked by name, in the same loop: a wait for
+    it shares the 5 s budget, is retried and names its holder. Nothing that holds OBS_FUTURE
+    alone (autovacuum, the health check's read) waits for the parent, so this adds no deadlock.
+    All within a 5 s budget, so writers wait at most that long; then every DDL statement runs
+    with the locks already held."""
+    if not plan.new_weeks:
+        raise ValueError("nothing to add")
+    future = plan.future
+    assert future.lower is not None
+    new_names = [slice_name(w) for w in plan.new_weeks] + ["OBS_FUTURE"]
+    lines = [
+        "\\set ON_ERROR_STOP on",
+        "\\set VERBOSITY verbose",
+        "set deadlock_timeout = '50ms';",  # lose any deadlock to FROST's writers (plan 3.2)
+        "set client_connection_check_interval = '1s';",
+        "set statement_timeout = '10s';",
+        "begin;",
+        "set local timezone = 'UTC';",
+        # Take each lock with whatever is left of a 5 s budget (lock_timeout applies per wait,
+        # and there are four tables). On a timeout, say who holds a lock on that table.
+        "do $lock$",
+        "declare",
+        "  deadline timestamptz := clock_timestamp() + interval '5 s';",
+        "  step text[];",
+        "  left_ms int;",
+        "begin",
+        "  foreach step slice 1 in array array[",
+        "      array['public.\"DATASTREAMS\"', 'share row exclusive'],",
+        "      array['public.\"FEATURES\"', 'share row exclusive'],",
+        "      array['public.\"OBSERVATIONS\"', 'access exclusive'],",
+        "      array['public.\"OBS_FUTURE\"', 'access exclusive']] loop",
+        "    left_ms := least(3000, floor(extract(epoch from deadline - clock_timestamp()) * 1000))::int;",
+        "    if left_ms <= 0 then",
+        "      raise exception using errcode = '55P03', message = 'lock budget of 5 s spent before ' || step[1];",
+        "    end if;",
+        "    perform set_config('lock_timeout', left_ms || 'ms', true);",
+        "    begin",
+        "      execute format('lock table only %s in %s mode', step[1], step[2]);",
+        "    exception when lock_not_available then",
+        "      raise exception using errcode = '55P03', message = format('lock on %s not granted in %s ms; held by: %s',",
+        "        step[1], left_ms, (select coalesce(string_agg(format('pid %s %s (%s, xact %s s)', a.pid,",
+        "          coalesce(nullif(a.application_name, ''), a.backend_type), a.state,",
+        "          coalesce(round(extract(epoch from now() - a.xact_start)), 0)), '; '), 'nobody')",
+        "         from pg_stat_activity a where a.pid in (select l.pid from pg_locks l",
+        "           where l.relation = step[1]::regclass and l.granted and l.pid <> pg_backend_pid())));",
+        "    end;",
+        "  end loop;",
+        "end $lock$;",
+        "set local statement_timeout = '2s';",
+        # Re-check under the lock what the job read without it.
+        "do $check$ begin",
+        "  if (select pg_get_expr(c.relpartbound, c.oid) from pg_class c",
+        "      where c.oid = 'public.\"OBS_FUTURE\"'::regclass)",
+        f"     <> {_lit(f'FOR VALUES FROM ({_ts(future.lower)}) TO (MAXVALUE)')} then",
+        "    raise exception 'OBS_FUTURE no longer has the bounds this run read; run again';",
+        "  end if;",
+        "  if exists (select 1 from only public.\"OBS_FUTURE\" limit 1) then",
+        "    raise exception 'OBS_FUTURE holds rows: stop, see plan 3.4';",
+        "  end if;",
+        "end $check$;",
+        'drop table public."OBS_FUTURE";',
+    ]
+    for lo, name in zip(plan.new_weeks, new_names[:-1], strict=True):
+        hi = lo + WEEK
+        lines.append(f'create table {_q(name)} partition of public."OBSERVATIONS" for values from ({_ts(lo)}) to ({_ts(hi)});')
+    lines.append(f'create table {_q("OBS_FUTURE")} partition of public."OBSERVATIONS" '
+                 f"for values from ({_ts(plan.new_future)}) to (maxvalue);")
+    for name in new_names:
+        lines.append(f'alter table {_q(name)} add primary key ("ID");')
+        lines.append(f'create index on {_q(name)} ("FEATURE_ID");')
+    names_sql = ", ".join(f"'{n}'" for n in new_names)
+    # The shape every weekly slice has had since 2026-12-15 (plan section 2).
+    lines += [
+        "do $assert$",
+        "declare r record; bad text[] := '{}';",
+        "begin",
+        f"  for r in select c.oid, c.relname, c.relacl, c.relowner from pg_class c where c.relname in ({names_sql})",
+        "             and c.relnamespace = 'public'::regnamespace loop",
+        "    if not exists (select 1 from pg_index x where x.indrelid = r.oid and x.indisprimary and x.indisvalid) then",
+        "      bad := bad || (r.relname || ': no valid primary key'); end if;",
+        "    if not exists (select 1 from pg_index x join pg_inherits h on h.inhrelid = x.indexrelid",
+        "                   where x.indrelid = r.oid and x.indisvalid and h.inhparent = 'public.\"OBS_DS_PHENTIME\"'::regclass) then",
+        "      bad := bad || (r.relname || ': no valid OBS_DS_PHENTIME leaf'); end if;",
+        "    if not exists (select 1 from pg_index x join pg_attribute a on a.attrelid = x.indrelid and a.attnum = x.indkey[0]",
+        "                   where x.indrelid = r.oid and x.indnatts = 1 and a.attname = 'FEATURE_ID' and x.indisvalid) then",
+        "      bad := bad || (r.relname || ': no FEATURE_ID index'); end if;",
+        "    if (select count(*) from pg_constraint k where k.conrelid = r.oid and k.contype = 'f' and k.conparentid <> 0) <> 2 then",
+        "      bad := bad || (r.relname || ': not exactly 2 inherited foreign keys'); end if;",
+        "    if (select count(*) from pg_trigger t where t.tgrelid = r.oid and t.tgparentid <> 0",
+        "        and t.tgname like 'datastreams_actualization_%') <> 3 then",
+        "      bad := bad || (r.relname || ': not exactly 3 cloned triggers'); end if;",
+        "    if r.relacl is not null then bad := bad || (r.relname || ': has its own grants'); end if;",
+        "    if r.relowner <> (select relowner from pg_class where oid = 'public.\"OBSERVATIONS\"'::regclass) then",
+        "      bad := bad || (r.relname || ': owner differs from OBSERVATIONS'); end if;",
+        "  end loop;",
+        f"  if (select count(*) from pg_class c where c.relname in ({names_sql})",
+        f"      and c.relnamespace = 'public'::regnamespace and c.relispartition) <> {len(new_names)} then",
+        "    bad := bad || 'not every new slice is a partition'::text; end if;",
+        "  if (select partdefid from pg_partitioned_table where partrelid = 'public.\"OBSERVATIONS\"'::regclass) <> 0 then",
+        "    bad := bad || 'a DEFAULT partition exists'::text; end if;",
+        "  if array_length(bad, 1) > 0 then raise exception 'shape check failed: %', array_to_string(bad, '; '); end if;",
+        "end $assert$;",
+        "commit;",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def in_quiet_hours(now: dt.datetime) -> bool:
+    t = now.astimezone(UTC).time()
+    return QUIET_START <= t < QUIET_END
+
+
+def sqlstate(stderr: str) -> str | None:
+    """The SQLSTATE of psql's first ERROR line under VERBOSITY verbose ("ERROR:  55P03: ...")."""
+    m = re.search(r"ERROR:\s+([0-9A-Z]{5}):", stderr)
+    return m[1] if m else None
+
+
+def error_text(stderr: str, limit: int = 500) -> str:
+    """psql's ERROR and DETAIL lines on one line, cut to ``limit``: the SQLSTATE and the message
+    first, without VERBOSITY verbose's CONTEXT and LOCATION. Without an ERROR line (docker or a
+    lost connection), the end of stderr."""
+    keep = [" ".join(line.split()) for line in stderr.splitlines() if re.search(r"\b(ERROR|DETAIL):", line)]
+    return " | ".join(keep)[:limit] if keep else " ".join(stderr.split())[-limit:]
+
+
+def frost_ready(inspect_output: str, now: dt.datetime) -> str | None:
+    """None when FROST runs, is not unhealthy and has been up MIN_FROST_UPTIME; else why not.
+    ``inspect_output``: "running|health|StartedAt" from `docker inspect -f`."""
+    try:
+        running, health, started = inspect_output.strip().split("|", 2)
+    except ValueError:
+        return f"cannot read the FROST container state ({inspect_output.strip()[:60]!r})"
+    if running != "true":
+        return "FROST is not running"
+    if health not in ("healthy", "none"):
+        return f"FROST is {health}"
+    # "2026-12-23T09:40:12.123456789Z": drop the fraction, which fromisoformat on 3.10 rejects
+    started_at = dt.datetime.fromisoformat(re.sub(r"\.\d+", "", started.strip()).replace("Z", "+00:00"))
+    if now - started_at < MIN_FROST_UPTIME:
+        return "FROST started less than 10 minutes ago (Liquibase may still run)"
+    return None
+
+
+# ---------------------------------------------------------------------------- side effects
+
+Runner = Callable[[Sequence[str], str], subprocess.CompletedProcess[str]]
+
+
+def _run(command: Sequence[str], stdin: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(list(command), input=stdin, capture_output=True, text=True, timeout=120)
+
+
+def psql_command(container: str) -> list[str]:
+    # The user and database are read inside the container from its environment; nothing here
+    # names or prints them, and the SQL goes in on stdin, never on a command line.
+    return ["docker", "exec", "-i", container, "sh", "-c",
+            'exec psql -X -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -']
+
+
+def psql(container: str, sql: str, run: Runner | None = None) -> str:
+    r = (run or _run)(psql_command(container), sql)
+    if r.returncode != 0:
+        raise RuntimeError(f"psql exit {r.returncode}: {error_text(r.stderr, 400)}")
+    return r.stdout.strip()
+
+
+def write_status(path: Path, status: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".partitions.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(status, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def read_status(path: Path) -> dict[str, Any]:
+    """The previous run's status, or {} when there is none or it is unreadable."""
+    try:
+        previous = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return previous if isinstance(previous, dict) else {}
+
+
+def carry_forward(status: dict[str, Any], previous: dict[str, Any],
+                  clock: Callable[[], dt.datetime] | None = None) -> dict[str, Any]:
+    """Add what server_health.py needs across runs. ``last_progress``: real time of the last OK or
+    NOOP, so a job that skips day after day is reported after three days. ``first_run``: real time
+    of the first status written, so the three days also hold before any OK or NOOP.
+    ``unresolved_fail``: the last FAIL's message while only SKIPs have followed it, so a SKIP does
+    not silence a FAIL."""
+    real_now = (clock or (lambda: dt.datetime.now(UTC)))().isoformat(timespec="seconds")
+    out = dict(status)
+    out["first_run"] = previous.get("first_run") or real_now
+    if status["result"] in ("OK", "NOOP"):
+        out["last_progress"] = real_now
+        out.pop("unresolved_fail", None)
+        return out
+    out["last_progress"] = previous.get("last_progress")
+    if status["result"] == "SKIP":
+        fail = previous.get("message") if previous.get("result") == "FAIL" else previous.get("unresolved_fail")
+        if fail:
+            out["unresolved_fail"] = fail
+    return out
+
+
+def log(message: str) -> None:
+    print(f"frost-partitions: {message}", flush=True)
+
+
+def execute_topup(plan: Plan, container: str, run: Runner | None = None,
+                  sleep: Callable[[float], None] | None = None,
+                  tries: int = TRIES, wait: float = RETRY_SECONDS) -> tuple[bool, int, str, bool]:
+    """Run the transaction, retrying lock and deadlock failures.
+
+    Returns (committed, tries used, last error, rolled back). "Rolled back" is only claimed when
+    psql stopped the script on a SQL error (exit 3 with a SQLSTATE): then the transaction never
+    reached COMMIT. A lost connection, a docker failure or a timeout leaves the outcome open, and
+    the caller reads the catalog to find out."""
+    run, sleep = run or _run, sleep or time.sleep
+    sql = topup_sql(plan)
+    last = ""
+    for attempt in range(1, tries + 1):
+        started = time.monotonic()
+        try:
+            r = run(psql_command(container), sql)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            last = f"{type(exc).__name__} after {time.monotonic() - started:.0f}s running psql"
+            log(f"try {attempt}: {last}")
+            return False, attempt, last, False
+        took = time.monotonic() - started
+        if r.returncode == 0:
+            log(f"try {attempt}: committed in {took:.2f}s")
+            return True, attempt, "", False
+        state = sqlstate(r.stderr)
+        last = error_text(r.stderr)
+        log(f"try {attempt}: failed after {took:.2f}s (exit {r.returncode}, SQLSTATE {state}): {last}")
+        if r.returncode != 3 or state is None:
+            return False, attempt, f"exit {r.returncode}: {last}", False
+        if state not in RETRY_SQLSTATES:
+            return False, attempt, last, True
+        if attempt < tries:
+            sleep(wait)
+    return False, tries, last, True
+
+
+def main(argv: Sequence[str]) -> int:
+    ap = argparse.ArgumentParser(prog="frost-partitions", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--execute", action="store_true", help="change the database (default: dry run)")
+    ap.add_argument("--now", help="pretend it is this UTC time (tests and rehearsals only)")
+    ap.add_argument("--container", default=DB_CONTAINER)
+    ap.add_argument("--frost-container", default=FROST_CONTAINER)
+    ap.add_argument("--status-file", type=Path, default=STATUS_FILE)
+    ap.add_argument("--lock-file", type=Path, default=LOCK_FILE)
+    args = ap.parse_args(argv)
+    now = (dt.datetime.fromisoformat(args.now.replace("Z", "+00:00")).astimezone(UTC)
+           if args.now else dt.datetime.now(UTC))
+    status: dict[str, Any] = {"execute": args.execute, "time": now.isoformat(timespec="seconds")}
+
+    def finish(result: str, message: str, **extra: Any) -> int:
+        status.update(result=result, message=message, **extra)
+        log(f"{result}: {message}")
+        if not args.execute:  # a dry run only prints: looking must not clear a FAIL
+            return 1 if result == "FAIL" else 0
+        try:
+            write_status(args.status_file, carry_forward(status, read_status(args.status_file)))
+        except OSError as exc:
+            log(f"cannot write {args.status_file}: {type(exc).__name__}")
+            return 1
+        return 1 if result == "FAIL" else 0
+
+    if in_quiet_hours(now):
+        return finish("SKIP", "02:45-06:30 UTC belongs to the backups")
+    import fcntl  # here, so the helpers above import anywhere (tests)
+
+    args.lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(args.lock_file, "w")  # noqa: SIM115 - held for the whole run
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return finish("SKIP", "another frost-upkeep job holds the lock")
+
+    try:
+        slices = parse_catalog(psql(args.container, CATALOG_QUERY))
+        future = check_layout(slices)
+    except LayoutError as exc:
+        return finish("FAIL", f"unexpected partition layout: {exc}")
+    except Exception as exc:  # the type and psql's message only
+        return finish("FAIL", f"cannot read the catalog ({type(exc).__name__}: {exc})")
+    plan = plan_weeks(future, now)
+    status.update(ready_until=plan.ready_until.isoformat(),
+                  days_ready=round((plan.ready_until - now) / DAY, 1),
+                  slices=len(slices))
+    if not plan.new_weeks:
+        return finish("NOOP", f"{status['days_ready']} days ready (top-up below {READY_MIN_DAYS})")
+    names = [slice_name(w) for w in plan.new_weeks]
+    status.update(would_add=names, new_future=plan.new_future.isoformat())
+    summary = (f"add {', '.join(names)}; OBS_FUTURE from {plan.new_future:%Y-%m-%d} "
+               f"({status['days_ready']} days ready now, {(plan.new_future - now) / DAY:.1f} after)")
+
+    try:
+        pre = json.loads(psql(args.container, PRECHECK_QUERY))
+        liquibase_locked = (psql(args.container, LIQUIBASE_QUERY) == "t") if pre["liquibase_table"] else None
+        has_rows = psql(args.container, 'select exists (select 1 from only public."OBS_FUTURE" limit 1);') == "t"
+        r = _run(["docker", "inspect", "-f",
+                  "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.StartedAt}}",
+                  args.frost_container], "")
+        # real time, not --now: this is about the container, not the calendar
+        frost = frost_ready(r.stdout, dt.datetime.now(UTC)) if r.returncode == 0 else f"no container {args.frost_container}"
+    except Exception as exc:
+        return finish("FAIL", f"pre-checks could not run ({type(exc).__name__}: {exc})")
+    if has_rows:
+        return finish("FAIL", "OBS_FUTURE holds rows: nothing changed; see plan 3.4 (manual)")
+    if liquibase_locked is None:
+        return finish("FAIL", "public.databasechangeloglock is missing: is this FROST's database?")
+    if not args.execute:
+        waits = [w for w, bad in (("pg_dump runs", pre["pg_dump"]), ("Liquibase lock held", liquibase_locked),
+                                   (frost, frost)) if bad]
+        return finish("DRYRUN", summary + (f"; would wait: {', '.join(map(str, waits))}" if waits else ""))
+    if pre["pg_dump"]:
+        return finish("SKIP", f"{pre['pg_dump']} pg_dump session(s) running")
+    if liquibase_locked:
+        return finish("SKIP", "Liquibase holds databasechangeloglock")
+    if frost:
+        return finish("SKIP", frost)
+
+    log(f"executing: {summary}")
+    ok, used, err, rolled_back = execute_topup(plan, args.container)
+    status["tries"] = used
+    if not ok and rolled_back:
+        return finish("FAIL", f"top-up not committed after {used} tries, nothing changed: {err}")
+    # Verify from the catalog: not on the transaction's word, nor on psql's when it ended unclearly.
+    head = "committed" if ok else f"try {used} ended unclearly ({err})"
+    try:
+        after = check_layout(parse_catalog(psql(args.container, CATALOG_QUERY)))
+    except Exception as exc:
+        return finish("FAIL", f"{head}; the check afterwards failed ({type(exc).__name__}: {exc})")
+    if after.lower != plan.new_future:
+        assert after.lower is not None
+        # After a timeout, psql may still run inside the container (only the docker CLI was
+        # killed) and commit later; the next run reads the catalog again and settles it.
+        late = "; a psql still running may yet commit, the next run will tell" if not ok else ""
+        return finish("FAIL", f"{head}; OBS_FUTURE starts {after.lower:%Y-%m-%d} at the check, "
+                              f"not {plan.new_future:%Y-%m-%d}{late}")
+    if not ok:
+        log(f"{head}, but the catalog shows the new slices: it committed")
+        status["unclear"] = err
+    status.update(added=names, ready_until=plan.new_future.isoformat(),
+                  days_ready=round((plan.new_future - now) / DAY, 1))
+    return finish("OK", summary)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

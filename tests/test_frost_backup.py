@@ -38,7 +38,8 @@ def _setup(tmp_path: Path, n_full: int, n_meta: int) -> tuple[Path, Path, dict[s
     bindir.mkdir()
     payload = tmp_path / "payload.dump"
     payload.write_bytes(PAYLOAD)
-    _stub(bindir, "ssh", f'cat "{payload}"')  # stands in for the remote pg_dump
+    # Stands in for the remote pg_dump, and keeps the remote command line for the tests to read.
+    _stub(bindir, "ssh", f'printf "%s" "${{@: -1}}" > "{tmp_path / "ssh-command"}"; cat "{payload}"')
     _stub(bindir, "docker", "exit 0")  # stands in for pg_restore --list
     _stub(bindir, "logger", "exit 0")
     _stub(bindir, "df", "echo Avail; echo 999999999999999")  # free-space guard passes on any disk
@@ -124,3 +125,27 @@ def test_a_week_of_nights_keeps_two_fulls(tmp_path: Path):
     assert len(set(fulls) - set(seeded["full"])) == 1  # plus the one this week wrote
     assert len(set(metas) - set(seeded["meta"])) == 3  # all three metas this week wrote survive
     assert set(seeded["meta"][:3]).isdisjoint(metas)  # the three oldest made room
+
+
+def _remote_argv(tmp_path: Path) -> list[str]:
+    """The pg_dump command line as the remote shell will split it."""
+    return shlex.split((tmp_path / "ssh-command").read_text())
+
+
+@pytest.mark.parametrize("mode", ["meta", "full"])
+def test_dumps_leave_out_the_retention_work_schemas(tmp_path: Path, mode: str):
+    """protects=a half-built keeper (obs_stage) never lands in a dump, and a retired slice (obs_retired) never
+    lands in the meta dump (up to 53 GB on server 1's disk); the full keeps obs_retired, the way back until the
+    drop (plan 6.2); fails_when=an exclusion is dropped, lands in the wrong mode or is mangled by the remote
+    shell's quoting."""
+    script, _dest, env = _setup(tmp_path, n_full=2, n_meta=14)
+
+    r = _run(script, mode, env)
+
+    assert r.returncode == 0, r.stdout + r.stderr
+    argv = _remote_argv(tmp_path)
+    assert argv[argv.index("nice"):argv.index("pg_dump") + 1] == ["nice", "-n", "19", "ionice", "-c3", "pg_dump"]
+    assert "--exclude-schema=obs_stage" in argv
+    assert ("--exclude-schema=obs_retired" in argv) is (mode == "meta")
+    expected_table = ['--exclude-table-data-and-children=public."OBSERVATIONS"'] if mode == "meta" else []
+    assert [a for a in argv if a.startswith("--exclude-table")] == expected_table

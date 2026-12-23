@@ -116,6 +116,13 @@ excl=""
 # 16.4, and an older one would reject the flag and fail the run loudly, which is the safe way
 # round. Only the DATA is excluded, so the restored meta keeps the full partitioned structure.
 [ "$mode" = meta ] && excl="--exclude-table-data-and-children='public.\"OBSERVATIONS\"'"
+# The retention job (docs/designs/frost-partition-upkeep.md, Part B) builds a slice in schema
+# obs_stage and parks a removed one in obs_retired for 14 days. Neither belongs in a dump: a
+# half-built copy restores as junk, and a retired slice is data we chose to remove (meta would
+# swell to its size). The full dump keeps obs_retired: until the drop, it is the way back.
+# A pattern that matches no schema is fine for --exclude-schema, so this is safe before Part B.
+excl="$excl --exclude-schema=obs_stage"
+[ "$mode" = meta ] && excl="$excl --exclude-schema=obs_retired"
 
 start=$(date +%s)
 # nice/ionice run INSIDE the container, around pg_dump itself: niceness is not inherited across

@@ -84,6 +84,16 @@ echo '*/15 * * * * root /usr/local/sbin/server-health frost 2>&1 | logger -t ser
 
 Results: `journalctl -t server-health`. After moving to a bigger disk, raise `MIN_FREE_GB`.
 
+On the FROST server it also runs the `partitions` check:
+- the weekly `OBSERVATIONS` slices must reach at least 21 days ahead;
+- no slice may lack its primary key or time index, and there is no DEFAULT slice;
+- `OBS_FUTURE` holds no rows;
+- the database logged no `no partition of relation` in the last 16 minutes;
+- the last [`frost-partitions`](frost/README.md#weekly-partitions-frost-partitions) `--execute` run did not FAIL, nor only SKIP since a FAIL, and is less than 50 hours old;
+- the job finished a run (OK or NOOP) in the last 74 hours, or, before its first one, within 74 hours of its first `--execute` run; so a job that skips day after day is reported within three days.
+
+Install this version after the first `frost-partitions --execute` run. Installed earlier, it says nothing about the job while `/var/lib/frost-upkeep` does not exist, and "has never run" every 15 minutes once it does. It also reports today's slices, which end on 2027-01-19, from 2026-12-29 on.
+
 ## Backups
 
 The FROST database is dumped **from the connector host, never on the FROST host**: that disk is

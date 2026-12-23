@@ -15,9 +15,51 @@ back after a rebuild.
 | [`progress.sql`](progress.sql) | A running build and the session it waits for. Read-only. |
 | [`frost-backup`](frost-backup) | Dumps this database, run **on server 1** so nothing is written here. |
 | [`frost-restore-test`](frost-restore-test) | Restores the newest meta dump into a throwaway PostgreSQL and counts it. |
-| [`frost-log-cleanup`](frost-log-cleanup) | Deletes FROST request logs older than 2 days (`-mtime +1`), daily. |
+| [`frost-log-cleanup`](frost-log-cleanup) | Deletes FROST request logs older than 7 days (`-mtime +6`), daily. |
 | [`frost-offsite`](frost-offsite) | Pushes the backups to the Hetzner Storage Box with restic, run **on server 1**. |
+| [`frost-partitions`](frost-partitions) | Adds weekly `OBSERVATIONS` slices ahead of time, daily at 09:30 UTC from [`frost-partitions.cron`](frost-partitions.cron). Dry run unless `--execute`. |
+| [`partition-test/`](partition-test/README.md) | A local copy of this stack to test `frost-partitions` under load, with the results. |
 | [`rescale-runbook.md`](rescale-runbook.md) | How to move this server to a bigger disk: decisions, the clean stop, the console steps, verification. |
+
+## Weekly partitions: `frost-partitions`
+
+`"OBSERVATIONS"` is split into weekly slices plus an empty catch-all `OBS_FUTURE`. A row whose time falls in no slice would be rejected, and rows in `OBS_FUTURE` make it hard to split later, so weeks must exist before their data arrives. [`frost-partitions`](frost-partitions) keeps at least 42 days of weekly slices ready.
+- When fewer are ready, it adds weeks (at most 6 a run) until at least 70 days are ready.
+- It does that in one transaction of under a second: lock, drop the empty `OBS_FUTURE`, create the weeks, create `OBS_FUTURE` again.
+- On most days it does nothing.
+
+The plan, with what each check guards against, is [`docs/designs/frost-partition-upkeep.md`](../../docs/designs/frost-partition-upkeep.md), Part A. Local test results are in [`partition-test/`](partition-test/README.md).
+
+It skips (exit 0, status SKIP) at these times:
+- between 02:45 and 06:30 UTC;
+- while a `pg_dump` runs;
+- within 10 minutes of a FROST start;
+- while Liquibase holds its lock.
+
+It ends with FAIL (exit 1, also without `--execute`) in these cases, and changes nothing:
+- the layout is not what it expects;
+- `OBS_FUTURE` holds rows (plan §3.4 says what to do then);
+- the locks are not granted within 10 tries, 60 s apart.
+
+When psql or docker ends without a clear answer (a lost connection, a killed `docker exec`, a timeout), the job does not claim "nothing changed". It reads the catalog, reports OK if the new slices are there, and FAIL with what it found if not. After a timeout only the docker CLI is killed: psql may still run inside the container and commit later. The FAIL then says so, and the next day's run reads the catalog again (NOOP if it did commit).
+
+Each `--execute` run writes `/var/lib/frost-upkeep/partitions.json`, which the `partitions` check of [`server_health.py`](../server_health.py) reads. A dry run only prints, so looking after a FAIL does not clear it. The file also keeps when the job first ran, when it last finished a run (OK or NOOP), and a FAIL that only SKIPs have followed; the health check reports a FAIL, and three days without a finished run.
+
+**Install order on server 2** (as root; the server clock is UTC). Each step needs the owner's OK, because `--execute` writes to the FROST database:
+
+```bash
+git -C /opt/frost/sensorthings-testbed-connector pull --ff-only
+cd /opt/frost/sensorthings-testbed-connector/deploy/frost
+install -m 755 frost-partitions /usr/local/sbin/frost-partitions
+install -d -m 755 /var/lib/frost-upkeep
+frost-partitions                     # dry run: prints what it would add; changes nothing
+frost-partitions --execute           # the first top-up, owner watching (plan gate G1)
+install -m 644 frost-partitions.cron /etc/cron.d/frost-partitions
+```
+
+Install the job first and the `partitions` health check (a new `server_health.py`) after its first `--execute` run. Today's slices end on 2027-01-19, so before the first top-up the check reports "slices end in N days" from 2026-12-29 on, and once `/var/lib/frost-upkeep` exists it reports "has never run" until that run. Installing the job before 2027-01-12 is safe, but it adds weeks at once: fewer than 42 days are ready from now on.
+
+Results: `journalctl -t frost-partitions`, and the status file.
 
 ## OBS_DS_PHENTIME
 
