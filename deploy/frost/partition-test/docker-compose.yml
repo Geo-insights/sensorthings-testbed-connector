@@ -1,0 +1,41 @@
+# Local copy of server 2's FROST stack for testing frost-partitions: same images, same database
+# timeout, the 2026-12-22 partition layout rebuilt by layout.sql. Nothing here touches a server.
+# Usage: see README.md in this folder.
+name: frost-parttest
+
+services:
+  frost-db:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: frost-parttest-db
+    environment:
+      POSTGRES_DB: sensorthings
+      POSTGRES_USER: sensorthings
+      POSTGRES_PASSWORD: sensorthings
+    command: ["postgres", "-c", "max_wal_size=1GB", "-c", "max_locks_per_transaction=64"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sensorthings"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  frost-server:
+    image: fraunhoferiosb/frost-server:2.8.2
+    container_name: frost-parttest-server
+    depends_on:
+      frost-db:
+        condition: service_healthy
+    environment:
+      serviceRootUrl: http://localhost:18091/FROST-Server
+      persistence_db_driver: org.postgresql.Driver
+      persistence_db_url: jdbc:postgresql://frost-db:5432/sensorthings
+      persistence_db_username: sensorthings
+      persistence_db_password: sensorthings
+      persistence_autoUpdateDatabase: "true"
+      persistence_db_maximumConnection: "8"
+    ports:
+      - "127.0.0.1:18091:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/FROST-Server/v1.1/ || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60

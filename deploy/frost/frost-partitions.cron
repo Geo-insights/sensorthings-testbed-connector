@@ -1,0 +1,4 @@
+# /etc/cron.d/frost-partitions on server 2 (FROST). Install with the job: deploy/frost/README.md.
+# Daily at 09:30 UTC, outside the backup hours; on most days it does nothing (NOOP).
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+30 9 * * * root /usr/local/sbin/frost-partitions --execute 2>&1 | logger -t frost-partitions

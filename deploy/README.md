@@ -84,6 +84,15 @@ echo '*/15 * * * * root /usr/local/sbin/server-health frost 2>&1 | logger -t ser
 
 Results: `journalctl -t server-health`. After moving to a bigger disk, raise `MIN_FREE_GB`.
 
+On the FROST server it also runs the `partitions` check:
+- the weekly `OBSERVATIONS` slices must reach at least 21 days ahead;
+- no slice may lack its primary key or time index, and there is no DEFAULT slice;
+- `OBS_FUTURE` holds no rows;
+- the database logged no `no partition of relation` in the last 16 minutes;
+- the last [`frost-partitions`](frost/README.md#weekly-partitions-frost-partitions) run did not FAIL and is less than 50 hours old.
+
+Install this version only after `frost-partitions` has run once. Before that, the check reports from 2026-12-29 on.
+
 ## Backups
 
 The FROST database is dumped **from the connector host, never on the FROST host**: that disk is
