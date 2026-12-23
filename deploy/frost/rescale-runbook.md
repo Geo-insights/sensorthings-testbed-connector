@@ -2,8 +2,8 @@
 
 `49.12.222.122` (`geo-insights-frost`) runs the whole FROST stack from `/opt/frost`: the
 PostgreSQL/PostGIS database, FROST-Server 2.8.2, the MCP server and Caddy. Its single 80 GB
-disk was **82 % full on 2026-12-16** (14 GB free) and grows about **0.5 GB/day**. At that rate
-free space crosses the 6 GB `MIN_FREE_GB` alert floor around **2027-01-01** and the disk fills
+disk was **82 % full on 2026-12-16** (14 GB free) and grew about **0.5 GB/day** then. At that rate
+free space would have crossed the 6 GB `MIN_FREE_GB` alert floor around **2027-01-01** and the disk filled
 completely around **2027-01-13** — both before `OBS_OLD` can be dropped (2027-01-26). Every
 cheaper lever has been measured and spent: see
 [`../../docs/designs/lasting-sensor-storage.md`](../../docs/designs/lasting-sensor-storage.md).
@@ -21,6 +21,8 @@ running untouched.
 
 > Every fact below was measured on the two servers on **2026-12-16** unless marked UNKNOWN or
 > dated otherwise. Re-check the ones marked **CHECK AGAIN** on the day; the rest are structural.
+> **Where the 2026-12-22 pre-check results (end of §2) differ from an older figure, the 12-22
+> results win.** In short: ~13.7 GB free, 0.16–0.26 GB/day, floor ~2027-01-22 to 02-08.
 >
 > **Run every command here from Git Bash or WSL, never PowerShell.** They use heredocs, `$(…)`,
 > single-quoted remote commands and `&&` chains. PowerShell 5.1 — what this laptop has — parses
@@ -37,6 +39,17 @@ shape of a **CPX22**. The instance metadata and DMI do not expose the plan name,
 80 GB types exist, so **the console is the only authority**. Open the server
 in the Hetzner Cloud Console → *Rescale* and read the current type off the dialog before
 picking a target.
+
+**Corrected 2026-12-23: the rescale page header read CPX22**, as the host facts suggested; the
+CX22 reading below was a misread. Rescaled to CPX32 the same morning (§3.10).
+
+**Read in the console 2026-12-21 (owner): the current type is CX22**, not CPX22. The host facts
+behind it: 2 vCPU AMD EPYC-Genoa, 3.7 GiB RAM, 80 GB disk, fsn1-dc14. CX22 is not in the price
+list below (that list was fetched 12-16 and is incomplete); what matters is that the console
+calls it CX22, so §3.0 and §3.4 expect **CX22**. The target stays **CPX32** (4 vCPU / 8 GB /
+160 GB), which the owner saw in stock in fsn1-dc14 on 12-21. Hetzner only restricts rescale by
+architecture, and CX and CPX are both x86, so CX22 → CPX32 should be offered; §3.0 is where
+that is confirmed in the dialog itself.
 
 Verified from Hetzner's own pages (2026-12-16): CPX22 = 2 vCPU AMD / 4 GB / 80 GB,
 €16.99/mo in HEL1 and €19.99/mo in NBG1. CPX32 = 4 vCPU / 8 GB / 160 GB, €30.49 / €35.99.
@@ -172,8 +185,8 @@ verification, with `docker-ce` in the queue. §2.7 masks them for the window.
 
 **A midday or early-evening UTC window clears the rest.** Do it on a weekday so someone is
 awake, and early enough in the month that the disk still has headroom: the floor is
-**2027-01-01**, when free space crosses `MIN_FREE_GB` and `server-health` starts alerting on
-its own.
+**2027-01-01** at the 12-16 rate (~01-22 to 02-08 at the 12-22 rate, §2.8), when free space
+crosses `MIN_FREE_GB` and `server-health` starts alerting on its own.
 
 **One date gate:** the hardened `frost-backup` was installed by hand on 2026-12-16 10:31Z and
 its **first scheduled run is 2026-12-17 03:20Z**. Let that run and confirm
@@ -191,7 +204,7 @@ Chosen on 2026-12-16 and in the calendar:
 | When (UTC) | What | Runbook |
 |---|---|---|
 | **Mon 2026-12-21, 10:00** | Compose + boot changes, two days of soak — **done 18:02–18:04Z**, ~1.6 days of soak | §2.6, §2.7 |
-| **Tue 2026-12-22, 15:00** | Pre-checks | §2.1–2.5 |
+| **Tue 2026-12-22, 15:00** | Pre-checks, plus the partition boundary that passed at 00:00Z — **done 15:01–15:08Z, all pass** (results at the end of §2) | §2.1–2.5, §2.8 |
 | **Wed 2026-12-23, 09:00–11:00** | **The window** | §3, §4 |
 
 Why this date and not another:
@@ -211,7 +224,8 @@ Why this date and not another:
   same day.
 - **Not 12-25/26, and not 12-28/29.** Christmas, and 12-28 already carries the FROST
   data-repair archive deletion.
-- **Comfortably before the floor.** At the measured 0.50 GB/day the disk is at roughly 10.5 GB
+- **Comfortably before the floor.** (12-22: 13.7 GB free and 0.16–0.26 GB/day, so a month or
+  more of margin; the 12-16 estimate follows.) At the measured 0.50 GB/day the disk is at roughly 10.5 GB
   free on 12-23 — about nine days of margin before `MIN_FREE_GB`, and three weeks before the
   disk fills.
 - **09:00–11:00 UTC** is clear of every cron row above, inside Hetzner's support hours for
@@ -243,17 +257,32 @@ dumps; server 1 had 23 GB free of 38 GB. Retention is `KEEP_FULL=2` / `KEEP_META
 `MIN_FREE_GB=4`, so it prunes itself. **Do not delete anything in `/var/backups/frost` — that
 full dump is the only local copy.**
 
+**Update 2026-12-22: in practice only one full is ever on disk overnight.** `stale_dumps()` in
+`frost-backup` lists *both* the full and the meta line on every run, whatever the mode. So the
+daily 03:20Z meta run also trims the fulls to `KEEP_FULL-1` = 1. "2 kept" is true only from a
+Sunday full until the next morning's meta run. That is how the 12-15 full disappeared: the
+12-21 03:20Z meta run deleted it, and nothing was removed by hand. Fixing it (prune only the
+mode being written) is a separate change to `deploy/frost/frost-backup`, not part of this window.
+For the window it means: after 3.1 there are two fulls (12-20 and 12-23) until 12-24 03:20Z.
+
 > **Open item, and it is the owner's call: a full `pg_restore` of this dump has never been
 > timed.** The weekly restore test only restores the ~2 MB meta dump. The real recovery-time
 > objective is therefore UNKNOWN. Decide whether to measure it (on server 1, which has 23 GB
 > free — it needs more than that for a full restore, so this needs planning) or to accept an
 > unmeasured RTO before going ahead.
+>
+> **Decided 2026-12-21: the owner accepts the unmeasured RTO.**
 
 **2.2 — Nothing heavy is running in the database.** `pg_stat_progress_vacuum`,
 `pg_stat_progress_analyze` and `pg_stat_progress_create_index` were all empty on 2026-12-16,
 and no index was invalid or building.
 
-**CHECK AGAIN, and this one has a deadline:** `OBS_OLD` has `n_mod_since_analyze = 8,137,523`
+**DONE, no longer due (2026-12-22):** the autoanalyze below ran on 2026-12-20 15:03:48Z, and
+since the 00:00Z partition boundary `OBS_OLD` takes no new rows, so it will not come due again
+(results table, row 3). The "abandon if running" rule now applies only to work on `OBS_OLD`.
+Small autovacuums on `DATASTREAMS` and `OBS_20261222` are routine; let them be. Kept for history:
+
+~~**CHECK AGAIN, and this one has a deadline:**~~ `OBS_OLD` has `n_mod_since_analyze = 8,137,523`
 against an autoanalyze threshold of about **10.0 M**, with `last_autoanalyze` NULL. **An
 autoanalyze of the 38 GB `OBS_OLD` is due within roughly 2–3 days of 2026-12-16.** It adds
 heavy read I/O. If it is running when you want to stop, **wait it out — do not kill it.** If
@@ -299,6 +328,10 @@ for the duration (needs the owner's account), or pre-announce the email so it is
 for a second incident. **Do not disable the cron on server 2 as a suppression method — cron
 comes back with the host and you will forget to put it back.**
 
+> **Decided 2026-12-21:** the owner handles the alert pause or announcement (§2.4) and the
+> consumer notice (§2.5). Before 09:00Z, write here whether the Healthchecks.io check was
+> paused and by whom, so §8 knows what to undo: ________
+
 **2.5 — Know what else goes dark.** Everything on `49.12.222.122` stops together:
 
 | Consumer | Symptom during the window |
@@ -313,11 +346,12 @@ The platform's alert engine **skips its run when FROST cannot be asked**, so the
 opens no offline alerts or customer webhooks. The tail is the risk: the offline rule is
 `max(interval × 3, 30 min)` of silence, and replay lag of up to ~2 h can make sensors look
 30–60+ min stale *after* FROST is back, when the engine is running again. Whether the alert
-loop runs in production (`BACKGROUND_WORKERS`) is UNKNOWN — check, or pause alert evaluation
-for the afternoon.
+loop runs in production (`BACKGROUND_WORKERS`) was UNKNOWN. **Checked 2026-12-22 ~15:30Z:**
+`BACKGROUND_WORKERS=off` on `geo-insights-api-52` (platform staging, the only platform
+deployment), so the alert engine does not run at all and the tail risk does not apply.
 
-Monitoring's own legacy alert loop is off (`ALERTS_ENABLED=false`, from project notes, not
-re-verified).
+Monitoring's own legacy alert loop is off: `ALERTS_ENABLED=false` and
+`MAINTENANCE_ENABLED=false` on `geo-insights-monitoring-1`, **checked 2026-12-22**.
 
 **2.6 — Make the two compose changes now, days early, not in the window.** They were first
 written as a step inside the window. That is wrong for the one that matters:
@@ -464,12 +498,220 @@ as above; both timers `masked` / `inactive` after `reset-failed`. The last `apt-
 run was 2026-12-21 06:53Z and installed nothing that restarted Docker (all containers were up
 3–8 days at 18:00Z).
 
+**2.8 — The 2026-12-22 partition boundary passed cleanly.** At 00:00Z on 12-22 new rows stopped
+going into `OBS_OLD` and started going into `OBS_20261222` (the bounds come from `2_switch.sql`
+in `docs/designs/lasting-sensor-storage/`). This is the reason the window is not on 12-22: if
+the boundary broke something, find out on its own day, not mixed up with a reboot. Everything
+below reads the catalog, the statistics views and the logs. **No `count(*)` or `max()` on any
+partition**; the one-minute insert sample comes from `pg_stat_user_tables`.
+
+```bash
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
+  'docker exec -i frost-frost-db-1 psql -X -U sensorthings -d sensorthings -P pager=off -f -' <<'SQL'
+SET statement_timeout = '90s';
+-- a. Bounds: OBS_OLD ends where OBS_20261222 starts, no gap
+SELECT c.relname, pg_get_expr(c.relpartbound, c.oid) AS bounds
+FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+WHERE i.inhparent = 'public."OBSERVATIONS"'::regclass ORDER BY 1;
+-- b. Where new rows land, over 60 s (psql variables, no temp table)
+SELECT clock_timestamp() AS t0,
+       max(n_tup_ins) FILTER (WHERE relname = 'OBS_OLD')      AS old0,
+       max(n_tup_ins) FILTER (WHERE relname = 'OBS_20261222') AS new0
+FROM pg_stat_user_tables \gset
+SELECT pg_sleep(60);
+SELECT round(extract(epoch FROM clock_timestamp() - :'t0'::timestamptz)) AS secs,
+       max(n_tup_ins) FILTER (WHERE relname = 'OBS_OLD')      - :old0 AS old_60s,
+       max(n_tup_ins) FILTER (WHERE relname = 'OBS_20261222') - :new0 AS new_60s
+FROM pg_stat_user_tables;
+SELECT relname, n_live_tup, last_autoanalyze, pg_size_pretty(pg_total_relation_size(relid)) AS total
+FROM pg_stat_user_tables WHERE relname = 'OBS_20261222';
+-- c. Its indexes are valid, and the time index hangs under the parent OBS_DS_PHENTIME
+SELECT ic.relname AS index_name, i.indisvalid, i.indisready,
+       (SELECT p.relname FROM pg_inherits h2 JOIN pg_class p ON p.oid = h2.inhparent
+        WHERE h2.inhrelid = ic.oid) AS attached_to
+FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+WHERE i.indrelid = 'public."OBS_20261222"'::regclass ORDER BY 1;
+-- d. The DATASTREAMS triggers on the new partition are clones from the parent
+SELECT tgname, tgparentid <> 0 AS is_clone FROM pg_trigger
+WHERE NOT tgisinternal AND tgrelid = 'public."OBS_20261222"'::regclass ORDER BY 1;
+-- e. Those triggers still move DATASTREAMS forward
+SELECT count(*) FILTER (WHERE "PHENOMENON_TIME_END" > now() - interval '1 hour') AS ds_fresh_1h,
+       count(*) FILTER (WHERE "PHENOMENON_TIME_END" >= '2026-12-22')            AS ds_since_boundary
+FROM "DATASTREAMS";
+-- f. "Latest value" reads walk the partitions newest-first by index, no Seq Scan on any
+--    OBSERVATIONS partition (the InitPlan's Seq Scan on DATASTREAMS, ~21k rows, is expected)
+EXPLAIN SELECT "ID" FROM "OBSERVATIONS"
+WHERE "DATASTREAM_ID" = (SELECT "ID" FROM "DATASTREAMS"
+                         ORDER BY "PHENOMENON_TIME_END" DESC NULLS LAST LIMIT 1)
+ORDER BY "PHENOMENON_TIME_START" DESC LIMIT 1;
+SQL
+
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 '
+  echo "no-partition errors: $(docker logs --since 2026-12-21T23:55:00Z frost-frost-db-1 2>&1 | grep -c "no partition of relation")"
+  docker logs --since 2026-12-21T23:55:00Z frost-frost-db-1 2>&1 | grep -E "ERROR|FATAL|PANIC" \
+    | sed -E "s/^[0-9-]+ [0-9:.]+ UTC \[[0-9]+\] //" | cut -c1-140 | sort | uniq -c | sort -rn | head
+  echo "frost-server SQL errors: $(docker logs --since 2026-12-21T23:55:00Z frost-frost-server-1 2>&1 | grep -cE "PSQLException|no partition|transaction is aborted")"
+  df -B1 / | tail -1'
+ssh -i ~/.ssh/id_hetzner root@168.119.181.157 'bash -s' <<'EOF'
+L=$(docker logs --since 2026-12-22T00:00:00Z geo-insights-connector-1 2>&1)
+echo "push failures: $(printf '%s\n' "$L" | grep -cE 'CreateObservations (HTTP [0-9]+|response errors)|Batch request to .* returned|Circuit open(ed)? for|observations accepted')"
+echo "DLQ bytes: $(docker exec geo-insights-connector-1 sh -c 'wc -c < /app/data/failed_observations.jsonl')"
+EOF
+```
+
+The connector check matches the push path's own log messages
+(`app/services/sensorthings_client.py`, `app/frost/http_client.py`), not the word "frost": a
+whole batch that FROST refuses logs `CreateObservations HTTP …`, per-entry refusals inside a 201
+log `CreateObservations response errors …`, and `… observations accepted` is only logged when a
+batch was partly accepted. Per-entry refusals are **not** written to the DLQ, so a DLQ of 0 alone
+does not prove a clean push.
+
+Want:
+
+- **a.** Six partitions. `OBS_OLD` ends and `OBS_20261222` starts at exactly
+  `2026-12-22 00:00:00+00`. The session time zone is UTC, so `+00` is what you should see.
+- **b.** `secs` about 60 (if it is much shorter, a timeout cut the sample short). `new_60s`
+  above zero and `old_60s` at or near zero. The average is ~5.2 rows a second, but a 60 s
+  sample can be many times that when it catches a poll burst (5,531 on 12-22 15:0xZ). A few
+  rows into `OBS_OLD` are fine: a late reading or a DLQ replay with a time before the boundary
+  belongs there. **`new_60s = 0` while `old_60s` grows is a stop:** the bounds are wrong.
+- **c.** Three indexes, all valid and ready: `_pkey`, `_FEATURE_ID_idx`, and
+  `_DATASTREAM_ID_PHENOMENON_TIME_START_idx` with `attached_to = OBS_DS_PHENTIME`. A missing or
+  invalid one is repaired with `CREATE INDEX CONCURRENTLY` **on the partition**. That is a write
+  and needs the owner.
+- **d.** Three triggers, all `is_clone = t`.
+- **e.** Thousands of datastreams fresh in the last hour.
+- **f.** An `Append` of `Index Scan`s, `OBS_FUTURE` first and `OBS_OLD` last, using
+  `OBS_OLD_DS_PHENTIME`. **A `Seq Scan` on `OBS_OLD` is a stop.** A scan of that table is what
+  filled the disk on 2026-12-12.
+- **Logs.** `no-partition errors: 0`. That message means FROST rejected a whole
+  CreateObservations batch. The ERROR summary shows only one line, and it is expected:
+  `canceling statement due to statement timeout` at ~09:09Z, from this check's own first run.
+  Anything else there is a finding. `frost-server SQL errors: 0`, `push failures: 0` and
+  `DLQ bytes: 0`.
+
+**First run, 2026-12-22 09:08–09:12Z, all clean:**
+
+| Check | Result |
+|---|---|
+| a | Six partitions, boundary at `2026-12-22 00:00:00+00` on both sides |
+| b | 170,510 rows in `OBS_20261222` after 9 h (~5.2/s), 59 MB with indexes, autoanalyzed 08:33Z. Sample: 84 rows into the new partition, 0 into `OBS_OLD`. The sample ran ~20 s, not 60: that first run had a 20 s statement timeout, fixed above |
+| c | `_pkey` 3.8 MB, `_FEATURE_ID_idx` 1.5 MB, time index 6.8 MB and attached; all valid |
+| d | Three clones (and `OBS_OLD`'s three are clones too) |
+| e | 6,217 datastreams fresh in the last hour, 10,271 written since the boundary |
+| f | Ordered `Append` of index scans, `OBS_OLD_DS_PHENTIME` last, no `Seq Scan` on any `OBSERVATIONS` partition (a Seq Scan on `DATASTREAMS` inside the InitPlan is the query's own and expected) |
+| Logs | 0 no-partition errors. The only database ERROR since 00:00Z was that first run's own statement timeout at ~09:09Z. frost-server SQL errors 0. Connector push failures 0 (no partial batches), DLQ 0 bytes |
+
+**What this does to the disk figures.** At ~5 rows a second the new partition grows by about
+**0.16 GB a day** with indexes. That is one partition, not the whole database: WAL, other
+tables, logs and autovacuum add to it. The design doc's whole-database estimate, scaled to
+today's insert rate, is 0.20–0.25 GB a day. The intro's 0.50 GB a day was measured while SC
+noise was still on and the Docker logs had no cap.
+
+Free space here always means the `Avail` column of `df -B1 /`, in decimal bytes, which is what
+`server_health.py`'s 6 GB floor (6e9 B) measures. The 12-16 baseline in
+[`lasting-sensor-storage.md`](../../docs/designs/lasting-sensor-storage.md) was
+9,817,964,544 B. On 12-22 at 09:12Z it was **13,733,744,640 B**: free space *rose* by ~3.9 GB in
+six days because of one-off cleanups (among them the 0.83 GB uncapped FROST log the 12-21
+recreate dropped). Those six days give no rate. The rate comes from this 09:12Z reading and
+the §3.0 reading tomorrow: 24 hours, straddling exactly one 02:15Z log cleanup, which deletes
+Tomcat logs from ~12-16 (before SC noise went off). So report the 24 h figure *and* the size
+that cleanup deleted, separately (§3.0 item 0 records both). The 15:00 reading is a sanity
+check only: six hours is noise, and it includes intraday log growth the cleanup removes.
+
+Headroom to the floor is 13.73e9 − 6e9 = **7.73e9 B**. It reaches the floor exactly on
+2027-01-26 (the earliest `OBS_OLD` can go) at **~0.22 GB a day**:
+
+| Rate | Floor reached |
+|---|---|
+| 0.16 GB/day | ~2027-02-08 |
+| 0.20 GB/day | ~2027-01-30 |
+| 0.25 GB/day | ~2027-01-22 |
+
+So the disk alone may or may not force this window: it depends on which side of 0.22 the
+measured rate falls. And getting rid of `OBS_OLD` on 01-26 is not a free drop: what is kept of
+it has to be copied out first (copy-and-swap), and that needs free space *before* anything is
+released. The other reason in
+[`lasting-sensor-storage.md`](../../docs/designs/lasting-sensor-storage.md) stands either way:
+3.9 GB of RAM and no swap, serving a 53 GB database. **Whether to keep 12-23 is the owner's call;
+this paragraph does not move it.**
+
+Noise you will see and can ignore: `/connector/freshness` returns 503 because `kafka`,
+`levellog` and `meet_je_stad` are stale (the TGV producer has been silent since 11-27, the
+Levellog credentials are dead, and Meet je Stad discovers zero sensors). There are also
+hundreds of `AsyncAPIClient GET /Datastreams(N)/Observations ... failed` retries an hour. Those
+are reads from RIVM's Samen Meten server, not our FROST, and 12-21 afternoon had more of them
+(555 at 15:00Z) than today.
+
+### Pre-check results, 2026-12-22 15:01–15:08Z
+
+All read-only. Go/no-go items are 1–7; 8–10 are the baseline to compare against after the
+window.
+
+| # | Check | Result | Verdict |
+|---|---|---|---|
+| 1 | Hosts | Server 2 up since 2026-11-11 13:12 on kernel `7.0.0-30-generic`, so no reboot since §2.7. Server 1 up 75 days. `uptime` said "3 users" with `who` empty: `loginctl` shows the `frost-db-tunnel` SSH session from server 1 (since 06:36Z), a 12-16 session whose leader has exited, and the pre-check itself. The reboot clears all three | pass |
+| 2 | §2.1 backups | Journal since 12-20, all six tags: `ok full 2.8G in 708s` (12-20), `ok meta 1.9M` on 12-20/21/22, `ok restored` 12-21 04:10Z (DATASTREAMS=21096), `ok pushed` 05:30Z on 12-20/21/22. No FAIL, WARN or SKIP. One full on disk (`frost-full-20261220T034001Z.dump`) plus 10 metas, although the 12-20 line said "2 kept": the 12-21 03:20Z meta run pruned the 12-15 full (the `stale_dumps` bug, §2.1). Nothing was deleted by hand. Server 1 `Avail` 21,044,183,040 B, so tomorrow's full (needs 4 + 3 GiB) has room | pass |
+| 3 | §2.2 idle | No vacuum, analyze or index build running, no invalid index. **The autoanalyze deadline above is gone:** it ran on 12-20 15:03:48Z, and `OBS_OLD` stopped taking rows at 00:00Z, so it won't come due again. It sits at `n_mod_since_analyze` 630,297 against a threshold of 11.35 M, and `n_ins_since_vacuum` 10.65 M against 22.70 M (both from `pg_class.reltuples` 113,511,312, read at 15:16Z). Autovacuum on the 98 MB new partition runs every few hours; that is routine and cheap. Anti-wraparound autovacuum: database `age(datfrozenxid)` 118.8 M of the 200 M `autovacuum_freeze_max_age`, 321 xids a minute (one 60 s sample, which agrees with the ~5.2 rows/s average; ~0.46 M a day), so ~176 days away. Multixacts: `mxid_age` 30.3 M (database and `OBS_OLD`) of 400 M | pass |
+| 4 | §2.3 clients | 8 idle JDBC sessions from `frost-frost-server-1` (172.18.0.3) and this psql. No session from the tunnel at that instant (on-demand connection not verified). 0 prepared transactions, 0 replication slots, 0 idle in transaction, 0 transactions over 5 min | pass |
+| 5 | §2.6 soak | All four containers `max-file:3 max-size:10m`, `frost-db` StopTimeout 600, RestartCount 0, started 18:02:53–18:03:20Z on 12-21, healthy. Compose file last written 18:02:18Z. `docker compose up -d --no-build --dry-run` would recreate nothing | pass |
+| 6 | §2.7 soak | `apt-daily` and `apt-daily-upgrade` masked and inactive. No apt run is possible. In the window only harmless jobs run: `sysstat-collect` every 10 min, `server-health` every 15 min, and after boot the boot-relative timers (`systemd-tmpfiles-clean` at +15 min). `man-db` is at 03:59Z, `update-notifier-download` at 13:28Z. Docker is the `docker-ce` deb, not a snap. GRUB `TIMEOUT=10`, `STYLE=menu`, `grub.cfg` has `set timeout=10` twice. `journalctl -k --since 2026-12-21`: 0 OOM or killed-process lines | pass |
+| 7 | §2.8 again, run verbatim from this runbook | a–f as in the first run: bounds exact, `secs` 60, `old_60s` 0, `new_60s` **5,531**, indexes valid and attached, three trigger clones, 6,223 datastreams fresh, ordered index `Append` with no Seq Scan on any partition. Logs: no-partition 0, frost-server SQL errors 0, push failures 0, DLQ 0 B. The ERROR summary had two lines, both from these checks, confirmed by timestamp: `09:09:37Z canceling statement due to statement timeout` (`SELECT pg_sleep(60)`), and `15:01:44Z column reference "relname" is ambiguous` (the step-3 stats query, before its fix). The plan wanted only the first, so this pass is a waived deviation | pass |
+| 8 | Disk, sanity only | `Avail` 13,669,429,248 B at 15:04Z, down 64.3 MB from 09:12Z in 5.9 h (~0.26 GB a day, of which the new partition was 39 MiB: 59 → 98 MiB). Six hours is too short to trust; the rate that counts is 09:12Z → §3.0 | note |
+| 9 | Connector baseline | DLQ 0 B. Freshness 503 for the known three (`kafka`, `levellog`, `meet_je_stad`). Source ages: `ohnics` 292 s, `luchtmeetnet` 1,291 s, `sensor_community` 56 s, `samen_meten` 125 s, `knmi` 221 s, `bro_groundwater` 12,571 s (hourly poll, sparse upstream). The last 5 incidents (13:58–15:01Z) were all `kafka.stall` and `meet_je_stad.discovery_empty`. Env, exact keys only: `FROST_CB_COOLDOWN_SECONDS=1800`, `FAILED_REPLAY_ENABLED=true`, the other breaker and replay keys unset (code defaults). Connector RestartCount 0, started 2026-12-21T11:27:45Z. Checkout on server 1 at `15478a7` (#86). Webhook active, tunnel active | baseline |
+| 10 | Public surface | v1.1 401, v2.0 401, `mcp.geo-insights.nl/health` 200 | baseline |
+
+Four things learned on the way, none of them a stop:
+
+- **`new_60s` of 5,531 is a burst, not a rate.** The partition averages ~5.2 rows a second
+  (283,861 rows in 15.1 h), and a 60 s sample that lands on a source's poll cycle sees many times
+  that. In §5 use the `n_tup_ins` delta over 30 min or more, never a 60 s sample.
+- **Monitoring restarts itself every 8 hours.** Root's crontab on server 1 has
+  `0 */8 * * * … docker compose restart monitoring`, so it restarts at 08:00Z, before the window,
+  and at 16:00Z. Its 08:00Z StartedAt is that cron, not a deploy. It does not touch the connector.
+- **The connector's running image can't be compared to `:latest`.** The running container's
+  image record (`a83b61fc…`) no longer resolves on the host, so it can't be diffed against
+  `:latest` (`cc0afe69…`, config `743754cb`, created 12-21 11:27:35Z, nine seconds before the
+  container was; the container's `com.docker.compose.image` label is a third digest, `d687ddb5…`).
+  Where `cc0afe69` came from is unknown. It is very likely the same build, but a recreate would
+  be the first run of `:latest`. Another reason for the merge freeze in §3.
+- **Server 1 accepts SSH passwords.** `sshd -T` shows `passwordauthentication yes` and
+  `permitrootlogin prohibit-password`. The `unix_chkpwd ... (root)` failures at 08:00Z are
+  internet brute-force attempts on root (refused, since root takes keys only), not the
+  monitoring cron. Not a window issue; turning password auth off is the owner's call, after
+  the window.
+
+Platform staging is now `geo-insights-api-52` / `-web-52` (redeployed 12-22 10:03Z by other
+work). That doesn't affect this window.
+
 ---
 
 ## 3. The window
 
 Timings below are measured or bounded, not guesses. Keep a second SSH session open the whole
-time, and keep the Hetzner Console tab open — it is your out if SSH stops answering.
+time, and keep the Hetzner Console tab open. It shows the boot messages and the GRUB menu; it
+is not a login (next paragraph).
+
+**The console is watch-only.** `passwd -S root` on server 2 prints `root L`: root's password is
+locked, and there are no other login users (checked 2026-12-22). So the console's VNC screen
+shows boot messages but nobody can log in there. If SSH does not come back after the rescale,
+the way in is the **Rescue System** (console → *Rescue*, then reboot into it, which gives a
+one-off root password and SSH), not the console login. Setting a root password beforehand is a
+write and the owner's call. **Owner's decision, record before 09:00Z:** ________. If a password
+is set, §8 must lock it again (`passwd -l root`).
+
+**Merge freeze on connector `main` from the start of 3.0 until §4.7 passes and the DLQ is 0.**
+The GitHub webhook on server 1 runs `deploy.sh` on every push to `main`. A docs-only merge
+built from cache and left the connector running on 12-21 20:00Z, but a code merge recreates it,
+and a recreate mid-window throws away the breaker state and any DLQ lines not yet flushed. Write
+down before 3.0: the connector's `StartedAt` and `RestartCount`, and
+`git -C /opt/geo-insights/sensorthings-testbed-connector rev-parse HEAD` on server 1
+(`/opt/geo-insights` itself is not a git checkout). After §4.7 they must be unchanged.
+
+The pre-check edits to this runbook are a docs-only change: `.dockerignore` excludes `*.md`
+and the Dockerfile copies only `app/`, `scripts/`, `config/` and `entity_configs/`, so merging
+them does not recreate the connector. Still: merge that PR **before 08:30Z or after the DLQ is
+0**, and if it merges before, take the HEAD reading again just before 3.0.
 
 **Everything up to and including 3.3 is reversible.** Through 3.2 you can bring the stack back
 with `docker compose start frost-db frost-server mcp caddy`; after 3.3 you can power the server
@@ -481,10 +723,30 @@ is no way back except a restore (§7.3). Abort cleanly rather than improvise.
 Do this **before anything stops.** D1 established that the console is the only authority on the
 current type, and that every CPX and CX type read *"currently unavailable"* on the public
 pricing pages at the time of writing — that is per-location stock, and fsn1-dc14 is not
-guaranteed. Open the server in the Hetzner Cloud Console → *Rescale* and check, with everything
+guaranteed.
+
+**0. First, the disk reading the rate depends on.** Once §3.4 grows the disk (and the ext4
+reserve with it), this reading cannot be taken again:
+
+```bash
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'bash -s' <<'EOF'
+date -u; df -B1 / | tail -1
+journalctl -t frost-log-cleanup --since 2026-12-23 --no-pager
+docker exec frost-frost-server-1 du -sb /usr/local/tomcat/logs
+docker exec -i frost-frost-db-1 psql -X -U sensorthings -d sensorthings -At -c \
+  "SELECT n_tup_ins, round(n_tup_ins / extract(epoch FROM now() - '2026-12-22 00:00Z'::timestamptz), 2) AS rows_per_s
+   FROM pg_stat_user_tables WHERE relname = 'OBS_20261222'"
+EOF
+```
+
+GB/day = (13,733,744,640 − `Avail`) / hours since 2026-12-22 09:12Z × 24. Give the owner that
+figure, the "deleted" size from the 02:15Z cleanup line separately, and `rows_per_s`. This is a
+record, not a gate: the window goes ahead whatever it says.
+
+Then open the server in the Hetzner Cloud Console → *Rescale* and check, with everything
 still running:
 
-1. the current type is what D1 expects;
+1. the current type is what D1 expects: **CX22** (read 12-21);
 2. the 160 GB target (CPX32, or CPX31 / CX43) is **selectable**, not greyed out;
 3. the dialog offers *increasing* the disk, not only "keep your current disk size".
 
@@ -492,13 +754,14 @@ If any of the three fails, **stop here and reschedule.** Nothing has been touche
 needs undoing. The alternative — discovering it in §3.4 with the host already powered off — is
 an outage for nothing.
 
-### 3.1 Fresh backup first (~8 min)
+### 3.1 Fresh backup first (~12 min)
 
-Take it **on server 1**, pulling. Never dump onto server 2: it has 14 GB free and a local dump
-is how the 2026-12-12 outage started.
+Take it **on server 1**, pulling. Never dump onto server 2: it has ~13.7 GB free and a local
+dump is how the 2026-12-12 outage started.
 
-Run it detached, not in a foreground SSH session: it takes 7–8 minutes, and a connection that
-drops mid-dump leaves you guessing whether it finished.
+Run it detached, not in a foreground SSH session: the last full (12-20) took **708 s, about
+12 minutes**, and a connection that drops mid-dump leaves you guessing whether it finished.
+With a 09:00Z start, 3.2 begins around **09:15Z**.
 
 ```bash
 ssh -i ~/.ssh/id_hetzner root@168.119.181.157 \
@@ -507,20 +770,24 @@ ssh -i ~/.ssh/id_hetzner root@168.119.181.157 'journalctl -t frost-backup --sinc
 ```
 
 **Do not proceed until this run's last journal line starts with `ok full`.** Expect
-`ok full 2.8G in ~460s, NG free before, 2 kept`. The dump holds an open REPEATABLE READ
+`ok full 2.8G in ~700s, NG free before, 2 kept`. The dump holds an open REPEATABLE READ
 transaction on server 2 for its whole run — **let it finish completely before step 3.2.**
-Optionally push it offsite too (`/usr/local/sbin/frost-offsite`, ~73 s for 5.4 GiB).
+Optionally push it offsite too (`/usr/local/sbin/frost-offsite`; ~73 s for 5.4 GiB on 12-16,
+the repo was 8.2 GiB on 12-22).
 
 **If it fails, stop and fix it.** `frost-backup` prunes old fulls down to `KEEP_FULL-1`
-*before* it writes the new one, so a failed run has already removed the second-oldest copy. You
-still have `frost-full-20261215T200727Z.dump` and the restic copy — but you are one deep now,
-not two, and that is not the depth to start an irreversible change on.
+*before* it writes the new one. On 2026-12-22 there is only **one** full on server 1,
+`frost-full-20261220T034001Z.dump` (2,973,256,008 B); the 12-15 one is already gone. So the
+prune removes nothing, and a failed run leaves you with the 12-20 full and the restic copy:
+one deep, two days old, which is not the depth to start an irreversible change on.
 
 ### 3.2 Stop the stack, cleanly (~2 min)
 
-This is the step that can hurt. There is **no `stop_grace_period` anywhere in
-`/opt/frost/docker-compose.yml`** and `.Config.StopTimeout` is nil, so a plain
-`docker compose stop` gives Postgres **10 seconds** before SIGKILL. The container's
+This is the step that can hurt. **Until 2026-12-21 18:02Z** there was no `stop_grace_period`
+in `/opt/frost/docker-compose.yml` and `.Config.StopTimeout` was nil, so a plain
+`docker compose stop` gave Postgres **10 seconds** before SIGKILL. §2.6 fixed that: `frost-db`
+now has `stop_grace_period: 10m` and StopTimeout 600 (checked 12-22). The commands below still
+pass `-t 600` explicitly, so they do not depend on it. The container's
 `StopSignal` is **SIGINT**, which is Postgres's *fast* shutdown — the right signal, the wrong
 budget. The shutdown checkpoint flushes whatever is dirty, unthrottled; the six
 `checkpoint complete` lines before this was written ranged **2,970–14,304 buffers (~23–112 MB)**.
@@ -582,8 +849,14 @@ against a host that is still shutting down is a hard cut by another name.
 
 ### 3.4 Rescale in the console (~5–10 min)
 
-Server → **Rescale**. Confirm the current type matches what D1 found, pick the target, and
-choose the option that **increases the disk** — not "keep your current disk size".
+**Open the VNC console first, before you confirm the rescale,** so the 10 s GRUB menu and the
+boot messages are on screen when the host powers on (§3.6, §3.9).
+
+Server → **Rescale**. Confirm the current type matches what D1 found (**CPX22**, corrected
+12-23), pick **CPX32**, and
+choose the option that **increases the disk** — not "keep your current disk size". In the 12-23
+console that option is a checkbox, **"CPU and RAM only", ticked by default**: untick it, and the
+SSD column for CPX32 changes from 80 GB to 160 GB. Ticked, every row shows 80 GB.
 
 The console does the power cycle. Wait for the server to show as running.
 
@@ -612,7 +885,7 @@ GPT backup header after it; and the 2026-11-11 boot logged
 `config-growpart: SUCCESS`, `Resizing / (ext4) using resize2fs /dev/sda1`,
 `Resized root filesystem (type=ext4, val=True)`.
 
-The caveat: 2026-11-11 **is** the latest boot — the host has been up 35 days — and that run
+The caveat: 2026-11-11 **is** the latest boot — the host has been up 42 days on 12-23 — and that run
 had nothing to grow. (The evidence is in `/var/log/cloud-init.log.1`, rotated since.) So it
 proves the mechanics fire on every boot, not that they have ever grown a real partition here.
 Verify, don't assume.
@@ -638,8 +911,8 @@ from 2026-12-12 23:58 to 2026-12-13 00:36.
 Two things change under you on this first boot, and both are expected:
 
 - **A kernel that has never run on this host.** `/var/run/reboot-required` has been set since
-  2026-12-10; the host has run `7.0.0-30-generic` for 35 days; `linux-image-7.0.0-48-generic`
-  is installed and `GRUB_DEFAULT=0` with a hidden zero timeout will pick it. New `libc6` and
+  2026-12-10; the host has run `7.0.0-30-generic` for 42 days; `linux-image-7.0.0-48-generic`
+  is installed and `GRUB_DEFAULT=0` will pick it (since §2.7 the menu shows for 10 s first). New `libc6` and
   `dbus` come with it. Ubuntu 26.04 is young, so treat `-48` as untested here. The `-30` kernel
   stays in GRUB's *Advanced options* — but **only if §2.7 made the menu visible**. With the
   stock `GRUB_TIMEOUT=0` / `GRUB_TIMEOUT_STYLE=hidden` no menu is ever drawn and that fallback
@@ -667,8 +940,12 @@ already happened.
 ### 3.8 Start the stack (~2–4 min to HTTPS)
 
 ```bash
-ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose up -d'
+ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose up -d --no-build'
 ```
+
+`--no-build` is deliberate: if an image is missing, the `mcp` service fails loudly instead of
+rebuilding mid-window (§2.6). A `server-health` run between boot and this step mails
+"container not running". That is expected (§2.4).
 
 **Never `--build`.** The `mcp` service is built locally from
 `/opt/frost/sensorthings-testbed-connector`; a rebuild needs network and disk and has no place
@@ -687,7 +964,7 @@ ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'cd /opt/frost && docker compose ps 
 ```
 
 **Four containers, all `running`.** Anything `created`, `exited` or missing means a gate
-failed; fix the blocker and re-run `docker compose up -d` rather than starting services by
+failed; fix the blocker and re-run `docker compose up -d --no-build` rather than starting services by
 hand.
 
 Watch the database come back first:
@@ -722,6 +999,7 @@ Fixed triggers, so nobody spends twenty minutes hoping:
 | Symptom | Wait | Then |
 |---|---|---|
 | Server not `running` in the console after the rescale | 15 min | Open a Hetzner support ticket. **Do not power-cycle again.** |
+| Server `running`, but SSH does not answer | 5 min | Read the VNC screen. Before 3.8 the stack is stopped and Postgres shut down cleanly in 3.2, so a console **Ctrl+Alt+Del** or **Reset** to pick *Advanced options* → `7.0.0-30-generic` is safe: the one exception to "do not power-cycle". If `-30` fails too: Rescue System (console → *Rescue*), then a Hetzner ticket |
 | `docker compose up -d` has not returned | 10 min | Don't Ctrl-C. Use the second session: `docker compose ps -a`, then §7 |
 | `frost-server` not `healthy` | 4 min | §7.2 |
 | `/` still ~75G after boot | 0 min | §7.1, stack stays stopped |
@@ -729,6 +1007,44 @@ Fixed triggers, so nobody spends twenty minutes hoping:
 
 **"Done" means §4.1–4.6 pass. "Finished" means §4.7 passes *and* the connector's DLQ is back at
 0** (§5), which is an hour or so later. Say which one you mean when you tell people.
+
+### 3.10 What happened on 2026-12-23
+
+**Done and finished. CPX22 → CPX32 (4 vCPU, 7.7 GiB RAM, 160 GB), FROST unreachable for under
+4 minutes**, far inside the ~30 min planned.
+
+| Step | Time (UTC) / measured |
+|---|---|
+| §3.0 item 0 | 09:22Z: `Avail` 13,497,303,040 B → **0.235 GB/day** over 24.2 h from 12-22 09:12Z; the 02:15Z cleanup deleted 0 files; Tomcat logs 76,240,268 B; `OBS_20261222` 629,334 rows, **5.24 rows/s**. At that rate the 6 GB floor would have come ~2027-01-24, before `OBS_OLD` can go |
+| §3.0 console | Page read **CPX22**, CPX32 selectable, 160 GB once "CPU and RAM only" was unticked |
+| Merge-freeze baseline | Connector started 2026-12-21T11:27:45Z, RestartCount 0, HEAD `15478a7`, DLQ 0 |
+| §3.1 backup | 09:22:58–09:35:01Z, `ok full 2.9G in 722s, 19G free before, 2 kept` (3,008,500,238 B); offsite `ok pushed` 09:35:59Z in 32 s, repo 10.96 GiB |
+| §3.2 stop | `CHECKPOINT` 09:36:08Z (0.09 s), stack stopped 09:36:19Z, shutdown checkpoint 11 buffers, `database system is shut down`, `frost-db` exit 0 (`frost-server` 143 = SIGTERM, normal) |
+| §3.3 halt | `shutdown -h now` 09:36:27Z; SSH gone by 09:37Z |
+| §3.4 rescale | Owner, console; server back on and SSH answering at 09:39:28Z |
+| §3.5 disk | **Grown by cloud-init on its own**: `sda1` 152.3G, `df` 160,921,083,904 B with **90,914,328,576 B free**. No `growpart` by hand |
+| §3.6 boot | Kernel **`7.0.0-48-generic`** booted fine; no GRUB intervention; `reboot-required` cleared |
+| §3.8 start | `up -d --no-build` 09:39:38 → 09:39:58Z (20 s): db healthy, frost-server healthy (Tomcat 6.3 s), mcp healthy, caddy up. Postgres: `was shut down at 09:36:19`, no recovery |
+| §4.1–4.6 | Four containers, log caps in force, Liquibase lock `f`, 130 changesets 0 NULL md5, six partitions, 0 invalid indexes, six valid time-index leaves (`OBS_OLD_DS_PHENTIME` 6,077 MB), 0 OOM, `stats_reset` NULL |
+| §4.7 | v1.1 401, v2.0 401, MCP 200; `frost-db-tunnel` reconnected 09:39:01Z |
+| §5 connector | Untouched (same StartedAt, RestartCount 0, HEAD `15478a7`). Only **121 DLQ lines (82 kB)**, no `circuit_open`; replay at 09:42:57Z: 121 replayed, 0 dropped, 0 remaining; 0 push errors since 09:36Z |
+
+FROST unreachable: ~09:36:10 → 09:39:58Z. Finished (DLQ 0): 09:42:57Z.
+
+**A Liquibase failure on every boot, not new and not harmful.** On start FROST logs
+`Migration failed for changeset pluginprojects/sta1/liquibase/foreignKeys.xml::2024-07-29-fk_USER_ROLES_ROLE_NAME::generated`
+(`violates foreign key constraint "fk_USER_ROLES_ROLE_NAME"`). `ROLES` is empty while
+`USER_ROLES` has 10 rows (admin 1, read 3, create 2, update 2, delete 2), so that foreign key can
+never be added. The same failure is in the 12-21 18:03Z boot and in the pre-recreate log kept in
+`/root/compose-recreate-20261221/` (the 12-16 restart), so D3's "Run: 0 in every pass" missed
+it. Liquibase rolls the changeset back, releases the lock and FROST starts; basic auth reads
+`USER_ROLES` and works (401 anonymous). A fix would insert the five role names into `ROLES` so
+the changeset applies on the next boot; that is a write, the owner's call, and not urgent.
+
+**The `docker-ce` warning in §1 was wrong for this host.** `50unattended-upgrades` allows only
+Ubuntu origins (`${distro_id}:${distro_codename}` and `-security`, plus ESM); the Docker packages
+come from `download.docker.com`, so unattended-upgrades never installs them. Docker upgrades
+here are manual.
 
 ---
 
@@ -740,8 +1056,8 @@ Work down the list. Do not tell anyone it is done until §4.7.
 ```bash
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 'df -h /; lsblk'
 ```
-Expect roughly 150G total with ~89 GB free (14 GB before + ~75 GB new). At ~0.5 GB/day that is
-months of room, well past the 2027-01-26 `OBS_OLD` drop.
+Expect roughly 150G total with ~89 GB free (~13.7 GB before + ~75 GB new, after the larger ext4
+reserve). At 0.16–0.5 GB/day that is months of room, well past the 2027-01-26 `OBS_OLD` drop.
 
 **4.2 — All four containers are up and healthy.** Use `compose ps -a`, not `docker ps`: a
 container the dependency gate never created does not appear in `docker ps` at all, and its
@@ -888,15 +1204,20 @@ ssh -i ~/.ssh/id_hetzner root@168.119.181.157 \
    docker exec geo-insights-connector-1 sh -c "tail -3 /app/data/validation/incidents.jsonl"'
 ```
 
-Re-measure the ingest rate the same way the figures above were taken — run this twice a few
-minutes apart and divide the difference by the elapsed seconds. The counter resets if
-`frost-frost-db-1` restarts, so take both samples from the same uptime:
+Re-measure the ingest rate with a long baseline, never a short sample: poll bursts make a
+60 s sample many times the real rate (2026-12-22: 5,531 rows in 60 s against a 5.2/s average).
+Before the window, §3.0 item 0 gives `n_tup_ins` of `OBS_20261222` ÷ seconds since
+2026-12-22 00:00Z, a ~33 h average. After it, take two readings of the query below at least
+30 minutes apart, once the DLQ is 0 (the replay drain inflates anything earlier). The counters
+survive a clean shutdown (the 12-21 recreate kept them) and reset only after crash recovery,
+so check that `pg_stat_database.stats_reset` did not move:
 
 ```bash
 ssh -i ~/.ssh/id_hetzner root@49.12.222.122 \
   'docker exec -i frost-frost-db-1 psql -U sensorthings -d sensorthings -At -f -' <<'SQL'
 SELECT now() AT TIME ZONE 'UTC', sum(n_tup_ins)
 FROM pg_stat_user_tables WHERE relname LIKE 'OBS%';
+SELECT stats_reset FROM pg_stat_database WHERE datname = 'sensorthings';
 SQL
 ```
 
@@ -975,7 +1296,7 @@ First read `docker logs frost-frost-server-1`. Then check `databasechangeloglock
 
 ### 7.3 Last resort: restore
 There is no filesystem rollback and the disk increase cannot be undone. The only path back is
-`frost-full-20261215T200727Z.dump` (or whatever 3.1 produced) on server 1 at
+the full that 3.1 produced on 12-23, else `frost-full-20261220T034001Z.dump`, on server 1 at
 `/var/backups/frost`, plus the restic copy on the Hetzner Storage Box (repo password only in
 `/etc/frost-offsite.conf`, mode 600 — never print it). That costs the data since the dump and
 an **unmeasured** amount of time (§2.1). Note that a full restore brings the partition layout
@@ -993,8 +1314,10 @@ Restore into a genuinely empty data directory, or use `--clean --if-exists`, and
 counts (`DATASTREAMS`, `THINGS`, `SENSORS`) the way `frost-restore-test` does rather than by
 `pg_restore` exiting quietly.
 
-Also kept and costing nothing: `rollback.sql` for the partition switch, in `/tmp` on the host
-and in `frost-frost-db-1:/tmp`.
+`rollback.sql` for the partition switch: use the repo copy,
+[`docs/designs/lasting-sensor-storage/rollback.sql`](../../docs/designs/lasting-sensor-storage/rollback.sql).
+The container copy is gone since the 12-21 recreate, and the host's `/tmp/rollback.sql` is on
+tmpfs, so the reboot in 3.4 deletes it.
 
 ---
 
@@ -1018,6 +1341,13 @@ and in `frost-frost-db-1:/tmp`.
   `/etc/default/grub` since 12-21 — `diff` it first. Both reverts are easy to forget, and
   neither announces itself afterwards. Expect `apt-daily-upgrade` to catch up soon after,
   with `docker-ce` in its queue: do the revert at a moment when a dockerd restart is fine.
+  **Done 2026-12-23.** GRUB: `diff` against the backup showed only the two §2.7 lines; restored
+  ~09:45Z, `update-grub`, `GRUB_TIMEOUT_STYLE=hidden` / `GRUB_TIMEOUT=0`, no `timeout=10` left
+  in `grub.cfg`. Timers: `CHECKPOINT`, then unmasked and enabled at 09:43Z; next
+  `apt-daily-upgrade` 10:08:40Z, `apt-daily` 19:36:46Z. 61 packages upgradable, but the Docker
+  ones are not in unattended-upgrades' origins (§3.10), so no dockerd restart is expected.
+  Confirmed by the 10:08:46Z run: "No packages found that can be upgraded unattended", 2.4 s,
+  Docker still 29.9.3, all four containers kept their 09:39Z start time, v1.1 401.
 - §2.6 stays: the log caps and `stop_grace_period` are permanent, not window-only.
 - Raise `MIN_FREE_GB` in `server-health` for server 2 — 6 GB was sized for a 75 GB disk.
 - Re-enable the Healthchecks.io check if you paused it, and the platform alert loop if you did.
