@@ -27,8 +27,10 @@ URL_FILE = Path("/etc/server-health.url")
 STATE_FILE = Path("/var/lib/server-health.last-id")
 RECHECK_SECONDS = 120
 
-# At about 1 GB a day (measured 2026-12-13) 6 GB is some six days' notice on the FROST server.
-MIN_FREE_GB = {"frost": 6.0, "connector": 4.0}
+# FROST server: 150 GB disk since the CPX32 rescale (2026-12-23). At the measured 0.235 GB a day
+# 20 GB is about three months' notice, and still about eight days at the 2.4 GB a day of the
+# 2026-12-12 outage.
+MIN_FREE_GB = {"frost": 20.0, "connector": 4.0}
 CONTAINERS = {
     "frost": ("frost-frost-db-1", "frost-frost-server-1", "frost-mcp-1", "frost-caddy-1"),
     "connector": ("geo-insights-connector-1", "geo-insights-monitoring-1", "geo-insights-caddy-1"),

@@ -20,8 +20,8 @@ def _fresh(*stale: str) -> dict[str, Any]:
 
 def test_disk_warns_below_the_limit():
     """protects=a warning while there is still time; fails_when=a filling disk stays silent or a roomy one mails."""
-    assert sh.disk_problems("frost", int(6.1e9)) == []
-    assert sh.disk_problems("frost", int(5.2e9)) == ["disk: 5.2 GB free (limit 6)"]
+    assert sh.disk_problems("frost", int(20.1e9)) == []
+    assert sh.disk_problems("frost", int(19.2e9)) == ["disk: 19.2 GB free (limit 20)"]
 
 
 def test_containers_missing_or_unhealthy():
