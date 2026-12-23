@@ -395,6 +395,21 @@ def test_cutover_guard():
     assert "not a reader this script knows" in (ks.cutover_problem({"production_reader": "x"}, before) or "")
 
 
+def test_production_reader_switches_the_container():
+    """protects=naming production_reader = api-prod is accepted after the cutover and moves the reader to
+    production's platform api (service api-prod, profile production); without it the legacy monitoring reads;
+    fails_when=the switch is refused, or reads from the wrong container."""
+    on = dt.date(2027, 1, 18)
+    assert ks.cutover_problem({"production_reader": "api-prod"}, on) is None
+    assert ks.cutover_problem({"production_reader": "api-prod"}, on - dt.timedelta(days=1)) is None
+    assert ks.reader_service({"production_reader": "api-prod"}) == ("api-prod", "production")
+    assert ks.reader_service({}) == ks.reader_service({"production_reader": ""}) == ("monitoring", None)
+    assert ks.compose(Path("/opt/x"), "ps", "-q", "api-prod", profile="production")[-5:] == [
+        "--profile", "production", "ps", "-q", "api-prod",
+    ]
+    assert "--profile" not in ks.compose(Path("/opt/x"), "ps", "-q", "monitoring")
+
+
 def test_config_file_is_read_strictly(tmp_path: Path):
     """protects=only the two known keys are read, comments and blanks allowed; fails_when=a typo'd key is
     ignored and the default date silently applies."""
@@ -456,11 +471,14 @@ class FakeRun:
         full_rate: Reply | None = None,
         ssh: Reply | Callable[[str], Reply] | None = None,
         reader_error: BaseException | None = None,
+        service: str = "monitoring",
+        running: int = 1,
     ) -> None:
         self.sensors, self.mappings, self.env = list(sensors), list(mappings), env or ENV
         self.full_rate = full_rate or subprocess.CompletedProcess([], 0, FULL_RATE + "\n", "")
         self.ssh = ssh if ssh is not None else (lambda sql: ok(f"SET\n{json.dumps(apply_result())}\n"))
         self.reader_error = reader_error
+        self.service, self.running = service, running
         self.calls: list[tuple[list[str], str]] = []
 
     @property
@@ -471,8 +489,10 @@ class FakeRun:
         cmd = list(command)
         self.calls.append((cmd, stdin))
         if cmd[:2] == ["docker", "compose"] and "ps" in cmd:
-            assert cmd[-3:] == ["ps", "-q", "monitoring"]
-            return ok("0123456789ab\n")
+            assert cmd[-3:] == ["ps", "-q", self.service]
+            # api-prod is in compose profile "production": unknown to compose unless it is named
+            assert (cmd[-5:-3] == ["--profile", "production"]) == (self.service == "api-prod")
+            return ok("0123456789ab\n" * self.running)
         if cmd[:2] == ["docker", "compose"] and "exec" in cmd:
             assert cmd[-5:] == ["exec", "-T", "connector", "printenv", ks.FULL_RATE_VAR]
             return reply(self.full_rate)
@@ -679,6 +699,7 @@ def test_options_that_reach_a_shell_are_checked(sync: Any):
         ["--our-host", "a b"],
         ["--expected-ref", "x'"],
         ["--monitoring-container", "$(id)"],
+        ["--reader-container", "a b"],
         ["--foreign-host", "a'b"],
         ["--foreign-host", "frost.geo-insights.nl"],
     ):
@@ -706,6 +727,35 @@ def test_after_the_cutover_nothing_is_sent(sync: Any, tmp_path: Path):
     assert code == 1 and fake.calls == [] and status is not None and status["result"] == "FAIL"
     assert "the platform cutover date 2027-02-01 has come" in status["message"]
     assert status["message"].endswith("; nothing sent")
+
+
+def test_after_the_cutover_the_production_reader_reads_and_sends(sync: Any, tmp_path: Path):
+    """protects=with production_reader = api-prod the run after the cutover reads in production's api container,
+    checks the same Supabase ref and sends; the status names the reader; fails_when=the named reader is ignored
+    and the retired monitoring container is asked, or the ref check is skipped for it."""
+    (tmp_path / "frost-keeplist.conf").write_text("platform_cutover = 2027-02-01\nproduction_reader = api-prod\n")
+    fake = FakeRun(service="api-prod")
+    code, status = sync(fake, "--execute", now="2027-02-02T09:00Z")
+    assert code == 0 and status is not None and status["result"] == "OK", status
+    assert status["reader"] == "api-prod" and status["supabase_ref"] == REF and len(fake.pushed) == 1
+    assert f"from Supabase {REF} via api-prod" in status["message"]
+    other = {**ENV, "SUPABASE_URL": f"https://{OTHER_REF}.supabase.co"}
+    fake = FakeRun(service="api-prod", env=other)
+    code, status = sync(fake, "--execute", now="2027-02-02T09:00Z")
+    assert code == 1 and fake.pushed == [] and status is not None
+    assert "the api-prod container's DATABASE_URL" in status["message"]
+
+
+@pytest.mark.parametrize("running", [0, 2])
+def test_a_production_reader_that_is_not_running_fails(sync: Any, tmp_path: Path, running: int):
+    """protects=api-prod not running (production not started, or stopped) is a FAIL before anything is read or
+    sent; fails_when=the run falls back to the monitoring container or sends an empty list."""
+    (tmp_path / "frost-keeplist.conf").write_text("platform_cutover = 2027-02-01\nproduction_reader = api-prod\n")
+    fake = FakeRun(service="api-prod", running=running)
+    code, status = sync(fake, "--execute", now="2027-02-02T09:00Z")
+    assert code == 1 and fake.pushed == [] and status is not None
+    assert f"cannot find one running api-prod container in {ks.COMPOSE_DIR} (exit 0, {running} found)" in status["message"]
+    assert not any(c[0][:2] == ["docker", "exec"] for c in fake.calls)
 
 
 def test_foreign_hosts_and_allow_fewer_reach_apply_sync(sync: Any, capsys: pytest.CaptureFixture[str]):

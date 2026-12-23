@@ -7,14 +7,18 @@
 Plan: docs/designs/frost-partition-upkeep.md, section 5 (the keep list) and 6 (schedule,
 monitoring). Runs on server 1 (168.119.181.157), daily at 09:00 UTC from
 /etc/cron.d/frost-keeplist-sync. It:
-1. finds the monitoring container of the compose project in /opt/geo-insights and runs
-   keeplist_read.py in it (script on stdin: the Supabase credentials never leave the container);
+1. finds the reader's container in the compose project in /opt/geo-insights and runs
+   keeplist_read.py in it (script on stdin: the Supabase credentials never leave the container).
+   That is the legacy monitoring's container, or, once CONFIG_FILE names production_reader
+   (after the platform cutover), the production platform's api (api-prod). Both read the same
+   Supabase project and tables (monitoring.sensors, monitoring.frost_project_mappings): the
+   platform writes its links there too, in monitoring.sensors' metadata.frost_datastream_id;
 2. reads SENSOR_COMMUNITY_FULL_RATE_LOCATIONS from the connector service (that one variable);
 3. refuses (FAIL, nothing sent) when the links come from another Supabase project than
    --expected-ref, a source cannot be read, the full-rate list is empty or not all numbers, or
-   the platform cutover date in CONFIG_FILE has come and no production platform-link reader is
-   named there (the links read here are staging's and the legacy monitoring's; after the cutover
-   production's links would be missing, so retention must stop until a reader for them exists);
+   the platform cutover date in CONFIG_FILE has come and no production reader is named there
+   (a deliberate switch: the legacy monitoring is retired at the Monitor cutover, so the reader
+   must move to api-prod, and the owner signs off the links read there, gate G3);
 4. sends the rows, base64-encoded, to geo_retention.apply_sync in FROST's database over SSH
    (the key and options frost-backup uses), which checks every link against FROST and appends
    the stations of good Sensor.Community links to geo_retention.keep_stations. A link naming
@@ -79,7 +83,12 @@ FOREIGN_HOSTS = ("sta.wbd-rd.nl", "sta-server.collaborall.net")
 # PRODUCTION_READERS). Missing file: DEFAULT_CUTOVER and no reader.
 CONFIG_FILE = Path("/etc/frost-keeplist.conf")
 DEFAULT_CUTOVER = dt.date(2027, 1, 18)
-PRODUCTION_READERS: frozenset[str] = frozenset()  # none written yet
+# Where keeplist_read.py runs: (compose service, compose profile). Before a production reader is
+# named, the legacy monitoring. Production's platform api (geo-insights-platform,
+# infra/hetzner/docker-compose.yml: service api-prod, profile production) has DATABASE_URL for the
+# same Supabase project and psycopg2, so the same reader and ref check apply (owner, 12-23).
+LEGACY_READER: tuple[str, str | None] = (MONITORING_SERVICE, None)
+PRODUCTION_READERS: dict[str, tuple[str, str | None]] = {"api-prod": ("api-prod", "production")}
 MIN_FULLRATE_DS = 20  # 4 stations, 20 SC datastreams on 2026-12-23
 STATUS_FILE = Path("/var/lib/frost-keeplist/sync.json")
 READER = Path(__file__).resolve().parent / "keeplist_read.py"
@@ -178,12 +187,12 @@ def check_reader_output(text: str) -> dict[str, Any]:
     }
 
 
-def check_ref(ref: str | None, other: str | None, expected: str) -> None:
+def check_ref(ref: str | None, other: str | None, expected: str, service: str = MONITORING_SERVICE) -> None:
     if ref is None:
         raise SyncError("cannot tell which Supabase project the links come from")
     if other is not None:
         raise SyncError(
-            f"the monitoring container's DATABASE_URL ({ref}) and SUPABASE_URL ({other}) "
+            f"the {service} container's DATABASE_URL ({ref}) and SUPABASE_URL ({other}) "
             "name different Supabase projects"
         )
     if ref != expected:
@@ -229,8 +238,8 @@ def read_config(path: Path) -> dict[str, str]:
 
 
 def cutover_problem(config: dict[str, str], today: dt.date) -> str | None:
-    """Why the links read here are not enough any more, or None. From the cutover date the
-    production platform keeps its own links, which this script cannot read yet."""
+    """Why this run must not read, or None: an unknown production_reader, or the cutover date
+    has come and none is named. Naming it is the deliberate switch to production's container."""
     text = config.get("platform_cutover") or DEFAULT_CUTOVER.isoformat()
     try:
         cutover = dt.date.fromisoformat(text)
@@ -241,11 +250,18 @@ def cutover_problem(config: dict[str, str], today: dt.date) -> str | None:
         return f"production_reader {reader!r} in {CONFIG_FILE} is not a reader this script knows"
     if today >= cutover and not reader:
         return (
-            f"the platform cutover date {cutover} has come and no production platform-link reader is named "
-            f"in {CONFIG_FILE}: production's links would be missing from the keep list (move "
+            f"the platform cutover date {cutover} has come and no production reader is named in "
+            f"{CONFIG_FILE}: set production_reader = api-prod once production's api runs (or move "
             "platform_cutover if the cutover moved)"
         )
     return None
+
+
+def reader_service(config: dict[str, str]) -> tuple[str, str | None]:
+    """(compose service, profile) the reader runs in: the named production reader, else the legacy
+    monitoring. Call after cutover_problem, which refuses a name not in PRODUCTION_READERS."""
+    name = config.get("production_reader") or ""
+    return PRODUCTION_READERS[name] if name else LEGACY_READER
 
 
 def sync_sql(
@@ -312,7 +328,7 @@ def _run(command: Sequence[str], stdin: str) -> subprocess.CompletedProcess[str]
     return subprocess.run(list(command), input=stdin, capture_output=True, text=True, timeout=TIMEOUT)
 
 
-def compose(compose_dir: Path, *args: str) -> list[str]:
+def compose(compose_dir: Path, *args: str, profile: str | None = None) -> list[str]:
     return [
         "docker",
         "compose",
@@ -320,12 +336,14 @@ def compose(compose_dir: Path, *args: str) -> list[str]:
         str(compose_dir),
         "-f",
         str(compose_dir / "docker-compose.yml"),
+        # a service in a profile is unknown to compose unless its profile is named
+        *(["--profile", profile] if profile else []),
         *args,
     ]
 
 
-def find_container(run: Runner, compose_dir: Path, service: str) -> str:
-    r = run(compose(compose_dir, "ps", "-q", service), "")
+def find_container(run: Runner, compose_dir: Path, service: str, profile: str | None = None) -> str:
+    r = run(compose(compose_dir, "ps", "-q", service, profile=profile), "")
     ids = r.stdout.split()
     if r.returncode != 0 or len(ids) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", ids[0]):
         raise SyncError(
@@ -422,7 +440,13 @@ def main(argv: Sequence[str], run: Runner | None = None, clock: Callable[[], dt.
     )
     ap.add_argument("--now", help="pretend it is this UTC time (dry runs only: it moves the cutover rule)")
     ap.add_argument("--compose-dir", type=Path, default=COMPOSE_DIR)
-    ap.add_argument("--monitoring-container", help="container name; default: the compose service 'monitoring'")
+    ap.add_argument(
+        "--reader-container",
+        "--monitoring-container",
+        dest="reader_container",
+        help="container to run the reader in; default: the compose service of the reader in use "
+        "('monitoring', or production_reader's)",
+    )
     ap.add_argument("--reader", type=Path, default=READER)
     ap.add_argument("--expected-ref", default=EXPECTED_REF)
     ap.add_argument(
@@ -462,8 +486,8 @@ def main(argv: Sequence[str], run: Runner | None = None, clock: Callable[[], dt.
         (args.db_container, NAME.fullmatch(args.db_container)),
         (args.expected_ref, REF.fullmatch(args.expected_ref)),
         *(
-            [(args.monitoring_container, NAME.fullmatch(args.monitoring_container))]
-            if args.monitoring_container
+            [(args.reader_container, NAME.fullmatch(args.reader_container))]
+            if args.reader_container
             else []
         ),
     ]:
@@ -474,6 +498,7 @@ def main(argv: Sequence[str], run: Runner | None = None, clock: Callable[[], dt.
         "execute": args.execute,
         "allow_fewer": args.allow_fewer,
         "supabase_ref": None,
+        "reader": None,
         "counts": None,
         "apply": None,
     }
@@ -516,13 +541,16 @@ def _sync(
     status: dict[str, Any],
 ) -> tuple[str, str]:
     """One run up to its (result, message). A SyncError out of here means nothing was sent."""
-    problem = cutover_problem(read_config(args.config), now.date())
+    config = read_config(args.config)
+    problem = cutover_problem(config, now.date())
     if problem:
         raise SyncError(problem)
-    container = args.monitoring_container or find_container(run, args.compose_dir, MONITORING_SERVICE)
+    service, profile = reader_service(config)
+    status["reader"] = service
+    container = args.reader_container or find_container(run, args.compose_dir, service, profile)
     links = read_links(run, container, args.reader)
     status["supabase_ref"] = links["ref"]
-    check_ref(links["ref"], links["ref_other"], args.expected_ref)
+    check_ref(links["ref"], links["ref_other"], args.expected_ref, service)
     locations = read_full_rate(run, args.compose_dir)
     rows = links["rows"] + env_rows(locations)
     counts = {s: sum(r["source"] == s for r in rows) for s in ("legacy", "platform", "env")}
@@ -532,7 +560,7 @@ def _sync(
     read_summary = (
         f"{counts['legacy']} legacy, {counts['platform']} platform, {counts['env']} full-rate links "
         f"({links['unreadable']} unreadable, {links['unlinked']} sensors without a link) "
-        f"from Supabase {links['ref']}"
+        f"from Supabase {links['ref']} via {service}"
     )
     log(f"read {read_summary}")
     if args.no_push:

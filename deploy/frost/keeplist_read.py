@@ -1,7 +1,10 @@
-"""Reads the project links of the legacy monitoring Supabase, for the FROST keep list.
+"""Reads the project links in the monitoring schema of the Supabase project, for the FROST keep list.
 
-Runs INSIDE the monitoring container on server 1, script on stdin, so nothing is copied in and
-no credential leaves the container (plan docs/designs/frost-partition-upkeep.md, section 5):
+Runs INSIDE a container on server 1 that already holds DATABASE_URL, script on stdin, so nothing
+is copied in and no credential leaves the container (plan docs/designs/frost-partition-upkeep.md,
+section 5): the legacy monitoring's, or after the platform cutover production's platform api
+(api-prod, production_reader in /etc/frost-keeplist.conf). Both images have psycopg2 and both
+read the same project and tables: the platform writes its links to monitoring.sensors too.
 
     docker exec -i geo-insights-monitoring-1 python3 - < keeplist_read.py
 
@@ -26,7 +29,7 @@ identity at all (hand-made sensors) are only counted (counts.unlinked).
 It never prints DATABASE_URL, a password or any other environment value; only the project ref
 (public: it is in every Supabase URL). On error it prints the exception type, and for an error
 the database raised its SQLSTATE and primary message, on stderr, and exits non-zero.
-Standard library at import time; psycopg2 (in the monitoring image) is imported in main().
+Standard library at import time; psycopg2 (in the monitoring and platform api images) is imported in main().
 """
 
 from __future__ import annotations
@@ -314,7 +317,7 @@ def main(
             print("keeplist_read: DATABASE_URL is not set", file=err)
             return 2
         if connect is None:
-            import psycopg2  # in the monitoring image; not needed to import this file
+            import psycopg2  # in the monitoring and platform api images; not needed to import this file
 
             connect = psycopg2.connect
         ref, other = refs(dsn, env.get("SUPABASE_URL"))
