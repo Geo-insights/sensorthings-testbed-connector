@@ -60,15 +60,21 @@ exec 9>"$LOCK" || { log "FAIL cannot open $LOCK"; exit 1; }
 flock -n 9 || { log "SKIP another frost-backup run holds the lock"; exit 0; }
 
 # Prune before writing, not after: with a 2.7 GB dump and a 38 GB disk the peak matters more
-# than holding one extra copy. Both lines keep exactly KEEP_* files once the new dump below
-# has landed. Partial dumps are named *.part and corrupt ones *.bad, so neither matches these
-# globs and neither can displace a good backup.
+# than holding one extra copy. A run prunes ONLY its own mode, leaving KEEP_* - 1 so that it
+# keeps exactly KEEP_* once the new dump below has landed (a run that fails after the prune
+# leaves KEEP_* - 1 until the next good run of that mode). Until 2026-12-23 every run pruned
+# both modes, and since no full dump lands on a meta night, each 03:20 meta run cut the fulls to
+# KEEP_FULL - 1 = 1: the history this keeps was one full backup, not two (that is how the
+# 2026-12-15 full went on 2026-12-21); each Sunday full run likewise cut the metas to 13 until
+# the next night. Partial dumps are named *.part and corrupt ones *.bad, so
+# neither matches these globs and neither can displace a good backup.
 # A mis-set constant must not be able to empty the directory: tail -n +1 (and +0) prints
 # every line, so KEEP_* below 2 would delete every dump before the new one is written.
 [ "$KEEP_FULL" -ge 2 ] && [ "$KEEP_META" -ge 2 ] || { log "FAIL bad retention (KEEP_FULL=$KEEP_FULL KEEP_META=$KEEP_META)"; exit 1; }
 stale_dumps() {
-  ls -1t "$DEST"/frost-full-*.dump 2>/dev/null | tail -n +"$KEEP_FULL"
-  ls -1t "$DEST"/frost-meta-*.dump 2>/dev/null | tail -n +"$KEEP_META"
+  local keep=$KEEP_META
+  [ "$mode" = full ] && keep=$KEEP_FULL
+  ls -1t "$DEST"/frost-"$mode"-*.dump 2>/dev/null | tail -n +"$keep"
 }
 
 need_gb=1

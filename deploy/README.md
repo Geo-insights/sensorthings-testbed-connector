@@ -122,6 +122,8 @@ happens once that check has passed -- so a tight night never spends a good backu
 then refuses, and never refuses a run that rotation alone would have made room for. A `meta`
 dump over 256 MB is rejected outright: at that size the OBSERVATIONS exclusion has stopped
 matching what holds the rows, which is what partitioning the table did to it on 2026-12-16.
+Each run prunes only its own mode. Until 2026-12-23 every run pruned both, so each nightly
+`meta` run cut the full dumps to one and the "Keeps 2" above was really 1.
 
 ### Is the backup any good?
 
