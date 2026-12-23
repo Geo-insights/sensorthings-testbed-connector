@@ -97,7 +97,7 @@ Install this version after the first `frost-partitions --execute` run. Installed
 On the FROST server it also runs the `retention` check (Sensor.Community retention, plan Part B). It says nothing while neither `/var/lib/frost-upkeep/retention.json` nor the schema `geo_retention` exists. It reads the status file and one catalog query (no scan of `OBSERVATIONS`), and reports:
 - the last `frost-retention` run ended FAIL or STOP, or only SKIPs followed one;
 - a table in `obs_retired` whose `_retired_<YYYYMMDD>` date is more than 14 days ago (a forgotten drop holding disk);
-- a copy that is still `copying` or `copied` 24 hours after it began, a table in `obs_stage` that belongs to no copy under way, or an `_undone_<YYYYMMDD>` table there older than 14 days;
+- a copy still `copying` 24 hours after it began or still `copied` (waiting for its swap) after 72 hours, a table in `obs_stage` that belongs to no copy under way, or an `_undone_<YYYYMMDD>` table there older than 14 days;
 - a `retention_log` trigger on a slice swapped more than 14 days ago, or on a slice with no copy or swap under way.
 
 After gate G8 (`retention_execute=on` in `/etc/frost-upkeep.conf`) it also reports a missing status file, and no finished run (OK or NOOP) for more than 8 days.

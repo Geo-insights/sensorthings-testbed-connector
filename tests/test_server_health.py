@@ -453,7 +453,8 @@ def test_retention_fail_and_stop_are_reported():
                               "message": "classifiers disagree"}) == [
         "retention: frost-retention stopped (copy): classifiers disagree"]
     assert _retention(status={**OK_STATUS, "result": "SKIP", "unresolved_fail": "keep list changed"}) == [
-        "retention: frost-retention failed, only skipped since: keep list changed"]
+        "retention: frost-retention failed or stopped and no run of that week has cleared it since: "
+        "keep list changed"]
 
 
 def test_retention_forgotten_retired_slices_are_reported():
@@ -474,8 +475,9 @@ def test_retention_forgotten_retired_slices_are_reported():
 def test_retention_stuck_copies_and_leftover_keepers_are_reported():
     """protects=a copy that never reached its swap, and a keeper or undone slice left in obs_stage, are named;
     fails_when=obs_stage holds a 50 GB keeper for weeks (it is in no backup) and nobody notices."""
-    assert _retention(catalog=_catalog(stage=("OBS_OLD_keep",), runs=(_run("OBS_OLD", "copied", 25),))) == [
-        "retention: OBS_OLD has been copied for 25 h since its copy began (limit 24)"]
+    assert _retention(catalog=_catalog(stage=("OBS_OLD_keep",), runs=(_run("OBS_OLD", "copied", 71),))) == []
+    assert _retention(catalog=_catalog(stage=("OBS_OLD_keep",), runs=(_run("OBS_OLD", "copied", 73),))) == [
+        "retention: OBS_OLD has been copied for 73 h since its copy began (limit 72)"]
     assert _retention(catalog=_catalog(runs=(_run("OBS_OLD", "copying", 30),))) == [
         "retention: OBS_OLD has been copying for 30 h since its copy began (limit 24)"]
     assert _retention(catalog=_catalog(runs=(_run("OBS_OLD", "swapped", 30, 29),))) == []
@@ -505,6 +507,29 @@ def test_retention_change_log_triggers_are_reported():
         "retention: retention_log trigger on OBS_20261215, which has no copy or swap under way",
         "retention: retention_log trigger on OBS_20261229, which has no copy or swap under way",
     ]
+
+
+def test_retention_a_bad_or_missing_per_source_check_after_a_swap_is_reported():
+    """protects=a swapped week whose per-source check failed, or never ran, is seen before the drop;
+    fails_when=health ignores runs.counts.compare and the only alarm is the drop's STOP a week later."""
+    def swapped(compare: str | None, hours: float) -> dict[str, Any]:
+        return dict(_run("OBS_20261222", "swapped", started_h=hours + 1, swapped_h=hours), compare=compare)
+
+    assert _retention(catalog=_catalog(runs=(swapped("ok", 30),))) == []
+    assert _retention(catalog=_catalog(runs=(swapped("none", 2),))) == []  # the refresh may still run
+    late = _retention(catalog=_catalog(runs=(swapped("none", 7),)))
+    assert len(late) == 1 and "no per-source check" in late[0] and "refresh --slice OBS_20261222" in late[0]
+    bad = _retention(catalog=_catalog(runs=(swapped("bad", 1),)))
+    assert len(bad) == 1 and "per-source check of OBS_20261222 failed" in bad[0]
+    dropped = dict(swapped("bad", 300), state="dropped")
+    assert _retention(catalog=_catalog(runs=(dropped,))) == []
+
+
+def test_retention_an_unresolved_failure_names_its_week():
+    """protects=a failure of one week stays visible while other weeks succeed; fails_when=the slice is lost."""
+    status = dict(OK_STATUS, unresolved_fail="STOP: sync is fail", unresolved_slice="OBS_20261222")
+    found = _retention(status=status)
+    assert len(found) == 1 and "of OBS_20261222" in found[0] and "sync is fail" in found[0]
 
 
 def test_retention_automatic_mode_needs_progress():
@@ -604,6 +629,23 @@ def test_keeplist_problems_are_reported(tmp_path: Path):
         "keeplist: the keep-list sync ended FAIL: " + "y" * 200]
     assert _sync(tmp_path, json.dumps({"result": "OK", "message": "m"}), 37.0) == [
         "keeplist: the keep-list sync last ran 37 h ago (limit 36)"]
+
+
+def test_keeplist_skip_is_fine_while_the_last_ok_is_recent(tmp_path: Path):
+    """protects=a SKIP (backup hours) mails nothing while the last OK is under 36 h old, and the
+    age of the last OK, not of the file, decides; fails_when=every manual run in the backup hours
+    mails, or a string of SKIPs hides a keep list that stopped being refreshed."""
+    status = tmp_path / "sync.json"
+    assert _sync(tmp_path, json.dumps({"result": "SKIP", "message": "m", "last_ok": _iso(20)})) == []
+    assert _sync(tmp_path, json.dumps({"result": "SKIP", "message": "m", "last_ok": _iso(40)})) == [
+        "keeplist: the keep-list sync last ended OK 40 h ago (limit 36; last: SKIP)"]
+    assert _sync(tmp_path, json.dumps({"result": "SKIP", "message": "m"})) == [
+        "keeplist: the keep-list sync has never ended OK (last: SKIP)"]
+    assert _sync(tmp_path, json.dumps({"result": "FAIL", "message": "x", "last_ok": _iso(40)})) == [
+        "keeplist: the keep-list sync ended FAIL: x",
+        "keeplist: the keep-list sync last ended OK 40 h ago (limit 36; last: FAIL)"]
+    assert _sync(tmp_path, json.dumps({"result": "SKIP", "message": "m", "last_ok": "soon"})) == [
+        f"keeplist: sync status {status} has an unreadable last_ok"]
 
 
 def test_keeplist_check_runs_on_the_connector_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):

@@ -1,0 +1,1570 @@
+#!/usr/bin/env python3
+"""Removes old Sensor.Community rows from OBSERVATIONS slices on the FROST database (server 2), by copy and swap.
+
+    frost-retention [report|copy|swap|refresh|drop|undo|clean|auto] [--slice NAME] [--execute] [--record]
+                    [--now ISO8601 [--rehearsal]] [--backup-checked] [--container NAME] [--frost-container NAME]
+
+Plan: docs/designs/frost-partition-upkeep.md, Parts B and C (sections 4 to 7). A slice's SC rows go
+only when both SC classifiers agree, the station is not on the signed-off keep list
+(geo_retention.keep_stations) and the slice ended at least 35 days ago. Every other row stays.
+
+  report   phase 0, read-only (the default): keep and remove counts per source and week, the
+           classifier check, the keep list and free disk, written to report-<slice>-<date>.json
+  copy     phase 1: change log on the slice, copy the keeper rows to obs_stage, indexes, FKs,
+           grants, VACUUM (FREEZE, ANALYZE), catch up, checks. No lock on the parent
+  swap     phase 2 + 3: one short transaction detaches the slice to obs_retired and attaches the
+           keeper in its place; then datastream time ranges and the per-source check
+  refresh  phase 3 again (time ranges, per-source check)
+  drop     phase 4: drop the retired slice (cannot be undone): weeks after 8 days, OBS_OLD after 7
+           and --backup-checked (plan 6.3); only with a clean per-source check (run again just
+           before) and no station of the drop list on the keep list by then
+  undo     before phase 4: put the retired slice back, with every change made since the swap
+  clean    remove what an interrupted or undone run left in obs_stage, and its change log
+  auto     the weekly cron: a recorded dry run of the next week; after G8 (retention_execute=on
+           in /etc/frost-upkeep.conf) every due drop, then the swap or copy and swap of the next
+           week; never OBS_OLD, and an undone week waits for a person
+
+Changing commands need --execute and --slice; without --execute they check and print. Runs with
+--execute, and recorded ones (--record, which the cron passes), write STATUS_FILE for
+server_health.py. Exit code 0 for OK/NOOP/DRYRUN/SKIP, 1 for STOP/FAIL.
+Standard library only. It loads frost-partitions from its own directory (install both side by side).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import Counter
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+
+def _load_partitions() -> Any:
+    path = Path(__file__).resolve().with_name("frost-partitions")
+    loader = importlib.machinery.SourceFileLoader("frost_partitions", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(loader.name, module)
+    loader.exec_module(module)
+    return module
+
+
+fp = _load_partitions()
+
+UTC = dt.UTC
+DAY = dt.timedelta(days=1)
+MIN_AGE_DAYS = 35  # plan 4.2: a slice is retained once its upper bound is 35 days past
+DROP_AFTER_DAYS = {"week": 8, "OBS_OLD": 7}  # D6
+SYNC_MAX_AGE = dt.timedelta(hours=36)
+MIN_FULLRATE_DS = 20  # SC datastreams at the four env full-rate stations (12-23)
+SC_DS_TOLERANCE = 0.10  # plan 4.2: the SC datastream count against the previous report
+REPORT_MAX_AGE = dt.timedelta(days=7)  # a copy needs a fresh, clean report of its slice
+DISK_FACTOR = 1.5  # plan 7: free >= 1.5 x keeper estimate + 25 GB
+DISK_MARGIN = 25 * 1024**3
+CHANGED_CAP = 20_000  # plan 4.5 said 100k; 20k keeps the swap's catch-up well inside 10 s
+REFRESH_BATCH = 500
+REFRESH_TRIES = 20  # per batch, on a lock or deadlock failure
+LONG = 6 * 3600  # seconds: copy, index builds, validation, vacuum, the OBS_OLD report scan
+SHORT = 120
+
+STATUS_FILE = Path("/var/lib/frost-upkeep/retention.json")
+STATE_DIR = Path("/var/lib/frost-upkeep")
+CONF_FILE = Path("/etc/frost-upkeep.conf")
+DATA_PATH = Path("/var/lib/docker")  # the file system that holds the database volume
+
+SLICE_NAME = re.compile(r"^(OBS_OLD|OBS_[0-9]{8}|OBS_[0-9]{8}_[0-9]{8})$")  # = runs.slice check
+BOUND = re.compile(r"^FOR VALUES FROM \((MINVALUE|'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\+00)')\) "
+                   r"TO \('(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\+00)'\)$")
+INDEX_DEF = re.compile(r'^CREATE (UNIQUE )?INDEX ("(?:[^"]|"")+"|\S+) ON (ONLY )?(\S+) (USING .+)$')
+COLUMN = re.compile(r"^[A-Z_]+$")
+
+
+class Stop(Exception):
+    """A safety rule says no: nothing was changed, a person must look (result STOP)."""
+
+
+class Fail(Exception):
+    """Something went wrong (result FAIL)."""
+
+
+# ---------------------------------------------------------------------------------- names
+
+def check_slice(name: str) -> str:
+    if not SLICE_NAME.match(name):
+        raise ValueError(f"not a slice this job retains: {name!r}")
+    return name
+
+
+def ident(name: str) -> str:
+    """Any identifier, double-quoted (quotes doubled)."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def src(slice_: str) -> str:
+    return f"public.{ident(check_slice(slice_))}"
+
+
+def keeper(slice_: str) -> str:
+    return f"obs_stage.{ident(check_slice(slice_) + '_keep')}"
+
+
+def retired_name(slice_: str, day: dt.date) -> str:
+    return f"{check_slice(slice_)}_retired_{day:%Y%m%d}"
+
+
+def undone_name(slice_: str, day: dt.date) -> str:
+    return f"{check_slice(slice_)}_undone_{day:%Y%m%d}"
+
+
+def stage_tables_of(slice_: str, stage: Sequence[str]) -> list[str]:
+    pat = re.compile(rf"^{re.escape(check_slice(slice_))}_(keep|undone_\d{{8}})$")
+    return [t for t in stage if pat.match(t)]
+
+
+def lit(text: str) -> str:
+    return str(fp._lit(text))
+
+
+# ------------------------------------------------------------------------------ pure rules
+
+def parse_bound(expr: str) -> tuple[str | None, str]:
+    """(lower or None for MINVALUE, upper) of a finite slice's pg_get_expr(relpartbound), read in
+    UTC. Anything else (MAXVALUE, another time zone, DEFAULT) is refused."""
+    m = BOUND.match(expr or "")
+    if not m:
+        raise Stop(f"unexpected partition bound {expr!r}")
+    return m[2], m[3]
+
+
+def bound_check_sql(expr: str) -> str:
+    """The CHECK that lets ATTACH skip its scan: the partition constraint, written out."""
+    lo, hi = parse_bound(expr)
+    parts = ['"PHENOMENON_TIME_START" is not null']
+    if lo is not None:
+        parts.append(f'"PHENOMENON_TIME_START" >= {lit(lo)}::timestamptz')
+    parts.append(f'"PHENOMENON_TIME_START" < {lit(hi)}::timestamptz')
+    return "check (" + " and ".join(parts) + ")"
+
+
+def slice_kind(slice_: str) -> str:
+    return "OBS_OLD" if slice_ == "OBS_OLD" else "week"
+
+
+def eligible(sl: Any, now: dt.datetime) -> str | None:
+    """None when the slice may be retained now; else why not."""
+    if not SLICE_NAME.match(sl.name):
+        return f"{sl.name} is not a finite slice this job retains"
+    if sl.upper is None:
+        return f"{sl.name} has no upper bound"
+    if sl.upper > now - MIN_AGE_DAYS * DAY:
+        return (f"{sl.name} ends {sl.upper:%Y-%m-%d}; retention waits until "
+                f"{(sl.upper + MIN_AGE_DAYS * DAY):%Y-%m-%d} ({MIN_AGE_DAYS} days)")
+    return None
+
+
+def keeplist_problems(state: dict[str, Any], now: dt.datetime, auto_on: bool) -> list[str]:
+    """Plan section 5's STOP rules, on STATE_QUERY's answer."""
+    out: list[str] = []
+    sync = state.get("sync")
+    if not sync:
+        return ["no keep-list sync has run"]
+    if sync.get("status") != "ok":
+        out.append(f"the newest keep-list sync (run {sync.get('run_id')}) is {sync.get('status')}: {sync.get('reason')}")
+    finished = fp._epoch(sync.get("finished"))
+    if finished is None or now - finished > SYNC_MAX_AGE:
+        out.append(f"the newest keep-list sync is older than {SYNC_MAX_AGE.total_seconds() / 3600:.0f} h")
+    keep = sorted(state.get("keep") or [])
+    if len(keep) < int(state.get("max_keep") or 0):
+        out.append(f"the keep list has {len(keep)} stations, fewer than the {state.get('max_keep')} a sync recorded")
+    if (sync.get("fullrate_ds") or 0) < MIN_FULLRATE_DS:
+        out.append(f"{sync.get('fullrate_ds')} full-rate SC datastreams, expected at least {MIN_FULLRATE_DS}")
+    signoff = state.get("signoff")
+    if not signoff:
+        out.append("the keep list has never been signed off")
+    else:
+        signed = sorted(signoff.get("stations") or [])
+        added, missing = sorted(set(keep) - set(signed)), sorted(set(signed) - set(keep))
+        if missing:
+            out.append(f"signed-off stations missing from the keep list: {', '.join(missing[:10])}")
+        if added and not auto_on:
+            out.append(f"{len(added)} station(s) added since sign-off {signoff.get('id')} "
+                       f"({', '.join(added[:10])}): sign off again")
+    for p in state.get("problems") or []:
+        out.append(f"classifier problem: {p.get('problem')} x{p.get('n')} (e.g. datastream {p.get('example')})")
+    return out
+
+
+def sc_count_problem(sc_ds: int, previous: int | None) -> str | None:
+    if previous is None or previous == 0:
+        return None
+    change = abs(sc_ds - previous) / previous
+    if change > SC_DS_TOLERANCE:
+        return (f"{sc_ds} SC datastreams against {previous} in the previous report "
+                f"({change:.0%} change, tolerance {SC_DS_TOLERANCE:.0%})")
+    return None
+
+
+def disk_problem(free: int, slice_bytes: int, keep_share: float) -> str | None:
+    need = DISK_FACTOR * slice_bytes * keep_share + DISK_MARGIN
+    if free < need:
+        return f"{free / 1024**3:.1f} GB free, a copy needs {need / 1024**3:.1f} GB (1.5 x keeper + 25 GB)"
+    return None
+
+
+def drop_gate(run: dict[str, Any], now: dt.datetime, backup_checked: bool) -> str | None:
+    """Why the drop must still wait (state, the D6 days, the OBS_OLD backup check), or None."""
+    swapped = fp._epoch(run.get("swapped"))
+    if run.get("state") != "swapped" or swapped is None:
+        return f"{run.get('slice')} is {run.get('state')}, not swapped"
+    days = DROP_AFTER_DAYS[slice_kind(run["slice"])]
+    if now - swapped < days * DAY:
+        return f"{run['slice']} was swapped {swapped:%Y-%m-%d %H:%M}Z; the drop waits {days} days (D6)"
+    if run["slice"] == "OBS_OLD" and not backup_checked:
+        return "dropping the retired OBS_OLD needs --backup-checked (plan 6.3, gate G7)"
+    return None
+
+
+def compare_problem(compare: dict[str, Any] | None) -> str | None:
+    """Why a recorded per-source check forbids the drop (STOP), or None. No check at all also
+    forbids it: the swap's refresh may have failed before it ran."""
+    if not compare:
+        return "no per-source check is recorded since the swap: run refresh"
+    if compare.get("diff") or compare.get("dropped_in_new"):
+        return (f"the per-source check failed (only SC may go down): {compare.get('diff')}, "
+                f"{compare.get('dropped_in_new')} dropped-datastream rows in the new slice: run undo")
+    return None
+
+
+def norm_index(defn: str) -> tuple[bool, str]:
+    """(unique, 'USING ...') of a pg_get_indexdef, without its name and table."""
+    m = INDEX_DEF.match(defn)
+    if not m:
+        raise Stop(f"cannot read index definition {defn!r}")
+    return bool(m[1]), m[5]
+
+
+def keeper_index_sql(defn: str, slice_: str) -> str:
+    """The source's CREATE INDEX, on the keeper, with the same name."""
+    old = f" ON {src(slice_)} "
+    if defn.count(old) != 1:
+        raise Stop(f"cannot move index definition {defn!r} to the keeper")
+    return defn.replace(old, f" ON {keeper(slice_)} ") + ";"
+
+
+def shape_problems(shape: dict[str, Any]) -> list[str]:
+    """Plan 4.4 step 5: the keeper must have exactly the source's indexes and the parent's FKs, or
+    ATTACH would quietly build an index or validate an FK while holding its locks."""
+    out: list[str] = []
+    s = Counter(norm_index(i["def"]) for i in shape["src_indexes"])
+    k = Counter(norm_index(i["def"]) for i in shape["keeper_indexes"])
+    if s != k:
+        out.append(f"keeper indexes differ from the source's: missing {sorted(s - k)}, extra {sorted(k - s)}")
+    for i in shape["parent_indexes"]:
+        if norm_index(i["def"]) not in k:
+            out.append(f"no keeper index matches the parent's {i['name']}")
+    pf = Counter(f["def"] for f in shape["parent_fks"])
+    kf = Counter(f["def"] for f in shape["keeper_fks"])
+    if pf != kf:
+        out.append(f"keeper foreign keys differ from the parent's: missing {sorted(pf - kf)}, extra {sorted(kf - pf)}")
+    if not any(i["primary"] for i in shape["keeper_indexes"]):
+        out.append("the keeper has no primary key")
+    if not shape["keeper_checks"]:
+        out.append("the keeper has no CHECK for its bounds (ATTACH would scan it)")
+    if shape.get("keeper_acl") != shape.get("src_acl"):
+        out.append("the keeper's grants differ from the source's")
+    return out
+
+
+def read_conf(path: Path) -> dict[str, str]:
+    try:
+        text = path.read_text()
+    except OSError:
+        return {}
+    out = {}
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def carry_forward(status: dict[str, Any], previous: dict[str, Any],
+                  clock: Callable[[], dt.datetime] | None = None) -> dict[str, Any]:
+    """Like frost-partitions', but STOP counts as a failure, and a dry run (DRYRUN) makes no
+    progress. A success (OK, NOOP, or a clean dry run of auto or report: all its checks passed)
+    clears a failure only when it covers it: the run worked on the failure's slice (``slices``),
+    or the failure had no slice (one of auto's then needs auto or another run without a slice),
+    or a clean auto follows a failed hand-run command (auto re-checks everything it would touch).
+    A success on another week, a SKIP, and a dry run of a changing command (it checked less) keep
+    the failure, with its slice and command, so health keeps reporting it."""
+    real_now = (clock or (lambda: dt.datetime.now(UTC)))().isoformat(timespec="seconds")
+    out = dict(status)
+    out["first_run"] = previous.get("first_run") or real_now
+    progress = status["result"] in ("OK", "NOOP")
+    out["last_progress"] = real_now if progress else previous.get("last_progress")
+    for key in ("unresolved_fail", "unresolved_slice", "unresolved_command"):
+        out.pop(key, None)
+    if status["result"] in ("FAIL", "STOP"):
+        return out  # the result itself is the failure
+    fail: str | None
+    if previous.get("result") in ("FAIL", "STOP"):
+        fail = f"{previous.get('result')}: {previous.get('message')}"
+        fail_slice, fail_command = previous.get("slice"), previous.get("command")
+    else:
+        fail = previous.get("unresolved_fail")
+        fail_slice, fail_command = previous.get("unresolved_slice"), previous.get("unresolved_command")
+    if not fail:
+        return out
+    success = progress or (status["result"] == "DRYRUN" and status.get("command") in ("auto", "report"))
+    by_auto = status.get("command") == "auto"
+    covered = (fail_slice in (status.get("slices") or [status.get("slice")])
+               or (fail_slice is None and (fail_command != "auto" or by_auto))
+               or (by_auto and fail_command != "auto"))
+    if not (success and covered):
+        out.update(unresolved_fail=fail, unresolved_slice=fail_slice, unresolved_command=fail_command)
+    return out
+
+
+# ------------------------------------------------------------------------------------ SQL
+
+HEAD = "\\set QUIET on\n\\set ON_ERROR_STOP on\n\\set VERBOSITY verbose\n"
+
+SCHEMA_QUERY = ("select to_regnamespace('geo_retention') is not null and to_regnamespace('obs_stage') is not null"
+                " and to_regnamespace('obs_retired') is not null"
+                " and to_regprocedure('geo_retention.log_change()') is not null;\n")
+
+STATE_QUERY = """\
+select json_build_object(
+  'sync', (select row_to_json(s) from (
+      select run_id, status, reason, extract(epoch from finished_at) as finished, n_keep, fullrate_ds, n_mismatch
+      from geo_retention.sync_state order by run_id desc limit 1) s),
+  'max_keep', (select max(n_keep) from geo_retention.sync_state where status = 'ok'
+               and finished_at >= coalesce((select max(signed_at) from geo_retention.signoff), '-infinity')),
+  'keep', (select coalesce(json_agg(location_id order by location_id), '[]') from geo_retention.keep_stations),
+  'signoff', (select row_to_json(g) from (
+      select id, signed_by, extract(epoch from signed_at) as signed, stations
+      from geo_retention.signoff order by id desc limit 1) g),
+  'problems', (select coalesce(json_agg(p), '[]') from (
+      select problem, count(*) as n, min(ds_id) as example from geo_retention.ds_class_problems()
+      group by problem order by problem) p),
+  'sc_ds', (select count(*) from geo_retention.ds_class() k where k.by_name and k.by_site),
+  'runs', (select coalesce(json_agg(r order by r.slice), '[]') from (
+      select slice, state, bound_expr, extract(epoch from swapped_at) as swapped, retired_as, renamed, counts
+      from geo_retention.runs) r),
+  'stage', (select coalesce(json_agg(c.relname order by c.relname), '[]') from pg_class c
+            where c.relnamespace = 'obs_stage'::regnamespace and c.relkind in ('r', 'p')),
+  'retired', (select coalesce(json_agg(c.relname order by c.relname), '[]') from pg_class c
+              where c.relnamespace = 'obs_retired'::regnamespace and c.relkind in ('r', 'p')),
+  'log_triggers', (select coalesce(json_agg(c.relname order by c.relname), '[]') from pg_trigger t
+                   join pg_class c on c.oid = t.tgrelid where t.tgname = 'retention_log'));
+"""
+
+COLS_QUERY = ("select json_agg(attname order by attnum) from pg_attribute "
+              "where attrelid = 'public.\"OBSERVATIONS\"'::regclass and attnum > 0 and not attisdropped;\n")
+
+
+def drop_ds_select() -> str:
+    """Plan 4.2: SC by both classifiers, and no place the station is written is on the keep list."""
+    return ("select k.ds_id as datastream_id, coalesce(k.name_loc, '') as location_id, k.site_loc, k.thing_loc\n"
+            "  from geo_retention.ds_class() k\n"
+            "  where k.by_name and k.by_site\n"
+            "    and not exists (select 1 from geo_retention.keep_stations s\n"
+            "                    where s.location_id in (k.name_loc, k.site_loc, k.thing_loc))")
+
+
+def newly_kept(slice_: str) -> str:
+    """The stations of a slice's frozen drop list that are on the keep list now, in any of the
+    three places the station is written (a select of location_id)."""
+    return ("select distinct s.location_id from geo_retention.drop_ds x join geo_retention.keep_stations s\n"
+            "    on s.location_id in (x.location_id, x.site_loc, x.thing_loc)\n"
+            f"  where x.slice = {lit(slice_)}")
+
+
+def newly_kept_query(slice_: str) -> str:
+    return f"select coalesce(json_agg(n.location_id order by n.location_id), '[]') from ({newly_kept(slice_)}) n;\n"
+
+
+def not_dropped(slice_: str, alias: str = "o") -> str:
+    return (f"not exists (select 1 from geo_retention.drop_ds x where x.slice = {lit(slice_)} "
+            f'and x.datastream_id = {alias}."DATASTREAM_ID")')
+
+
+def not_logged(slice_: str, alias: str = "o") -> str:
+    return (f"not exists (select 1 from geo_retention.changed c where c.slice = {lit(slice_)} "
+            f'and c.id = {alias}."ID")')
+
+
+def report_sql(slice_: str) -> str:
+    return HEAD + f"""\
+begin transaction isolation level repeatable read read only;
+set local statement_timeout = 0;
+set local timezone = 'UTC';
+with dropset as materialized (
+  {drop_ds_select()}
+), per as (
+  select coalesce(split_part(d."NAME", ' ', 1), '?') as source,
+         to_char(date_bin('7 days', o."PHENOMENON_TIME_START", timestamptz '2026-12-22 00:00:00+00'), 'YYYY-MM-DD') as week,
+         count(*) filter (where x.datastream_id is null) as keep_rows,
+         count(*) filter (where x.datastream_id is not null) as drop_rows
+  from only {src(slice_)} o
+  left join public."DATASTREAMS" d on d."ID" = o."DATASTREAM_ID"
+  left join dropset x on x.datastream_id = o."DATASTREAM_ID"
+  group by 1, 2)
+select json_build_object(
+  'rows', (select coalesce(json_agg(p order by p.week, p.source), '[]') from per p),
+  'drop_ds', (select count(*) from dropset),
+  'drop_stations', (select count(distinct location_id) from dropset),
+  'bound', (select pg_get_expr(c.relpartbound, c.oid) from pg_class c where c.oid = {lit(src(slice_))}::regclass),
+  'bytes', pg_total_relation_size({lit(src(slice_))}::regclass),
+  'heap_bytes', pg_relation_size({lit(src(slice_))}::regclass));
+rollback;
+"""
+
+
+def lock_loop(steps: Sequence[tuple[str, str]], budget_s: int = 5) -> str:
+    """Part A's lock loop: each lock with what is left of the budget (at most 3 s per wait); on a
+    timeout, SQLSTATE 55P03 and who holds a lock on that table. ``steps``: (relation, mode)."""
+    arr = ",\n      ".join(f"array[{lit(rel)}, {lit(mode)}]" for rel, mode in steps)
+    return f"""\
+do $lock$
+declare
+  deadline timestamptz := clock_timestamp() + interval '{budget_s} s';
+  step text[];
+  left_ms int;
+begin
+  foreach step slice 1 in array array[
+      {arr}] loop
+    left_ms := least(3000, floor(extract(epoch from deadline - clock_timestamp()) * 1000))::int;
+    if left_ms <= 0 then
+      raise exception using errcode = '55P03', message = 'lock budget of {budget_s} s spent before ' || step[1];
+    end if;
+    perform set_config('lock_timeout', left_ms || 'ms', true);
+    begin
+      execute format('lock table only %s in %s mode', step[1], step[2]);
+    exception when lock_not_available then
+      raise exception using errcode = '55P03', message = format('lock on %s not granted in %s ms; held by: %s',
+        step[1], left_ms, (select coalesce(string_agg(format('pid %s %s (%s, xact %s s)', a.pid,
+          coalesce(nullif(a.application_name, ''), a.backend_type), a.state,
+          coalesce(round(extract(epoch from now() - a.xact_start)), 0)), '; '), 'nobody')
+         from pg_stat_activity a where a.pid in (select l.pid from pg_locks l
+           where l.relation = step[1]::regclass and l.granted and l.pid <> pg_backend_pid())));
+    end;
+  end loop;
+end $lock$;
+set local lock_timeout = '3s';
+"""
+
+
+def short_tx(body: str, steps: Sequence[tuple[str, str]], timeout: str = "10s") -> str:
+    return (HEAD + "set deadlock_timeout = '50ms';\nset client_connection_check_interval = '1s';\n"
+            f"set statement_timeout = '{timeout}';\nbegin;\nset local timezone = 'UTC';\n"
+            + lock_loop(steps) + body + "commit;\n")
+
+
+def start_sql(slice_: str, sync_run: int | None, signoff_id: int | None) -> str:
+    """Copy step 1: the run row, the frozen drop list, the change-log trigger. Short; the slice in
+    SHARE ROW EXCLUSIVE (CREATE TRIGGER's lock), nothing on the parent."""
+    s = lit(slice_)
+    body = f"""\
+do $check$ begin
+  if exists (select 1 from geo_retention.runs where slice = {s} and state <> 'undone') then
+    raise exception 'run row for {slice_} exists already; nothing changed';
+  end if;
+  if exists (select 1 from geo_retention.runs where state in ('copying', 'copied')) then
+    raise exception 'another slice is being copied; nothing changed';
+  end if;
+  if exists (select 1 from geo_retention.ds_class_problems()) then
+    raise exception 'SC classifier problems (see report); nothing changed';
+  end if;
+end $check$;
+delete from geo_retention.runs where slice = {s};
+delete from geo_retention.drop_ds where slice = {s};
+delete from geo_retention.changed where slice = {s};
+insert into geo_retention.runs (slice, state, bound_expr, sync_run_id, signoff_id)
+  select {s}, 'copying', pg_get_expr(c.relpartbound, c.oid), {sync_run or 'null'}, {signoff_id or 'null'}
+  from pg_class c where c.oid = {lit(src(slice_))}::regclass;
+insert into geo_retention.drop_ds (slice, datastream_id, location_id, site_loc, thing_loc)
+  select {s}, datastream_id, location_id, site_loc, thing_loc from ({drop_ds_select()}) d;
+create trigger retention_log after insert or update or delete on {src(slice_)}
+  for each row execute function geo_retention.log_change({s});
+"""
+    return short_tx(body, [(src(slice_), "share row exclusive")])
+
+
+def copy_sql(slice_: str, cols: Sequence[str], checks: Sequence[dict[str, str]], bound_expr: str) -> str:
+    """Copy step 2: the keeper table and its rows, in one transaction (long; no parent lock)."""
+    col = ", ".join(ident(c) for c in cols)
+    sel = ", ".join(f"o.{ident(c)}" for c in cols)
+    lines = [HEAD, "set statement_timeout = 0;", "set lock_timeout = '3s';", "set work_mem = '256MB';",
+             "set client_connection_check_interval = '1s';", "begin;", "set local timezone = 'UTC';",
+             f'create table {keeper(slice_)} (like public."OBSERVATIONS" including defaults);']
+    if checks:
+        lines += [f"alter table {keeper(slice_)} add constraint {ident(c['name'])} {c['def']};" for c in checks]
+    else:
+        lines.append(f"alter table {keeper(slice_)} add constraint {ident(slice_ + '_bound')} {bound_check_sql(bound_expr)};")
+    lines += [f"insert into {keeper(slice_)} ({col})",
+              f"  select {sel} from only {src(slice_)} o where {not_dropped(slice_)};",
+              "commit;"]
+    return "\n".join(lines) + "\n"
+
+
+def index_sql(slice_: str, src_indexes: Sequence[dict[str, Any]]) -> str:
+    """Copy step 3: the source's indexes on the keeper, same names; the primary key as a constraint."""
+    lines = [HEAD, "set statement_timeout = 0;", "set maintenance_work_mem = '1GB';",
+             "set client_connection_check_interval = '1s';"]
+    for i in src_indexes:
+        if i["primary"]:
+            if norm_index(i["def"]) != (True, 'USING btree ("ID")') or i.get("con") != i["name"]:
+                raise Stop(f"unexpected primary key on {slice_}: {i['def']}")
+            lines.append(f'alter table {keeper(slice_)} add constraint {ident(i["name"])} primary key ("ID");')
+        else:
+            lines.append(keeper_index_sql(i["def"], slice_))
+    return "\n".join(lines) + "\n"
+
+
+def referenced(fk_def: str) -> str:
+    m = re.search(r'REFERENCES ("[A-Z_]+"|[a-z_]+)\(', fk_def)
+    if not m:
+        raise Stop(f"cannot read foreign key {fk_def!r}")
+    return "public." + m[1]
+
+
+def fk_add_sql(slice_: str, fk: dict[str, str]) -> str:
+    if "NOT VALID" in fk["def"]:
+        raise Stop(f"source foreign key {fk['name']} is not valid")
+    body = f"alter table {keeper(slice_)} add constraint {ident(fk['name'])} {fk['def']} not valid;\n"
+    return short_tx(body, [(referenced(fk["def"]), "share row exclusive"), (keeper(slice_), "access exclusive")])
+
+
+def fk_validate_sql(slice_: str, fk: dict[str, str]) -> str:
+    return (HEAD + "set statement_timeout = 0;\nset lock_timeout = '3s';\n"
+            f"alter table {keeper(slice_)} validate constraint {ident(fk['name'])};\n")
+
+
+def grant_sql(slice_: str) -> str:
+    """Copy step 4: the source's grants on the keeper (weeks have none; OBS_OLD has the API role's)."""
+    return HEAD + f"""\
+do $grant$
+declare r record;
+begin
+  for r in select a.grantee, a.privilege_type, a.is_grantable
+           from pg_class c, aclexplode(c.relacl) a
+           where c.oid = {lit(src(slice_))}::regclass and a.grantee <> c.relowner loop
+    execute format('grant %s on %s to %s%s', r.privilege_type, {lit(keeper(slice_))},
+                   case when r.grantee = 0 then 'public' else r.grantee::regrole::text end,  -- quoted already
+                   case when r.is_grantable then ' with grant option' else '' end);
+  end loop;
+end $grant$;
+"""
+
+
+def vacuum_sql(slice_: str) -> str:
+    return HEAD + f"set statement_timeout = 0;\nvacuum (freeze, analyze) {keeper(slice_)};\n"
+
+
+def catchup_sql(slice_: str, cols: Sequence[str], target: str | None = None) -> str:
+    """Catch up without locks: take the logged ids, then re-read those rows from the slice. A writer
+    still busy with a logged row holds its log row (log_change's "do update"), so the delete waits
+    for it, and the re-read (a later statement, a newer snapshot) sees its change.
+    ``target`` None: into the keeper, keep rows only (the copy and the swap). Else that relation
+    (the retired slice, before an undo), every row."""
+    col = ", ".join(ident(c) for c in cols)
+    sel = ", ".join(f"o.{ident(c)}" for c in cols)
+    rel = target or keeper(slice_)
+    where = "" if target else f" where {not_dropped(slice_)}"
+    return HEAD + f"""\
+set statement_timeout = '30min';
+set lock_timeout = '3s';
+begin;
+create temp table caught (id bigint primary key) on commit drop;
+with d as (delete from geo_retention.changed where slice = {lit(slice_)} returning id)
+  insert into caught select id from d;
+delete from {rel} k using caught c where k."ID" = c.id;
+insert into {rel} ({col})
+  select {sel} from only {src(slice_)} o join caught c on c.id = o."ID"{where};
+select count(*) from caught;
+commit;
+"""
+
+
+def verify_sql(slice_: str) -> str:
+    """Copy step 5: in one snapshot, the keeper holds exactly the source's keep rows, apart from
+    the rows the log says changed (the swap replays those under its lock)."""
+    return HEAD + f"""\
+begin transaction isolation level repeatable read read only;
+set local statement_timeout = 0;
+select json_build_object(
+  'src_keep', (select count(*) from only {src(slice_)} o where {not_dropped(slice_)} and {not_logged(slice_)}),
+  'keeper', (select count(*) from {keeper(slice_)} o where {not_logged(slice_)}),
+  'missing', (select count(*) from only {src(slice_)} o where {not_dropped(slice_)} and {not_logged(slice_)}
+              and not exists (select 1 from {keeper(slice_)} k where k."ID" = o."ID")),
+  'keeper_dropped', (select count(*) from {keeper(slice_)} o where not {not_dropped(slice_)}),
+  'src_rows', (select count(*) from only {src(slice_)}),
+  'changed', (select count(*) from geo_retention.changed where slice = {lit(slice_)}),
+  'keeper_bytes', pg_total_relation_size({lit(keeper(slice_))}::regclass),
+  'src_bytes', pg_total_relation_size({lit(src(slice_))}::regclass));
+rollback;
+"""
+
+
+def shape_query(slice_: str, keeper_rel: str | None = None) -> str:
+    """Indexes, FKs and CHECKs of the source slice, the parent and the keeper, and both ACLs."""
+    k = lit(keeper_rel or keeper(slice_))
+    s = lit(src(slice_))
+
+    def idx(rel: str) -> str:
+        return (f"(select coalesce(json_agg(json_build_object('name', i.relname, 'def', pg_get_indexdef(x.indexrelid),"
+                f" 'primary', x.indisprimary, 'con', (select k.conname from pg_constraint k where k.conindid = x.indexrelid"
+                f" and k.conrelid = x.indrelid and k.contype in ('p', 'u'))) order by i.relname), '[]')"
+                f" from pg_index x join pg_class i on i.oid = x.indexrelid where x.indrelid = to_regclass({rel}))")
+
+    def con(rel: str, kind: str) -> str:
+        return (f"(select coalesce(json_agg(json_build_object('name', conname, 'def', pg_get_constraintdef(oid))"
+                f" order by conname), '[]') from pg_constraint where conrelid = to_regclass({rel}) and contype = '{kind}')")
+
+    def acl(rel: str) -> str:
+        return (f"(select coalesce(json_agg(a::text order by a::text), '[]') from pg_class c,"
+                f" unnest(c.relacl) a where c.oid = to_regclass({rel}))")
+
+    par = lit('public."OBSERVATIONS"')
+    return (f"select json_build_object('src_indexes', {idx(s)}, 'src_fks', {con(s, 'f')}, 'src_checks', {con(s, 'c')},"
+            f" 'parent_indexes', {idx(par)}, 'parent_fks', {con(par, 'f')},"
+            f" 'keeper_indexes', {idx(k)}, 'keeper_fks', {con(k, 'f')}, 'keeper_checks', {con(k, 'c')},"
+            f" 'src_acl', {acl(s)}, 'keeper_acl', {acl(k)});\n")
+
+
+def attached_asserts(rel: str, other: str, n_indexes: int, with_log: bool) -> str:
+    """The shape a slice must have once attached (Part A's checks, plus the index count, the
+    change-log trigger, and grants equal to those of ``other``, the table it replaced)."""
+    log_n = 1 if with_log else 0
+    return f"""\
+do $assert$
+declare r record; bad text[] := '{{}}';
+begin
+  select c.oid, c.relname, c.relowner, c.relispartition into r from pg_class c where c.oid = {lit(rel)}::regclass;
+  if not r.relispartition or not exists (select 1 from pg_inherits h where h.inhrelid = r.oid
+      and h.inhparent = 'public."OBSERVATIONS"'::regclass) then
+    bad := bad || 'not a partition of OBSERVATIONS'::text; end if;
+  if not exists (select 1 from pg_index x where x.indrelid = r.oid and x.indisprimary and x.indisvalid) then
+    bad := bad || 'no valid primary key'::text; end if;
+  if not exists (select 1 from pg_index x join pg_inherits h on h.inhrelid = x.indexrelid
+                 where x.indrelid = r.oid and x.indisvalid and h.inhparent = 'public."OBS_DS_PHENTIME"'::regclass) then
+    bad := bad || 'no valid OBS_DS_PHENTIME leaf'::text; end if;
+  if (select count(*) from pg_index x where x.indrelid = r.oid) <> {n_indexes} then
+    bad := bad || format('%s indexes, expected {n_indexes}', (select count(*) from pg_index x where x.indrelid = r.oid)); end if;
+  if (select count(*) from pg_constraint k where k.conrelid = r.oid and k.contype = 'f') <> 2
+     or (select count(*) from pg_constraint k where k.conrelid = r.oid and k.contype = 'f' and k.conparentid <> 0) <> 2 then
+    bad := bad || 'not exactly 2 foreign keys, both inherited'::text; end if;
+  if (select count(*) from pg_trigger t where t.tgrelid = r.oid and t.tgparentid <> 0
+      and t.tgname like 'datastreams_actualization_%') <> 3 then
+    bad := bad || 'not exactly 3 cloned triggers'::text; end if;
+  if (select count(*) from pg_trigger t where t.tgrelid = r.oid and t.tgname = 'retention_log') <> {log_n} then
+    bad := bad || 'retention_log trigger: expected {log_n}'::text; end if;
+  if (select coalesce(array_agg(a::text order by a::text), '{{}}') from pg_class c, unnest(c.relacl) a where c.oid = r.oid)
+     is distinct from
+     (select coalesce(array_agg(a::text order by a::text), '{{}}') from pg_class c, unnest(c.relacl) a
+      where c.oid = {lit(other)}::regclass) then
+    bad := bad || 'grants differ from the table it replaced'::text; end if;
+  if r.relowner <> (select relowner from pg_class where oid = 'public."OBSERVATIONS"'::regclass) then
+    bad := bad || 'owner differs from OBSERVATIONS'::text; end if;
+  if (select partdefid from pg_partitioned_table where partrelid = 'public."OBSERVATIONS"'::regclass) <> 0 then
+    bad := bad || 'a DEFAULT partition exists'::text; end if;
+  if array_length(bad, 1) > 0 then raise exception 'shape check failed: %', array_to_string(bad, '; '); end if;
+end $assert$;
+"""
+
+
+def swap_sql(slice_: str, cols: Sequence[str], bound_expr: str, day: dt.date, n_indexes: int) -> str:
+    """Phase 2, one transaction (plan 4.5): catch up under the locks, detach the slice to
+    obs_retired (indexes renamed with a date suffix), attach the keeper in its place, assert."""
+    parse_bound(bound_expr)
+    s = lit(slice_)
+    col = ", ".join(ident(c) for c in cols)
+    sel = ", ".join(f"o.{ident(c)}" for c in cols)
+    ret = retired_name(slice_, day)
+    ret_rel = f"obs_retired.{ident(ret)}"
+    suffix = f"_r{day:%Y%m%d}"
+    body = f"""\
+do $check$ begin
+  if (select state from geo_retention.runs where slice = {s}) is distinct from 'copied' then
+    raise exception 'run for {slice_} is not in state copied';
+  end if;
+  if (select bound_expr from geo_retention.runs where slice = {s})
+     <> (select pg_get_expr(c.relpartbound, c.oid) from pg_class c where c.oid = {lit(src(slice_))}::regclass) then
+    raise exception '{slice_} no longer has the bounds it had when the copy began';
+  end if;
+  if exists ({newly_kept(slice_)}) then
+    raise exception 'a station of the drop list is now on the keep list: run clean, then copy again';
+  end if;
+  if (select count(*) from geo_retention.changed where slice = {s}) > {CHANGED_CAP} then
+    raise exception 'more than {CHANGED_CAP} changed rows to catch up under the lock; run swap again';
+  end if;
+  if to_regclass({lit(ret_rel)}) is not null then
+    raise exception '{ret} exists already';
+  end if;
+end $check$;
+delete from {keeper(slice_)} k using geo_retention.changed c where c.slice = {s} and k."ID" = c.id;
+insert into {keeper(slice_)} ({col})
+  select {sel} from only {src(slice_)} o join geo_retention.changed c on c.slice = {s} and c.id = o."ID"
+  where {not_dropped(slice_)};
+drop trigger retention_log on {src(slice_)};
+delete from geo_retention.changed where slice = {s};
+alter table public."OBSERVATIONS" detach partition {src(slice_)};
+alter table {src(slice_)} set schema obs_retired;
+alter table obs_retired.{ident(slice_)} rename to {ident(ret)};
+do $rename$
+declare r record; m jsonb := '{{}}'; nn text;
+begin
+  for r in select i.relname from pg_index x join pg_class i on i.oid = x.indexrelid
+           where x.indrelid = {lit(ret_rel)}::regclass order by i.relname loop
+    nn := left(r.relname, 53) || {lit(suffix)};
+    execute format('alter index obs_retired.%I rename to %I', r.relname, nn);
+    m := m || jsonb_build_object(nn, r.relname);
+  end loop;
+  update geo_retention.runs set renamed = m where slice = {s};
+end $rename$;
+alter table {keeper(slice_)} set schema public;
+alter table public.{ident(slice_ + '_keep')} rename to {ident(slice_)};
+alter table public."OBSERVATIONS" attach partition {src(slice_)} {bound_expr};
+create trigger retention_log after insert or update or delete on {src(slice_)}
+  for each row execute function geo_retention.log_change({s});
+{attached_asserts(src(slice_), ret_rel, n_indexes, with_log=True)}
+update geo_retention.runs set state = 'swapped', swapped_at = now(), retired_as = {lit(ret)}, updated_at = now()
+  where slice = {s};
+"""
+    steps = [('public."DATASTREAMS"', "access exclusive"), ('public."FEATURES"', "access exclusive"),
+             ('public."OBSERVATIONS"', "access exclusive"), (src(slice_), "access exclusive"),
+             (keeper(slice_), "access exclusive")]
+    return short_tx(body, steps)
+
+
+def retired_check_sql(slice_: str, retired: str, bound_expr: str) -> str:
+    """After the swap: a retired week gets the bound CHECK it lacks, so an undo's ATTACH needs no
+    scan. Only the retired table is locked; nobody reads it."""
+    rel = f"obs_retired.{ident(retired)}"
+    name = slice_ + "_bound"
+    return HEAD + f"""\
+set statement_timeout = '30min';
+set lock_timeout = '3s';
+do $c$ begin
+  if not exists (select 1 from pg_constraint where conrelid = {lit(rel)}::regclass and contype = 'c') then
+    execute {lit(f'alter table {rel} add constraint {ident(name)} {bound_check_sql(bound_expr)}')};
+  end if;
+end $c$;
+"""
+
+
+def refresh_sql(slice_: str) -> str:
+    """Phase 3: the time ranges of the dropped datastreams, from what is left (NULL when nothing),
+    in batches that commit one by one. No lock beyond the rows updated; a concurrent insert that
+    moves an end forward is lost for that datastream until its next observation. A batch that
+    meets a lock or deadlock failure is tried again in place (up to REFRESH_TRIES), so a busy
+    datastream does not send the whole refresh back to its first batch."""
+    s = lit(slice_)
+    return HEAD + f"""\
+set statement_timeout = 0;
+set lock_timeout = '3s';
+set deadlock_timeout = '50ms';
+do $refresh$
+declare last bigint := 0; nxt bigint; tries int;
+begin
+  loop
+    tries := 0;
+    loop
+      begin
+        with b as (select datastream_id from geo_retention.drop_ds where slice = {s} and datastream_id > last
+                   order by datastream_id limit {REFRESH_BATCH}),
+        a as (select b.datastream_id as id, min(o."PHENOMENON_TIME_START") as ps,
+                     max(coalesce(o."PHENOMENON_TIME_END", o."PHENOMENON_TIME_START")) as pe,
+                     min(o."RESULT_TIME") as rs, max(o."RESULT_TIME") as re
+              from b left join public."OBSERVATIONS" o on o."DATASTREAM_ID" = b.datastream_id
+              group by b.datastream_id),
+        u as (update public."DATASTREAMS" d set "PHENOMENON_TIME_START" = a.ps, "PHENOMENON_TIME_END" = a.pe,
+                     "RESULT_TIME_START" = a.rs, "RESULT_TIME_END" = a.re
+              from a where d."ID" = a.id
+                and (d."PHENOMENON_TIME_START", d."PHENOMENON_TIME_END", d."RESULT_TIME_START", d."RESULT_TIME_END")
+                    is distinct from (a.ps, a.pe, a.rs, a.re)
+              returning d."ID")
+        select max(id) into nxt from a;  -- u runs whether or not it is read
+        exit;
+      exception when deadlock_detected or lock_not_available then
+        tries := tries + 1;
+        if tries >= {REFRESH_TRIES} then raise; end if;
+        perform pg_sleep(1);
+      end;
+    end loop;
+    exit when nxt is null;
+    last := nxt;
+    commit;  -- outside the block with the handler, so allowed
+  end loop;
+end $refresh$;
+"""
+
+
+def compare_sql(slice_: str, retired: str) -> str:
+    """Phase 3's per-source check: the keep rows of the retired slice and of the new one, by source,
+    apart from rows logged as changed since the swap. Only SC may go down."""
+    ret = f"obs_retired.{ident(retired)}"
+
+    def per(rel: str, only: str) -> str:
+        return (f'select coalesce(split_part(d."NAME", \' \', 1), \'?\') as source, count(*) as n from {only}{rel} o '
+                f'left join public."DATASTREAMS" d on d."ID" = o."DATASTREAM_ID" '
+                f"where {not_dropped(slice_)} and {not_logged(slice_)} group by 1")
+
+    return HEAD + f"""\
+begin transaction isolation level repeatable read read only;
+set local statement_timeout = 0;
+with r as ({per(ret, '')}), n as ({per(src(slice_), 'only ')})
+select json_build_object(
+  'diff', (select coalesce(json_agg(json_build_object('source', coalesce(r.source, n.source), 'retired', r.n, 'new', n.n)), '[]')
+           from r full join n on n.source = r.source where r.n is distinct from n.n),
+  'kept', (select coalesce(json_object_agg(n.source, n.n), '{{}}') from n),
+  'dropped_in_new', (select count(*) from only {src(slice_)} o where not {not_dropped(slice_)} and {not_logged(slice_)}),
+  'retired_rows', (select count(*) from {ret}),
+  'retired_bytes', pg_total_relation_size({lit(ret)}::regclass),
+  'new_bytes', pg_total_relation_size({lit(src(slice_))}::regclass));
+rollback;
+"""
+
+
+def undo_sql(slice_: str, cols: Sequence[str], retired: str, renamed: dict[str, str], bound_expr: str,
+             day: dt.date, n_indexes: int) -> str:
+    """Plan 4.8, one transaction: replay the changes since the swap into the retired slice, move the
+    new slice to obs_stage, give the retired one back its name and index names, attach it."""
+    parse_bound(bound_expr)
+    s = lit(slice_)
+    col = ", ".join(ident(c) for c in cols)
+    sel = ", ".join(f"o.{ident(c)}" for c in cols)
+    ret_rel = f"obs_retired.{ident(retired)}"
+    und = undone_name(slice_, day)
+    renames = "\n".join(f"alter index obs_retired.{ident(new)} rename to {ident(old)};" for new, old in sorted(renamed.items()))
+    body = f"""\
+do $check$ begin
+  if (select state from geo_retention.runs where slice = {s}) is distinct from 'swapped' then
+    raise exception 'run for {slice_} is not in state swapped';
+  end if;
+  if to_regclass({lit('obs_stage.' + ident(und))}) is not null then
+    raise exception '{und} exists already: run clean first';
+  end if;
+  if (select count(*) from geo_retention.changed where slice = {s}) > {CHANGED_CAP} then
+    raise exception 'more than {CHANGED_CAP} changed rows to replay under the lock; run undo again';
+  end if;
+end $check$;
+delete from {ret_rel} r using geo_retention.changed c where c.slice = {s} and r."ID" = c.id;
+insert into {ret_rel} ({col})
+  select {sel} from only {src(slice_)} o join geo_retention.changed c on c.slice = {s} and c.id = o."ID";
+drop trigger retention_log on {src(slice_)};
+delete from geo_retention.changed where slice = {s};
+alter table public."OBSERVATIONS" detach partition {src(slice_)};
+alter table {src(slice_)} set schema obs_stage;
+alter table obs_stage.{ident(slice_)} rename to {ident(und)};
+{renames}
+alter table {ret_rel} set schema public;
+alter table public.{ident(retired)} rename to {ident(slice_)};
+alter table public."OBSERVATIONS" attach partition {src(slice_)} {bound_expr};
+{attached_asserts(src(slice_), 'obs_stage.' + ident(und), n_indexes, with_log=False)}
+update geo_retention.runs set state = 'undone', undone_at = now(), updated_at = now() where slice = {s};
+"""
+    steps = [('public."DATASTREAMS"', "access exclusive"), ('public."FEATURES"', "access exclusive"),
+             ('public."OBSERVATIONS"', "access exclusive"), (src(slice_), "access exclusive"),
+             (ret_rel, "access exclusive")]
+    return short_tx(body, steps)
+
+
+def drop_fk_sql(rel: str, fk: dict[str, str]) -> str:
+    """Dropping an FK removes its triggers on the referenced table: ACCESS EXCLUSIVE there too
+    (measured on PG 16, 12-23), taken up front so the statement does not upgrade a weaker lock.
+    ``rel``: the schema-qualified, quoted table (a retired slice, or a table in obs_stage)."""
+    if not rel.startswith(("obs_retired.", "obs_stage.")):
+        raise ValueError(f"drop_fk_sql only touches obs_retired and obs_stage, not {rel}")
+    return short_tx(f"alter table {rel} drop constraint {ident(fk['name'])};\n",
+                    [(referenced(fk["def"]), "access exclusive"), (rel, "access exclusive")])
+
+
+def fks_query(rel: str) -> str:
+    return ("select coalesce(json_agg(json_build_object('name', conname, 'def', pg_get_constraintdef(oid)) "
+            f"order by conname), '[]') from pg_constraint where conrelid = {lit(rel)}::regclass and contype = 'f';\n")
+
+
+def drop_table_sql(slice_: str, retired: str) -> str:
+    rel = f"obs_retired.{ident(retired)}"
+    body = f"""\
+do $check$ begin
+  if (select state from geo_retention.runs where slice = {lit(slice_)}) is distinct from 'swapped' then
+    raise exception 'run for {slice_} is not in state swapped';
+  end if;
+  if exists (select 1 from pg_constraint where conrelid = {lit(rel)}::regclass and contype = 'f') then
+    raise exception '{retired} still has foreign keys';
+  end if;
+  if exists ({newly_kept(slice_)}) then
+    raise exception 'a station of the drop list is now on the keep list: run undo';
+  end if;
+end $check$;
+drop table {rel};
+"""
+    # SHARE on the keep list first: a sync that adds a station of this drop list waits for the
+    # drop's commit, or the drop sees its station; never a check that a commit then makes stale.
+    return short_tx(body, [("geo_retention.keep_stations", "share"), (rel, "access exclusive")])
+
+
+def finish_drop_sql(slice_: str) -> str:
+    s = lit(slice_)
+    body = f"""\
+drop trigger if exists retention_log on {src(slice_)};
+delete from geo_retention.changed where slice = {s};
+update geo_retention.runs set state = 'dropped', dropped_at = now(), updated_at = now() where slice = {s};
+"""
+    return short_tx(body, [(src(slice_), "access exclusive")])
+
+
+def clean_sql(slice_: str, stage: Sequence[str], state: str | None, has_trigger: bool) -> str:
+    """Remove an abandoned or undone run's leftovers. Never touches a swapped run or obs_retired.
+    The stage tables' FKs must be gone first (drop_fk_sql, one short transaction each): dropping a
+    table with FKs would take ACCESS EXCLUSIVE on DATASTREAMS and FEATURES without the lock loop."""
+    s = lit(slice_)
+    lines = ["do $check$ begin",
+             f"  if (select state from geo_retention.runs where slice = {s}) in ('swapped', 'dropped') then",
+             f"    raise exception 'run for {slice_} is swapped or dropped: clean does not touch it';",
+             "  end if;",
+             "end $check$;"]
+    steps: list[tuple[str, str]] = []
+    if has_trigger and state != "swapped":
+        steps.append((src(slice_), "access exclusive"))
+        lines.append(f"drop trigger if exists retention_log on {src(slice_)};")
+    for t in stage:
+        rel = f"obs_stage.{ident(t)}"
+        steps.append((rel, "access exclusive"))
+        lines.append(f"do $p$ begin if (select relispartition from pg_class where oid = {lit(rel)}::regclass) then "
+                     f"raise exception '{t} is a partition'; end if; "
+                     f"if exists (select 1 from pg_constraint where conrelid = {lit(rel)}::regclass and contype = 'f') then "
+                     f"raise exception '{t} still has foreign keys'; end if; end $p$;")
+        lines.append(f"drop table {rel};")
+    lines += [f"delete from geo_retention.changed where slice = {s};"]
+    if state in ("copying", "copied"):
+        lines += [f"delete from geo_retention.drop_ds where slice = {s};",
+                  f"delete from geo_retention.runs where slice = {s} and state in ('copying', 'copied');"]
+    return short_tx("\n".join(lines) + "\n", steps or [('geo_retention.runs', "row exclusive")])
+
+
+# ----------------------------------------------------------------------------- side effects
+
+class SqlError(Exception):
+    def __init__(self, returncode: int, state: str | None, text: str):
+        super().__init__(f"exit {returncode}, SQLSTATE {state}: {text}")
+        self.returncode, self.state, self.text = returncode, state, text
+
+    @property
+    def rolled_back(self) -> bool:
+        """psql stopped the script on an SQL error: the open transaction never reached COMMIT."""
+        return self.returncode == 3 and self.state is not None
+
+
+Runner = Callable[[Sequence[str], str, float], subprocess.CompletedProcess[str]]
+
+
+def _run(command: Sequence[str], stdin: str, timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(list(command), input=stdin, capture_output=True, text=True, timeout=timeout)
+
+
+def log(message: str) -> None:
+    print(f"frost-retention: {message}", flush=True)
+
+
+class Db:
+    def __init__(self, container: str, run: Runner | None = None,
+                 sleep: Callable[[float], None] | None = None, tries: int = fp.TRIES, wait: float = fp.RETRY_SECONDS):
+        self.container, self.run_ = container, run or _run
+        self.sleep, self.tries, self.wait = sleep or time.sleep, tries, wait
+
+    def sql(self, sql: str, timeout: float = SHORT) -> str:
+        try:
+            r = self.run_(fp.psql_command(self.container), sql, timeout)
+        except subprocess.TimeoutExpired as exc:
+            # Killing docker exec need not stop psql or the server: the transaction may still
+            # commit. No SQLSTATE, so rolled_back is False and callers treat it as an unclear ending.
+            raise SqlError(-1, None, f"psql gave no answer within {timeout:.0f}s; the statement may still "
+                                     "be running on the server") from exc
+        if r.returncode != 0:
+            raise SqlError(r.returncode, fp.sqlstate(r.stderr), fp.error_text(r.stderr))
+        return r.stdout.strip()
+
+    def json(self, sql: str, timeout: float = SHORT) -> Any:
+        out = self.sql(sql, timeout)
+        return json.loads(out) if out else None  # json_agg of records spans lines; QUIET prints nothing else
+
+    def retried(self, what: str, sql: str, timeout: float = SHORT) -> str:
+        """A transaction, retried on lock and deadlock failures (Part A's rule). Its output."""
+        for attempt in range(1, self.tries + 1):
+            started = time.monotonic()
+            try:
+                out = self.sql(sql, timeout)
+                log(f"{what}: committed in {time.monotonic() - started:.2f}s (try {attempt})")
+                return out
+            except SqlError as exc:
+                log(f"{what}: try {attempt} failed after {time.monotonic() - started:.2f}s: {exc}")
+                if not exc.rolled_back or exc.state not in fp.RETRY_SQLSTATES or attempt == self.tries:
+                    raise
+            self.sleep(self.wait)
+        raise AssertionError("unreachable")
+
+
+def latest_report(state_dir: Path, slice_: str | None = None) -> tuple[Path, dict[str, Any]] | None:
+    pattern = f"report-{slice_}-*.json" if slice_ else "report-*.json"
+    for path in sorted(state_dir.glob(pattern), key=lambda p: p.name[-13:-5], reverse=True):
+        try:
+            return path, json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+class Job:
+    def __init__(self, args: argparse.Namespace, db: Db, now: dt.datetime,
+                 clock: Callable[[], dt.datetime] | None = None):
+        self.args, self.db, self.now = args, db, now
+        self.clock = clock or (lambda: dt.datetime.now(UTC))
+        self.auto_on = read_conf(args.conf).get("retention_execute") == "on"
+        self.cols: list[str] = []
+        self.slices: list[str] = [args.slice] if args.slice else []  # the slices this run worked on
+
+    def on(self, slice_: str) -> None:
+        """auto moves to another slice: the status names it, and carry_forward sees every one."""
+        self.args.slice = slice_
+        self.slices.append(slice_)
+
+    # -- reads
+    def state(self) -> dict[str, Any]:
+        if self.db.sql(SCHEMA_QUERY) != "t":
+            raise Fail("geo_retention, obs_stage or obs_retired is missing (deploy/frost/retention/schema.sql, gate G2)")
+        st: dict[str, Any] = self.db.json(STATE_QUERY)
+        return st
+
+    def run_row(self, st: dict[str, Any], slice_: str) -> dict[str, Any] | None:
+        return next((r for r in st["runs"] if r["slice"] == slice_), None)
+
+    def catalog(self) -> list[Any]:
+        slices = fp.parse_catalog(self.db.sql(fp.CATALOG_QUERY))
+        try:
+            fp.check_layout(slices)
+        except fp.LayoutError as exc:
+            raise Fail(f"unexpected partition layout: {exc}") from exc
+        return list(slices)
+
+    def columns(self) -> list[str]:
+        if not self.cols:
+            cols = self.db.json(COLS_QUERY)
+            if not cols or not all(COLUMN.match(c) for c in cols) or "ID" not in cols or "DATASTREAM_ID" not in cols:
+                raise Stop(f"unexpected OBSERVATIONS columns {cols!r}")
+            self.cols = cols
+        return self.cols
+
+    def shape(self, slice_: str, keeper_rel: str | None = None) -> dict[str, Any]:
+        sh: dict[str, Any] = self.db.json(shape_query(slice_, keeper_rel))
+        return sh
+
+    def find_slice(self, slices: Sequence[Any], name: str) -> Any:
+        sl = next((s for s in slices if s.name == name), None)
+        if sl is None:
+            raise Fail(f"{name} is not a partition of OBSERVATIONS")
+        return sl
+
+    def ready(self) -> str | None:
+        """Why the database is not fit for a change now (SKIP), or None."""
+        pre = self.db.json(fp.PRECHECK_QUERY)
+        if not pre["liquibase_table"]:
+            raise Fail("public.databasechangeloglock is missing: is this FROST's database?")
+        if pre["pg_dump"]:
+            return f"{pre['pg_dump']} pg_dump session(s) running"
+        if self.db.sql(fp.LIQUIBASE_QUERY) == "t":
+            return "Liquibase holds databasechangeloglock"
+        r = self.db.run_(["docker", "inspect", "-f",
+                          "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.StartedAt}}",
+                          self.args.frost_container], "", 30)
+        if r.returncode != 0:
+            return f"no container {self.args.frost_container}"
+        why: str | None = fp.frost_ready(r.stdout, self.clock())
+        return why
+
+    def free_bytes(self) -> int:
+        return shutil.disk_usage(self.args.data_path).free
+
+    # -- commands
+    def report(self, slice_: str) -> tuple[str, str]:
+        st = self.state()
+        sl = self.find_slice(self.catalog(), slice_)
+        problems = keeplist_problems(st, self.clock(), self.auto_on)
+        not_yet = eligible(sl, self.now)
+        prev = latest_report(self.args.state_dir)
+        sc_problem = sc_count_problem(st["sc_ds"], prev[1].get("sc_ds") if prev else None)
+        if sc_problem:
+            problems.append(sc_problem)
+        started = time.monotonic()
+        rep = self.db.json(report_sql(slice_), LONG)
+        scan = time.monotonic() - started
+        keep = sum(r["keep_rows"] for r in rep["rows"])
+        drop = sum(r["drop_rows"] for r in rep["rows"])
+        share = keep / (keep + drop) if keep + drop else 1.0
+        free = self.free_bytes()
+        disk = disk_problem(free, rep["bytes"], share)
+        if disk:
+            problems.append(disk)
+        body = {
+            "slice": slice_, "time": self.now.isoformat(timespec="seconds"), "bound": rep["bound"],
+            "eligible": not_yet is None, "not_yet": not_yet, "bytes": rep["bytes"], "heap_bytes": rep["heap_bytes"],
+            "keep_rows": keep, "drop_rows": drop, "keep_share": round(share, 4),
+            "keeper_estimate_bytes": int(rep["bytes"] * share), "free_bytes": free,
+            "drop_ds": rep["drop_ds"], "drop_stations": rep["drop_stations"], "sc_ds": st["sc_ds"],
+            "keep_stations": st["keep"], "signoff": st["signoff"], "sync": st["sync"],
+            "classifier_problems": st["problems"], "problems": problems, "scan_seconds": round(scan, 1),
+            "rows": rep["rows"],
+        }
+        path = self.args.state_dir / f"report-{slice_}-{self.now:%Y%m%d}.json"
+        fp.write_status(path, body)
+        summary = (f"{slice_}: keep {keep:,} rows, remove {drop:,} ({1 - share:.0%}) from {rep['drop_ds']} SC datastreams "
+                   f"at {rep['drop_stations']} stations; keeper ~{rep['bytes'] * share / 1024**3:.1f} of "
+                   f"{rep['bytes'] / 1024**3:.1f} GB; scan {scan:.0f}s; {path}")
+        if problems:
+            raise Stop(f"{summary}; would STOP: {'; '.join(problems)}")
+        return "DRYRUN", summary + (f"; not yet: {not_yet}" if not_yet else "")
+
+    def copy(self, slice_: str) -> tuple[str, str]:
+        st = self.state()
+        run = self.run_row(st, slice_)
+        if run and run["state"] in ("copied", "swapped", "dropped"):
+            return "NOOP", f"{slice_} is {run['state']} already"
+        if run and run["state"] == "copying":
+            raise Fail(f"{slice_} has an unfinished copy: run clean, then copy again")
+        busy = [r["slice"] for r in st["runs"] if r["state"] in ("copying", "copied")]
+        if busy:
+            raise Stop(f"{', '.join(busy)} is being copied or waits for its swap")
+        if st["stage"]:
+            raise Stop(f"obs_stage is not empty ({', '.join(st['stage'])}): run clean")
+        problems = keeplist_problems(st, self.clock(), self.auto_on)
+        if problems:
+            raise Stop("; ".join(problems))
+        sl = self.find_slice(self.catalog(), slice_)
+        why = eligible(sl, self.now)
+        if why:
+            return "NOOP", why
+        rep = latest_report(self.args.state_dir, slice_)
+        # the report's time is the job's "now" when it ran, so a rehearsal with --now works too
+        if rep is None or not dt.timedelta(0) <= self.now - dt.datetime.fromisoformat(rep[1]["time"]) <= REPORT_MAX_AGE:
+            raise Stop(f"no report of {slice_} from the last 7 days: run report first")
+        report = rep[1]
+        if report.get("problems"):
+            raise Stop(f"the newest report of {slice_} has problems: {'; '.join(report['problems'])}")
+        disk = disk_problem(self.free_bytes(), report["bytes"], report["keep_share"])
+        if disk:
+            raise Stop(disk)
+        plan = (f"copy {slice_}: keep ~{report['keep_rows']:,} rows (~{report['keeper_estimate_bytes'] / 1024**3:.1f} GB), "
+                f"leave out {report['drop_rows']:,} from {report['drop_ds']} SC datastreams")
+        if not self.args.execute:
+            return "DRYRUN", plan
+        skip = self.ready()
+        if skip:
+            return "SKIP", skip
+        cols = self.columns()
+        log(plan)
+        self.db.retried("change log", start_sql(slice_, st["sync"]["run_id"], (st["signoff"] or {}).get("id")))
+        try:
+            return self._copy_rest(slice_, cols)
+        except (SqlError, Stop, Fail) as exc:
+            raise Fail(f"copy of {slice_} stopped ({exc}); run clean, then copy again") from exc
+
+    def _copy_rest(self, slice_: str, cols: list[str]) -> tuple[str, str]:
+        sh = self.shape(slice_)
+        bound = self.db.sql(HEAD + "set timezone = 'UTC';\n"  # pg_get_expr prints the bound in the session's zone
+                            f"select pg_get_expr(relpartbound, oid) from pg_class where oid = {lit(src(slice_))}::regclass;")
+        parse_bound(bound)
+        t0 = time.monotonic()
+        self.db.sql(copy_sql(slice_, cols, sh["src_checks"], bound), LONG)
+        log(f"rows copied in {time.monotonic() - t0:.0f}s")
+        t1 = time.monotonic()
+        self.db.sql(index_sql(slice_, sh["src_indexes"]), LONG)
+        log(f"indexes built in {time.monotonic() - t1:.0f}s")
+        for fk in sh["src_fks"]:
+            self.db.retried(f"add {fk['name']} not valid", fk_add_sql(slice_, fk))
+            self.db.sql(fk_validate_sql(slice_, fk), LONG)
+        self.db.sql(grant_sql(slice_))
+        t2 = time.monotonic()
+        self.db.sql(vacuum_sql(slice_), LONG)
+        log(f"vacuum (freeze, analyze) in {time.monotonic() - t2:.0f}s")
+        caught = self.db.retried("catch-up", catchup_sql(slice_, cols), LONG)
+        log(f"caught up {caught} changed rows")
+        sh2 = self.shape(slice_)
+        bad = shape_problems(sh2)
+        if bad:
+            raise Fail("; ".join(bad))
+        v = self.db.json(verify_sql(slice_), LONG)
+        if v["missing"] or v["keeper_dropped"] or v["src_keep"] != v["keeper"]:
+            raise Fail(f"keeper check failed: {v}")
+        counts = json.dumps({"copy": v, "copy_seconds": round(time.monotonic() - t0)})
+        self.db.sql(HEAD + f"update geo_retention.runs set state = 'copied', copied_at = now(), updated_at = now(), "
+                    f"counts = {lit(counts)}::jsonb where slice = {lit(slice_)} and state = 'copying';\n")
+        return "OK", (f"{slice_} copied: {v['keeper']:,} of {v['src_rows']:,} rows kept, keeper "
+                      f"{v['keeper_bytes'] / 1024**3:.2f} GB of {v['src_bytes'] / 1024**3:.2f}; "
+                      f"{time.monotonic() - t0:.0f}s; swap next")
+
+    def swap(self, slice_: str) -> tuple[str, str]:
+        st = self.state()
+        run = self.run_row(st, slice_)
+        if run and run["state"] in ("swapped", "dropped"):
+            return "NOOP", f"{slice_} is {run['state']} already"
+        if not run or run["state"] != "copied":
+            raise Stop(f"{slice_} has no finished copy (state {run and run['state']})")
+        problems = keeplist_problems(st, self.clock(), self.auto_on)
+        if problems:
+            raise Stop("; ".join(problems))
+        if f"{slice_}_keep" not in st["stage"]:
+            raise Fail(f"obs_stage.{slice_}_keep is missing")
+        sh = self.shape(slice_)
+        bad = shape_problems(sh)
+        if bad:
+            raise Fail("keeper shape: " + "; ".join(bad))
+        if not self.args.execute:
+            return "DRYRUN", f"swap {slice_} (bounds {run['bound_expr']})"
+        skip = self.ready()
+        if skip:
+            return "SKIP", skip
+        cols = self.columns()
+        caught = self.db.retried("catch-up", catchup_sql(slice_, cols), LONG)
+        log(f"caught up {caught} changed rows before the swap")
+        day = self.now.date()
+        try:
+            self.db.retried("swap", swap_sql(slice_, cols, run["bound_expr"], day, len(sh["src_indexes"])))
+        except SqlError as exc:
+            if exc.rolled_back:
+                raise Fail(f"swap of {slice_} not committed, nothing changed: {exc.text}") from exc
+            after = self.run_row(self.state(), slice_)
+            if not after or after["state"] != "swapped":
+                raise Fail(f"swap of {slice_} ended unclearly ({exc}); state is {after and after['state']}") from exc
+            log(f"swap ended unclearly ({exc}), but the run is swapped")
+        return self._after(slice_, "swapped")
+
+    def _after(self, slice_: str, done: str) -> tuple[str, str]:
+        """ANALYZE and refresh after a committed swap or undo. A failure here must not read as
+        "nothing changed" (main's wording for a rolled-back error): the slice is swapped or undone."""
+        try:
+            self.db.sql(HEAD + 'set statement_timeout = 0;\nanalyze public."OBSERVATIONS";\n', LONG)
+            result, message = self.refresh(slice_)
+        except (Stop, Fail):
+            raise
+        except Exception as exc:  # reported with its type
+            raise Fail(f"{slice_} is {done}, but the follow-up failed ({type(exc).__name__}: {exc}); "
+                       f"run refresh --slice {slice_}") from exc
+        return result, f"{slice_} {done}; {message}"
+
+    def refresh(self, slice_: str) -> tuple[str, str]:
+        st = self.state()
+        run = self.run_row(st, slice_)
+        if not run or run["state"] not in ("swapped", "undone"):
+            raise Stop(f"{slice_} is not swapped or undone (state {run and run['state']})")
+        if not self.args.execute:
+            return "DRYRUN", f"refresh {slice_}"
+        if run["state"] == "swapped":
+            self.db.sql(retired_check_sql(slice_, run["retired_as"], run["bound_expr"]), LONG)
+        t0 = time.monotonic()
+        self.db.retried("time ranges", refresh_sql(slice_), LONG)  # each batch commits; a rerun is harmless
+        msg = f"time ranges refreshed in {time.monotonic() - t0:.0f}s"
+        if run["state"] == "undone":
+            return "OK", msg
+        c = self._compare(slice_, run)
+        if c["diff"] or c["dropped_in_new"]:
+            raise Fail(f"per-source check of {slice_} failed (only SC may go down): {c['diff']}, "
+                       f"{c['dropped_in_new']} dropped-datastream rows in the new slice: run undo")
+        freed = (c["retired_bytes"] - c["new_bytes"]) / 1024**3
+        return "OK", f"{msg}; per-source counts equal; {freed:.2f} GB freed at the drop"
+
+    def drop(self, slice_: str) -> tuple[str, str]:
+        st = self.state()
+        run = self.run_row(st, slice_)
+        if run and run["state"] == "dropped":
+            return "NOOP", f"{slice_} is dropped already"
+        if not run:
+            raise Stop(f"{slice_} has no run")
+        why = drop_gate(run, self.now, self.args.backup_checked)
+        if why:
+            return ("NOOP", why) if run["state"] == "swapped" else ("STOP", why)
+        retired = run["retired_as"]
+        if retired not in st["retired"]:
+            # drop_table_sql committed, finish_drop_sql did not (plan: separate transactions):
+            # the table is gone, so record that and remove the change log.
+            if not self.args.execute:
+                return "DRYRUN", f"obs_retired.{retired} is gone already: record {slice_} as dropped"
+            skip = self.ready()
+            if skip:
+                return "SKIP", skip
+            self.db.retried("record the interrupted drop", finish_drop_sql(slice_))
+            return "OK", f"obs_retired.{retired} was gone already (an interrupted drop): {slice_} recorded as dropped"
+        # The same STOP rules as copy and swap: without a fresh, clean sync the keep list may miss
+        # a station that a link gained since the copy, and the drop cannot be undone.
+        problems = keeplist_problems(st, self.clock(), self.auto_on)
+        if problems:
+            raise Stop("; ".join(problems))
+        kept = self.db.json(newly_kept_query(slice_))
+        if kept:
+            raise Stop(f"station(s) {', '.join(kept[:10])} of {slice_}'s drop list are on the keep list now: run undo")
+        problem = compare_problem((run.get("counts") or {}).get("compare"))
+        if problem:
+            raise Stop(f"{slice_}: {problem}")
+        if not self.args.execute:
+            return "DRYRUN", f"drop obs_retired.{retired} (cannot be undone)"
+        skip = self.ready()
+        if skip:
+            return "SKIP", skip
+        c = self._compare(slice_, run)  # again, just before: rows may have changed since the refresh
+        problem = compare_problem(c)
+        if problem:
+            raise Stop(f"{slice_}: {problem}")
+        rel = f"obs_retired.{ident(retired)}"
+        for fk in self.db.json(fks_query(rel)):
+            self.db.retried(f"drop {fk['name']} on {retired}", drop_fk_sql(rel, fk))
+        self.db.retried(f"drop {retired}", drop_table_sql(slice_, retired))
+        self.db.retried("drop the change log", finish_drop_sql(slice_))
+        return "OK", f"obs_retired.{retired} dropped"
+
+    def _compare(self, slice_: str, run: dict[str, Any]) -> dict[str, Any]:
+        """The per-source check, recorded in the run's counts."""
+        c: dict[str, Any] = self.db.json(compare_sql(slice_, run["retired_as"]), LONG)
+        counts = dict(run.get("counts") or {})
+        counts["compare"] = c
+        self.db.sql(HEAD + f"update geo_retention.runs set counts = {lit(json.dumps(counts))}::jsonb, "
+                    f"updated_at = now() where slice = {lit(slice_)};\n")
+        run["counts"] = counts
+        return c
+
+    def undo(self, slice_: str) -> tuple[str, str]:
+        st = self.state()
+        run = self.run_row(st, slice_)
+        if not run or run["state"] != "swapped":
+            raise Stop(f"undo needs a swapped run; {slice_} is {run and run['state']}"
+                       + ("; after the drop see plan 4.8 (restore from the full dump)" if run and run["state"] == "dropped" else ""))
+        retired = run["retired_as"]
+        if retired not in st["retired"]:
+            raise Fail(f"obs_retired.{retired} is missing")
+        ret_rel = f"obs_retired.{ident(retired)}"
+        sh = self.shape(slice_, ret_rel)
+        if not sh["keeper_checks"]:
+            raise Fail(f"obs_retired.{retired} has no bound CHECK (refresh adds it): ATTACH would scan it")
+        if Counter(f["def"] for f in sh["keeper_fks"]) != Counter(f["def"] for f in sh["parent_fks"]):
+            raise Fail(f"obs_retired.{retired} lacks the parent's foreign keys (an interrupted drop?): "
+                       "ATTACH would add and validate them under its locks; a person must look")
+        if not self.args.execute:
+            return "DRYRUN", f"undo {slice_}: put obs_retired.{retired} back"
+        skip = self.ready()
+        if skip:
+            return "SKIP", skip
+        cols = self.columns()
+        n_idx = len(sh["keeper_indexes"])
+        caught = self.db.retried("catch-up", catchup_sql(slice_, cols, ret_rel), LONG)
+        log(f"caught up {caught} changed rows into {retired} before the undo")
+        self.db.retried("undo", undo_sql(slice_, cols, retired, run["renamed"] or {}, run["bound_expr"],
+                                         self.now.date(), n_idx))
+        return self._after(slice_, f"undone (the removed slice is obs_stage.{undone_name(slice_, self.now.date())}; "
+                                   "run clean to drop it)")
+
+    def clean(self, slice_: str | None) -> tuple[str, str]:
+        st = self.state()
+        targets: dict[str, list[str]] = {}
+        stage_pat = re.compile(r"^(OBS_OLD|OBS_[0-9]{8}|OBS_[0-9]{8}_[0-9]{8})_(keep|undone_\d{8})$")
+        for t in st["stage"]:
+            m = stage_pat.match(t)
+            if not m:
+                raise Stop(f"obs_stage.{t} is not a table this job made: a person must look")
+            targets.setdefault(m[1], []).append(t)
+        for r in st["runs"]:
+            if r["state"] in ("copying", "copied"):
+                targets.setdefault(r["slice"], [])
+        for rel in st["log_triggers"]:
+            run = self.run_row(st, rel)
+            if SLICE_NAME.match(rel) and (not run or run["state"] not in ("swapped",)):
+                targets.setdefault(rel, [])
+        kept_back: list[str] = []
+        if slice_:
+            targets = {k: v for k, v in targets.items() if k == slice_}
+        else:
+            # a finished copy waiting for its swap is work, not litter: only clean --slice removes it
+            kept_back = sorted(k for k in targets if (self.run_row(st, k) or {}).get("state") == "copied")
+            targets = {k: v for k, v in targets.items() if k not in kept_back}
+        left = (f" (left alone: {', '.join(kept_back)} waits for its swap; clean --slice removes it)"
+                if kept_back else "")
+        if not targets:
+            return "NOOP", "nothing to clean" + left
+        what = "; ".join(f"{k}: {', '.join(v) or 'change log'}" for k, v in sorted(targets.items())) + left
+        if not self.args.execute:
+            return "DRYRUN", f"clean {what}"
+        skip = self.ready()
+        if skip:
+            return "SKIP", skip
+        for k, tables in sorted(targets.items()):
+            run = self.run_row(st, k)
+            for t in tables:
+                rel = f"obs_stage.{ident(t)}"
+                for fk in self.db.json(fks_query(rel)):
+                    self.db.retried(f"drop {fk['name']} on {t}", drop_fk_sql(rel, fk))
+            self.db.retried(f"clean {k}", clean_sql(k, tables, run["state"] if run else None, k in st["log_triggers"]))
+        return "OK", f"cleaned {what}"
+
+    def auto(self) -> tuple[str, str]:
+        """The weekly cron. Before G8 a recorded dry run of the next week. After G8, in one run:
+        every due drop (a swapped week without a per-source check is refreshed first), then the
+        swap of a copied week, or the copy and swap of the next due week. Never OBS_OLD. A week
+        that was undone is held: a person copies it again by hand."""
+        done: list[str] = []
+        try:
+            return self._auto(done)
+        except (Stop, Fail) as exc:
+            if not done:
+                raise
+            raise type(exc)("; ".join([*done, str(exc)])) from exc
+
+    def _auto(self, done: list[str]) -> tuple[str, str]:
+        st = self.state()
+        slices = self.catalog()
+        if any(r["state"] == "copying" for r in st["runs"]):
+            raise Fail("a copy was interrupted: run clean")
+        progressed = False
+
+        def told(message: str) -> str:
+            return "; ".join([*done, message])
+
+        if self.auto_on:
+            self.args.execute = True
+            for r in sorted(st["runs"], key=lambda r: r["slice"]):
+                if r["state"] != "swapped" or r["slice"] == "OBS_OLD" or drop_gate(r, self.now, False):
+                    continue
+                self.on(r["slice"])
+                if not (r.get("counts") or {}).get("compare"):
+                    res, msg = self.refresh(r["slice"])
+                    if res != "OK":
+                        return res, told(msg)
+                    done.append(msg)
+                res, msg = self.drop(r["slice"])
+                if res not in ("OK", "NOOP"):
+                    return res, told(msg)
+                progressed = progressed or res == "OK"
+                done.append(msg)
+            st = self.state()
+            copied = [r["slice"] for r in st["runs"] if r["state"] == "copied" and r["slice"] != "OBS_OLD"]
+            if copied:
+                self.on(copied[0])
+                res, msg = self.swap(copied[0])
+                return res, told(msg)
+        held = sorted(r["slice"] for r in st["runs"] if r["state"] == "undone")
+        seen = {r["slice"] for r in st["runs"]}
+        todo = [s for s in slices if s.name != "OBS_OLD" and s.name not in seen and SLICE_NAME.match(s.name)
+                and eligible(s, self.now) is None]
+        if held:
+            done.append(f"held (undone, copy again by hand): {', '.join(held)}")
+        if not todo:
+            return ("OK" if progressed else "NOOP"), told("no week is due")
+        nxt = todo[0].name
+        self.on(nxt)
+        result, message = self.report(nxt)
+        if not self.auto_on:
+            return result, told(message)
+        self.args.execute = True
+        r1, m1 = self.copy(nxt)
+        if r1 != "OK":
+            return r1, told(m1)
+        r2, m2 = self.swap(nxt)
+        return r2, told(f"{m1}; {m2}")
+
+
+def main(argv: Sequence[str], run: Runner | None = None, clock: Callable[[], dt.datetime] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="frost-retention", description=(__doc__ or "").split("\n\n")[0])
+    ap.add_argument("command", nargs="?", default="report",
+                    choices=["report", "copy", "swap", "refresh", "drop", "undo", "clean", "auto"])
+    ap.add_argument("--slice", help="the slice, e.g. OBS_20261222 or OBS_OLD")
+    ap.add_argument("--execute", action="store_true", help="change the database (default: check and print)")
+    ap.add_argument("--record", action="store_true", help="write the status file for a dry run too (the cron)")
+    ap.add_argument("--backup-checked", action="store_true", help="plan 6.3 done: allows dropping the retired OBS_OLD")
+    ap.add_argument("--now", help="pretend it is this UTC time (rehearsals only: needs --rehearsal)")
+    ap.add_argument("--rehearsal", action="store_true",
+                    help="this is the local rehearsal database (a --container other than production's): "
+                         "allows --now")
+    ap.add_argument("--container", default=fp.DB_CONTAINER)
+    ap.add_argument("--frost-container", default=fp.FROST_CONTAINER)
+    ap.add_argument("--status-file", type=Path, default=STATUS_FILE)
+    ap.add_argument("--state-dir", type=Path, default=STATE_DIR)
+    ap.add_argument("--lock-file", type=Path, default=fp.LOCK_FILE)
+    ap.add_argument("--conf", type=Path, default=CONF_FILE)
+    ap.add_argument("--data-path", type=Path, default=DATA_PATH)
+    args = ap.parse_args(argv)
+    real = clock or (lambda: dt.datetime.now(UTC))
+    now = (dt.datetime.fromisoformat(args.now.replace("Z", "+00:00")).astimezone(UTC) if args.now else real())
+    status: dict[str, Any] = {"time": real().isoformat(timespec="seconds"), "execute": args.execute,
+                              "command": args.command, "slice": args.slice}
+    writes = args.command not in ("report", "auto")
+    worked_on: list[str] = []  # the Job's slices, once it exists
+
+    def finish(result: str, message: str) -> int:
+        status.update(result=result, message=message, execute=args.execute, slice=args.slice,
+                      slices=list(dict.fromkeys(worked_on or ([args.slice] if args.slice else []))))
+        log(f"{result}: {message}")
+        if args.execute or args.record:
+            try:
+                fp.write_status(args.status_file, carry_forward(status, fp.read_status(args.status_file), real))
+            except OSError as exc:
+                log(f"cannot write {args.status_file}: {type(exc).__name__}")
+                return 1
+        return 1 if result in ("FAIL", "STOP") else 0
+
+    if writes and args.command != "clean" and not args.slice:
+        return finish("FAIL", f"{args.command} needs --slice")
+    if args.command == "report" and not args.slice:
+        return finish("FAIL", "report needs --slice (auto picks the next week)")
+    if args.slice and not SLICE_NAME.match(args.slice):
+        return finish("FAIL", f"not a slice this job retains: {args.slice!r}")
+    # --now moves every time rule (35 days, the D6 wait, quiet hours) and dates the report files:
+    # never on production, not even for a dry run, whose report would become the newest one.
+    if args.rehearsal and args.container == fp.DB_CONTAINER:
+        return finish("FAIL", f"--rehearsal is for the local rehearsal database, not {fp.DB_CONTAINER}")
+    if args.now and not args.rehearsal:
+        return finish("FAIL", "--now needs --rehearsal (the local rehearsal database only)")
+    if fp.in_quiet_hours(now):
+        return finish("SKIP", "02:45-06:30 UTC belongs to the backups")
+    import fcntl  # here, so the helpers above import anywhere (tests)
+
+    args.lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(args.lock_file, "w")  # noqa: SIM115 - held for the whole run
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return finish("SKIP", "another frost-upkeep job holds the lock")
+
+    job = Job(args, Db(args.container, run), now, real)
+    worked_on = job.slices
+    try:
+        if args.command == "report":
+            result, message = job.report(args.slice)
+        elif args.command == "auto":
+            result, message = job.auto()
+        elif args.command == "clean":
+            result, message = job.clean(args.slice)
+        else:
+            result, message = getattr(job, args.command)(args.slice)
+    except Stop as exc:
+        return finish("STOP", str(exc))
+    except Fail as exc:
+        return finish("FAIL", str(exc))
+    except SqlError as exc:
+        return finish("FAIL", f"{args.command} failed ({exc})" + ("; nothing changed" if exc.rolled_back else ""))
+    except Exception as exc:  # the type and message only
+        return finish("FAIL", f"{args.command} failed ({type(exc).__name__}: {exc})")
+    return finish(result, message)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

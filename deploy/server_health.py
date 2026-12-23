@@ -94,8 +94,10 @@ RETENTION_STATUS = Path("/var/lib/frost-upkeep/retention.json")
 UPKEEP_CONF = Path("/etc/frost-upkeep.conf")
 RETIRED_MAX_DAYS = 14.0  # weeks are dropped after 8 days, OBS_OLD after 7 plus the backup check
 UNDONE_MAX_DAYS = 14.0
-STAGE_MAX_HOURS = 24.0  # a keeper being built: the copy takes under an hour
+STAGE_MAX_HOURS = 24.0  # a keeper being built: the copy takes under an hour, so this is a crash
+COPIED_MAX_HOURS = 72.0  # a finished keeper waiting for its swap: before G8 the swap may be a day or two later
 RETENTION_LOG_MAX_DAYS = 14.0  # the change log stays on a swapped slice until phase 4
+COMPARE_MAX_HOURS = 6.0  # the swap's refresh records the per-source check within the hour; later = it failed
 RETENTION_PROGRESS_MAX_DAYS = 8.0  # weekly runs: one missed Tuesday plus a day
 # Catalog and the tiny geo_retention tables only: no scan of OBSERVATIONS or its slices. Works
 # without geo_retention: runs is read through query_to_xml only when the table exists, because a
@@ -114,10 +116,14 @@ select json_build_object(
                   case when to_regclass('geo_retention.runs') is not null then query_to_xml(
                     'select slice, state, extract(epoch from started_at) as started_at,
                             extract(epoch from copied_at) as copied_at, extract(epoch from swapped_at) as swapped_at,
-                            extract(epoch from dropped_at) as dropped_at, extract(epoch from undone_at) as undone_at
+                            extract(epoch from dropped_at) as dropped_at, extract(epoch from undone_at) as undone_at,
+                            case when counts->''compare'' is null then ''none''
+                                 when jsonb_array_length(coalesce(counts->''compare''->''diff'', ''[]'')) > 0
+                                   or coalesce((counts->''compare''->>''dropped_in_new'')::bigint, 0) > 0 then ''bad''
+                                 else ''ok'' end as compare
                      from geo_retention.runs', false, false, '') end
                 columns slice text, state text, started_at float8, copied_at float8, swapped_at float8,
-                        dropped_at float8, undone_at float8) r),
+                        dropped_at float8, undone_at float8, compare text) r),
   'triggers', (select coalesce(json_agg(c.relname order by c.relname), '[]')
                from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace
                where t.tgname = 'retention_log' and not t.tgisinternal and n.nspname = 'public')
@@ -326,7 +332,9 @@ def retention_problems(status: Any, status_age_hours: float | None, catalog: str
             verb = "failed" if status["result"] == "FAIL" else "stopped"
             out.append(f"retention: frost-retention {verb}{what}: {str(status.get('message', ''))[:200]}")
         elif status.get("unresolved_fail"):
-            out.append(f"retention: frost-retention failed, only skipped since: {str(status['unresolved_fail'])[:200]}")
+            week = f" of {status['unresolved_slice']}" if status.get("unresolved_slice") else ""
+            out.append(f"retention: frost-retention failed or stopped{week} and no run of that week has cleared it "
+                       f"since: {str(status['unresolved_fail'])[:200]}")
 
     runs = {r.get("slice"): r for r in cat.get("runs") or []}
 
@@ -343,9 +351,21 @@ def retention_problems(status: Any, status_age_hours: float | None, catalog: str
                        f"(limit {RETIRED_MAX_DAYS:g}; not dropped)")
     for slice_, row in sorted(runs.items(), key=lambda kv: str(kv[0])):
         hours = hours_since(row, "started_at")
-        if row.get("state") in ("copying", "copied") and hours is not None and hours > STAGE_MAX_HOURS:
+        limit = {"copying": STAGE_MAX_HOURS, "copied": COPIED_MAX_HOURS}.get(str(row.get("state")))
+        if limit is not None and hours is not None and hours > limit:
             out.append(f"retention: {slice_} has been {row['state']} for {hours:.0f} h "
-                       f"since its copy began (limit {STAGE_MAX_HOURS:g})")
+                       f"since its copy began (limit {limit:g})")
+    for slice_, row in sorted(runs.items(), key=lambda kv: str(kv[0])):
+        if row.get("state") != "swapped":
+            continue
+        if row.get("compare") == "bad":
+            out.append(f"retention: the per-source check of {slice_} failed since its swap "
+                       "(only SC may go down): run undo before the drop")
+        elif row.get("compare") == "none":
+            hours = hours_since(row, "swapped_at")
+            if hours is not None and hours > COMPARE_MAX_HOURS:
+                out.append(f"retention: {slice_} was swapped {hours:.0f} h ago and has no per-source check "
+                           f"(limit {COMPARE_MAX_HOURS:g} h): run refresh --slice {slice_}")
     for name in cat.get("stage") or []:
         if "_undone_" in name:
             days = _suffix_age_days(name, "_undone_", now)
@@ -391,7 +411,9 @@ def retention_problems(status: Any, status_age_hours: float | None, catalog: str
 
 
 def keeplist_problems(now: float, cron: Path = KEEPLIST_CRON, status: Path = KEEPLIST_STATUS) -> list[str]:
-    """A keep-list sync that failed or stopped (server 1). Silent where the sync is not installed."""
+    """A keep-list sync that failed, or has not ended OK for KEEPLIST_MAX_AGE_HOURS (server 1). A SKIP
+    (the backup hours; a manual run then) is fine while the last OK is recent. Silent where the
+    sync is not installed."""
     if not cron.exists():
         return []
     if not status.is_file():
@@ -402,11 +424,23 @@ def keeplist_problems(now: float, cron: Path = KEEPLIST_CRON, status: Path = KEE
     except (ValueError, AttributeError):
         return [f"keeplist: sync status {status} is unreadable"]
     out = []
-    if result != "OK":
+    if result not in ("OK", "SKIP"):
         out.append(f"keeplist: the keep-list sync ended {result}: {str(data.get('message', ''))[:200]}")
+    limit = KEEPLIST_MAX_AGE_HOURS
     age = (now - status.stat().st_mtime) / 3600
-    if age > KEEPLIST_MAX_AGE_HOURS:
-        out.append(f"keeplist: the keep-list sync last ran {age:.0f} h ago (limit {KEEPLIST_MAX_AGE_HOURS:g})")
+    if age > limit:
+        out.append(f"keeplist: the keep-list sync last ran {age:.0f} h ago (limit {limit:g})")
+        return out
+    last_ok = data.get("last_ok")
+    try:
+        ok_age = None if last_ok is None else (now - dt.datetime.fromisoformat(last_ok).timestamp()) / 3600
+    except (TypeError, ValueError):
+        return [*out, f"keeplist: sync status {status} has an unreadable last_ok"]
+    if ok_age is None:
+        if result == "SKIP":
+            out.append("keeplist: the keep-list sync has never ended OK (last: SKIP)")
+    elif ok_age > limit:
+        out.append(f"keeplist: the keep-list sync last ended OK {ok_age:.0f} h ago (limit {limit:g}; last: {result})")
     return out
 
 

@@ -178,7 +178,7 @@ def test_unreadable_links_are_sent_empty_and_counted():
         (POOLER_URL, None, (REF, None)),
         (f"postgresql://postgres:{SECRET}@db.{REF}.supabase.co:5432/postgres", None, (REF, None)),
         (f"host=aws-0.pooler.supabase.com user=postgres.{REF} password={SECRET} dbname=postgres", None, (REF, None)),
-        (f"postgresql://postgres:{SECRET}@localhost:5432/postgres", f"https://{REF}.supabase.co", (REF, None)),
+        (f"postgresql://postgres:{SECRET}@localhost:5432/postgres", f"https://{REF}.supabase.co", (None, REF)),
         (POOLER_URL, f"https://{OTHER_REF}.supabase.co/", (REF, OTHER_REF)),
         (POOLER_URL, f"https://{REF}.supabase.co", (REF, None)),
         (f"postgresql://postgres:{SECRET}@localhost/postgres", None, (None, None)),
@@ -188,8 +188,9 @@ def test_unreadable_links_are_sent_empty_and_counted():
 def test_ref_comes_from_the_database_url_first(
     database_url: str, supabase_url: str | None, expected: tuple[str | None, str | None]
 ):
-    """protects=the ref names the project actually read (pooler user, direct host, then SUPABASE_URL), and a
-    second, different ref is reported; fails_when=staging's or another project's links are taken for production's."""
+    """protects=the ref names the project actually read (pooler user or direct host of DATABASE_URL, never
+    SUPABASE_URL), and a second, different ref is reported; fails_when=staging's or another project's links are
+    taken for production's because SUPABASE_URL named production while DATABASE_URL pointed elsewhere."""
     assert kr.refs(database_url, supabase_url) == expected
 
 
@@ -238,11 +239,15 @@ def reader(
 
 
 def test_reader_reads_in_one_read_only_transaction():
-    """protects=the reader only reads, with a statement timeout, and prints one JSON object; fails_when=it could
-    write to the monitoring database or hang the 09:00 run."""
+    """protects=the reader only reads, both queries see one snapshot, with a statement timeout, and it prints one
+    JSON object; fails_when=it could write to the monitoring database, a link moved between the two reads is
+    missed by both, or it hangs the 09:00 run."""
     code, out, err, conn = reader([PLATFORM], [MAPPING])
     assert code == 0 and err == "" and out.count("\n") == 1
-    assert conn.log[:2] == ["set transaction read only", "set local statement_timeout = '30s'"]
+    assert conn.log[:2] == [
+        "set transaction isolation level repeatable read, read only",
+        "set local statement_timeout = '30s'",
+    ]
     assert conn.rolled_back and conn.closed
     data = json.loads(out)
     assert data["ref"] == REF and data["counts"]["platform"] == 1 and data["counts"]["legacy"] == 1
@@ -334,14 +339,15 @@ def test_sql_carries_the_rows_as_base64_and_quotes_literals():
         row(source="env", claimed_location="75367"),
     ]
     payload = ks.canonical(rows)
-    dry = ks.sync_sql("r'ef", "abc", payload, ["frost.geo-insights.nl"], 20, execute=False)
+    dry = ks.sync_sql("r'ef", "abc", payload, ["frost.geo-insights.nl"], ["sta.wbd-rd.nl"], 20, execute=False)
     assert _b64_in(dry).decode() == payload and json.loads(payload) == sorted(rows, key=lambda r: r["source"])
     assert "drop table" not in dry and "p'1" not in dry
     assert "geo_retention.apply_sync('r''ef', 'abc', convert_from(" in dry
-    assert "array['frost.geo-insights.nl']::text[], 20);" in dry
+    assert "array['frost.geo-insights.nl']::text[], array['sta.wbd-rd.nl']::text[], 20, false);" in dry
     assert dry.startswith("begin;\n") and dry.endswith("rollback;\n") and "commit" not in dry
-    wet = ks.sync_sql("ref", "abc", payload, ["a.b", "c.d"], 20, execute=True)
-    assert "begin" not in wet and "rollback" not in wet and "array['a.b', 'c.d']" in wet
+    wet = ks.sync_sql("ref", "abc", payload, ["a.b", "c.d"], ["e.f"], 20, execute=True, allow_fewer=True)
+    assert "begin" not in wet and "rollback" not in wet and "array['a.b', 'c.d']::text[], array['e.f']::text[]" in wet
+    assert wet.rstrip().endswith(", 20, true);")
     assert ks.lit("o'brien\\") == "'o''brien\\'"
     with pytest.raises(ValueError):
         ks.lit("a\x00b")
@@ -377,6 +383,31 @@ def test_apply_result_is_read_from_psql_output():
             ks.parse_apply(bad)
 
 
+def test_cutover_guard():
+    """protects=from the cutover date the sync FAILs until a production link reader is named (owner decision
+    12-23), a missing file means the default date, and a garbled file is refused; fails_when=after the cutover
+    a keep list without production's links is reported OK and retention drops stations a project uses."""
+    before, on = dt.date(2027, 1, 17), ks.DEFAULT_CUTOVER
+    assert ks.cutover_problem({}, before) is None
+    assert "the platform cutover date 2027-01-18 has come" in (ks.cutover_problem({}, on) or "")
+    assert ks.cutover_problem({"platform_cutover": "2027-02-01"}, on) is None
+    assert "not a YYYY-MM-DD date" in (ks.cutover_problem({"platform_cutover": "1 feb"}, before) or "")
+    assert "not a reader this script knows" in (ks.cutover_problem({"production_reader": "x"}, before) or "")
+
+
+def test_config_file_is_read_strictly(tmp_path: Path):
+    """protects=only the two known keys are read, comments and blanks allowed; fails_when=a typo'd key is
+    ignored and the default date silently applies."""
+    conf = tmp_path / "frost-keeplist.conf"
+    assert ks.read_config(conf) == {}
+    conf.write_text("# moved with the cutover\nplatform_cutover = 2027-02-01  # owner\n\nproduction_reader =\n")
+    assert ks.read_config(conf) == {"platform_cutover": "2027-02-01", "production_reader": ""}
+    for bad in ("platform_cutover 2027-02-01\n", "cutover = 2027-02-01\n"):
+        conf.write_text(bad)
+        with pytest.raises(ks.SyncError):
+            ks.read_config(conf)
+
+
 def test_quiet_hours():
     """protects=nothing is sent during the backup hours (plan 6.1); fails_when=a manual run at 03:00 holds a
     connection while pg_dump runs."""
@@ -400,6 +431,7 @@ def apply_result(
         "n_sc_ok": 6,
         "n_non_sc": 1,
         "n_other_server": 1,
+        "n_other_kept": 1,
         "n_mismatch": 0,
         "n_keep": 6,
         "n_added": 2,
@@ -476,9 +508,12 @@ def reply(answer: Reply) -> subprocess.CompletedProcess[str]:
 @pytest.fixture
 def sync(tmp_path: Path) -> Any:
     status = tmp_path / "state" / "sync.json"
+    conf = tmp_path / "frost-keeplist.conf"
+    conf.write_text("platform_cutover = 2027-02-01\n")  # the runs below are before it
 
     def run(fake: FakeRun, *args: str, now: str = "2027-01-20T09:00Z") -> tuple[int, dict[str, Any] | None]:
-        code = ks.main(["--status-file", str(status), "--now", now, *args], fake)
+        clock = dt.datetime.fromisoformat(now.replace("Z", "+00:00"))
+        code = ks.main(["--status-file", str(status), "--config", str(conf), *args], fake, clock=lambda: clock)
         return code, json.loads(status.read_text()) if status.exists() else None
 
     return run
@@ -644,9 +679,66 @@ def test_options_that_reach_a_shell_are_checked(sync: Any):
         ["--our-host", "a b"],
         ["--expected-ref", "x'"],
         ["--monitoring-container", "$(id)"],
+        ["--foreign-host", "a'b"],
+        ["--foreign-host", "frost.geo-insights.nl"],
     ):
         with pytest.raises(SystemExit):
             sync(FakeRun(), *bad)
+
+
+def test_now_is_for_dry_runs_only(sync: Any, capsys: pytest.CaptureFixture[str]):
+    """protects=--now cannot move the cutover rule of a committed run; fails_when=--execute --now 2027-01-01
+    keeps sending staging's links after the cutover."""
+    fake = FakeRun()
+    with pytest.raises(SystemExit) as stop:
+        sync(fake, "--execute", "--now", "2027-01-01T09:00Z", now="2027-02-02T09:00Z")
+    assert stop.value.code == 2 and fake.calls == []
+    assert "--now is for dry runs only" in capsys.readouterr().err
+    code, status = sync(FakeRun(), "--now", "2027-01-01T09:00Z", now="2027-02-02T09:00Z")
+    assert code == 0 and status is None
+
+
+def test_after_the_cutover_nothing_is_sent(sync: Any, tmp_path: Path):
+    """protects=from the cutover date the run FAILs before reading or sending; fails_when=the 09:00 run keeps
+    sending staging's links as if they were all of them."""
+    fake = FakeRun()
+    code, status = sync(fake, "--execute", now="2027-02-01T09:00Z")
+    assert code == 1 and fake.calls == [] and status is not None and status["result"] == "FAIL"
+    assert "the platform cutover date 2027-02-01 has come" in status["message"]
+    assert status["message"].endswith("; nothing sent")
+
+
+def test_foreign_hosts_and_allow_fewer_reach_apply_sync(sync: Any, capsys: pytest.CaptureFixture[str]):
+    """protects=the known other servers and --allow-fewer go to apply_sync and the status; an unknown server is
+    named in the FAIL; fails_when=a link to an unknown server is quietly accepted, or a run with fewer links
+    passes without anyone choosing that."""
+    fake = FakeRun()
+    code, status = sync(fake, "--execute", "--allow-fewer")
+    [(_, sql)] = fake.pushed
+    assert "array['sta.wbd-rd.nl', 'sta-server.collaborall.net']::text[], 20, true);" in sql
+    assert code == 0 and status is not None and status["allow_fewer"] is True
+    assert "fewer links accepted (--allow-fewer)" in status["message"]
+    bad = apply_result("fail", reason="1 link(s) failed the identity check", n_mismatch=1,
+                       mismatches={"mismatch:unknown_server": 1}, unknown_servers=["frost.example.org"])
+    code, status = sync(FakeRun(ssh=lambda sql: ok(json.dumps(bad) + "\n")), "--execute")
+    assert code == 1 and status is not None
+    assert status["message"].endswith("mismatches: mismatch:unknown_server=1; unknown servers: frost.example.org")
+
+
+def test_an_unexpected_error_is_a_fail_with_its_type_only(sync: Any):
+    """protects=any other exception ends in a FAIL status naming only its type, and says whether the push may have
+    run; fails_when=a crash leaves the old OK status for the health check, or prints a message carrying a value."""
+    code, status = sync(FakeRun(ssh=lambda sql: ValueError(f"x {SECRET}")), "--execute")
+    assert code == 1 and status is not None and status["result"] == "FAIL" and SECRET not in json.dumps(status)
+    assert status["message"] == "unexpected ValueError; the links may have been sent, the next run tells"
+    assert "sending" not in status
+
+    class Broken(FakeRun):
+        def __call__(self, command: Sequence[str], stdin: str) -> subprocess.CompletedProcess[str]:
+            raise KeyError(SECRET)
+
+    code, status = sync(Broken(), "--execute")
+    assert code == 1 and status is not None and status["message"] == "unexpected KeyError; nothing sent"
 
 
 def test_no_environment_value_leaks(sync: Any, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):

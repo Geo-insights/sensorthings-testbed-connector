@@ -105,11 +105,11 @@ def ref_from_supabase_url(url: str | None) -> str | None:
 
 
 def refs(database_url: str | None, supabase_url: str | None) -> tuple[str | None, str | None]:
-    """(ref, other): the ref of the database actually read (DATABASE_URL first, SUPABASE_URL when
-    the URL names none), and SUPABASE_URL's ref when it names a different project."""
+    """(ref, other): the ref of the database actually read, from DATABASE_URL only (SUPABASE_URL
+    names the REST API, not necessarily the database the links come from), and SUPABASE_URL's ref
+    when it names a different project. A DATABASE_URL without a ref gives None: the sync FAILs."""
     db_ref, api_ref = ref_from_database_url(database_url), ref_from_supabase_url(supabase_url)
-    ref = db_ref or api_ref
-    return ref, (api_ref if db_ref and api_ref and api_ref != db_ref else None)
+    return db_ref, (api_ref if api_ref and api_ref != db_ref else None)
 
 
 def to_id(value: Any) -> int | None:
@@ -287,7 +287,8 @@ def read(connect: Callable[..., Any], dsn: str) -> tuple[list[tuple[Any, ...]], 
     conn = connect(dsn, connect_timeout=15, application_name="frost-keeplist-read")
     try:
         cur = conn.cursor()
-        cur.execute("set transaction read only")
+        # one snapshot for both reads: a link moved between them must not vanish from both
+        cur.execute("set transaction isolation level repeatable read, read only")
         cur.execute("set local statement_timeout = '30s'")
         cur.execute(SENSORS_SQL)
         sensors = list(cur.fetchall())

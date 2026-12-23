@@ -19,7 +19,8 @@ back after a rebuild.
 | [`frost-offsite`](frost-offsite) | Pushes the backups to the Hetzner Storage Box with restic, run **on server 1**. |
 | [`frost-partitions`](frost-partitions) | Adds weekly `OBSERVATIONS` slices ahead of time, daily at 09:30 UTC from [`frost-partitions.cron`](frost-partitions.cron). Dry run unless `--execute`. |
 | [`frost-keeplist-sync`](frost-keeplist-sync) | Sends the project links that keep Sensor.Community stations to `geo_retention`, run **on server 1**, daily at 09:00 UTC from [`frost-keeplist-sync.cron`](frost-keeplist-sync.cron), with [`keeplist_read.py`](keeplist_read.py). Dry run unless `--execute`. Not installed yet (gate G2). |
-| [`partition-test/`](partition-test/README.md) | A local copy of this stack to test `frost-partitions` under load, with the results. |
+| [`frost-retention`](frost-retention) | Removes Sensor.Community rows of stations no project uses from weeks 35 days old, by copy and swap, with the schema in [`retention/schema.sql`](retention/schema.sql). Tuesdays at 09:45 UTC from [`frost-retention.cron`](frost-retention.cron), a recorded dry run until gate G8. Not installed yet (gates G2 and G4). |
+| [`partition-test/`](partition-test/README.md) | A local copy of this stack to test `frost-partitions` and `frost-retention` under load, with the results. |
 | [`rescale-runbook.md`](rescale-runbook.md) | How to move this server to a bigger disk: decisions, the clean stop, the console steps, verification. |
 
 ## Weekly partitions: `frost-partitions`
@@ -74,9 +75,21 @@ What it reads, on server 1 (compose project `/opt/geo-insights`):
   - A link it cannot read (an id that is not a whole number, two ids that disagree, a URL without a host) is **sent anyway with nothing to resolve by**, so `apply_sync` records it as `mismatch:empty`, and it is counted as unreadable. Either one makes the run FAIL.
 - **`SENSOR_COMMUNITY_FULL_RATE_LOCATIONS`** of the `connector` service (`docker compose exec -T connector printenv` of that one variable): one `env` row per station.
 
-It refuses, with FAIL and **nothing sent**, when a source cannot be read, the full-rate list is empty or holds anything but numbers, or the links come from another Supabase project than `--expected-ref` (default `upjxsqjnrnamsexrlkqx`). The project ref is read from `DATABASE_URL` (pooler user `postgres.<ref>` or host `db.<ref>.supabase.co`), else from `SUPABASE_URL`; when the two name different projects, that is a FAIL too.
+It refuses, with FAIL and **nothing sent**, when a source cannot be read, the full-rate list is empty or holds anything but numbers, or the links come from another Supabase project than `--expected-ref` (default `upjxsqjnrnamsexrlkqx`). The project ref is read from `DATABASE_URL` only (pooler user `postgres.<ref>` or host `db.<ref>.supabase.co`), because that is the database the links come from; a `DATABASE_URL` that names no ref is a FAIL. When `SUPABASE_URL` names a different project, that is a FAIL too.
 
-Where it writes: over SSH to server 2, with the key and options `frost-backup` uses, into `frost-frost-db-1`'s psql (SQL on stdin; the rows travel base64-encoded and are decoded in SQL). It calls `geo_retention.apply_sync(ref, sha256, rows, our hosts, 20)`, which checks every link against this FROST server and appends the stations of good SC links. A dry run (the default) runs that call inside `BEGIN ... ROLLBACK` and prints the verdict. `--no-push` only reads the sources and prints counts. `--execute` commits (`psql --single-transaction`) and writes `/var/lib/frost-keeplist/sync.json`: `result` (OK or FAIL; SKIP in 02:45-06:30 UTC), `message`, `supabase_ref`, `counts`, `apply` (apply_sync's result), `payload_sha256`, `first_run` and `last_ok`. It is FAIL when `apply_sync` says `fail` (the message names its reason and each mismatch kind), when the counts `apply_sync` stored differ from those sent, or when ssh or psql fail. It logs only counts, verdict counts, host names and the project ref.
+Where it writes: over SSH to server 2, with the key and options `frost-backup` uses, into `frost-frost-db-1`'s psql (SQL on stdin; the rows travel base64-encoded and are decoded in SQL). It calls `geo_retention.apply_sync(ref, sha256, rows, our hosts, foreign hosts, 20, allow_fewer)`, which checks every link against this FROST server and appends the stations of good SC links. A dry run (the default) runs that call inside `BEGIN ... ROLLBACK` and prints the verdict. `--no-push` only reads the sources and prints counts. `--execute` commits (`psql --single-transaction`) and writes `/var/lib/frost-keeplist/sync.json`: `result` (OK or FAIL; SKIP in 02:45-06:30 UTC), `message`, `supabase_ref`, `counts`, `apply` (apply_sync's result), `payload_sha256`, `first_run` and `last_ok`. It is FAIL when `apply_sync` says `fail` (the message names its reason and each mismatch kind), when the counts `apply_sync` stored differ from those sent, or when ssh or psql fail. It logs only counts, verdict counts, host names and the project ref.
+
+Rules that make a run FAIL on purpose:
+- **Another server.** A link to a host in `FOREIGN_HOSTS` (`sta.wbd-rd.nl`, `sta-server.collaborall.net`; `--foreign-host` replaces the list) is `other_server`: it passes without the identity check (its claims describe that server), and it keeps the Sensor.Community station its id points to on **our** server, because the monitoring reads our FROST by datastream id whatever server a link names (owner, 12-23). That may keep a station nobody uses, never the reverse; the result counts these as `n_other_kept`. A host in neither list is `mismatch:unknown_server`, named in the result: a typo, or a server nobody told the script about. Host names are compared in lower case.
+- **Fewer links.** No legacy or platform links at all, or more than 10 % fewer (owner, 12-23) than the newest OK run, fails as a likely short read. After a person has checked that the links really went, `--allow-fewer` accepts the run, and it becomes the new baseline: after an accepted run with no links, the next run with none is OK.
+- **A Thing that hides SC datastreams.** A link by Thing name to a Thing that is not Sensor.Community by its name and properties, but holds Sensor.Community datastreams, is `mismatch:thing_has_sc`. The drop list is made per datastream, so calling that link non-SC would let those datastreams go.
+- **`--now`** (a pretend time) is for dry runs only: it moves the cutover rule, so `--execute --now` is refused.
+- **The platform cutover.** The links read here are staging's and the legacy monitoring's (one Supabase project until staging step 8). Production's platform links are not, because no reader for them exists yet. From the date `platform_cutover` in `/etc/frost-keeplist.conf` (default 2027-01-18 when the file is missing) every run fails with nothing sent, so retention stops, until a production reader is written and `production_reader = <name>` names it. If the cutover moves, move the date:
+
+```ini
+# /etc/frost-keeplist.conf
+platform_cutover = 2027-01-18
+```
 
 **Install on server 1, later (gate G2, owner OK; needs `deploy/frost/retention/schema.sql` on server 2 first):**
 
@@ -93,7 +106,64 @@ frost-keeplist-sync --execute        # the first stored sync, owner watching
 install -m 644 frost-keeplist-sync.cron /etc/cron.d/frost-keeplist-sync
 ```
 
-The script finds `keeplist_read.py` next to itself (symlinks resolved); `--reader` overrides that. The `server_health.py` check of the status file (FAIL, or older than 36 h; plan 6.4) is not built yet.
+The script finds `keeplist_read.py` next to itself (symlinks resolved); `--reader` overrides that. The `keeplist` check of [`server_health.py`](../server_health.py) on server 1 reports a FAIL, no run for 36 h, or no OK for 36 h, once `/etc/cron.d/frost-keeplist-sync` exists. A SKIP (a manual run in the backup hours) is fine while the last OK is recent.
+
+## Retention: `frost-retention` (not installed yet, gates G2 and G4)
+
+[`frost-retention`](frost-retention) shrinks a week of `OBSERVATIONS` once it ended 35 days ago. It removes the rows of Sensor.Community datastreams whose station is not on the signed-off keep list. Every other source and every kept station stays. The plan is [`docs/designs/frost-partition-upkeep.md`](../../docs/designs/frost-partition-upkeep.md), Part B; the local rehearsal and its results are in [`partition-test/`](partition-test/README.md).
+
+It never deletes from a live slice. For one slice:
+
+1. **`report`** (read-only, the default): keep and remove counts per source, the classifier check, the keep list and free disk. It writes `report-<slice>-<date>.json` in `/var/lib/frost-upkeep`. A copy needs a report from the last 7 days.
+2. **`copy`**: puts a `retention_log` trigger on the slice and copies the kept rows into `obs_stage."<slice>_keep"`. Then it builds the same indexes, foreign keys, grants and a CHECK on the slice's bounds, and catches up on the rows that changed meanwhile. The parent is not locked.
+3. **`swap`**: one transaction of about a second. It catches up once more, detaches the slice into `obs_retired."<slice>_retired_<date>"` and attaches the keeper under the old name with the same bounds. Then it refreshes the time ranges of the removed datastreams and checks that the per-source counts of kept rows are equal.
+4. **`drop`**, which cannot be undone: a week 8 days after its swap, and `OBS_OLD` 7 days after it once the backup check (plan 6.3) is done, with `--backup-checked`. Until then **`undo`** puts the old slice back, with every change made since the swap. Because the cron runs on Tuesdays, a week's retired copy in practice stays about 14 days (8 days, then the next Tuesday). Dropping the retired `OBS_OLD` also drops `OBSERVATIONS_ID_seq`, the old identity sequence it still owns; FROST takes new ids from `OBSERVATIONS_ID_PSEQ`, so nothing uses it.
+
+**`clean`** removes what an interrupted copy or an undo left in `obs_stage`. Without `--slice` it leaves a finished copy that waits for its swap; `clean --slice <slice>` removes that one too. **`auto`** is what the cron runs.
+
+Changing commands need `--execute` and `--slice`. `--now` (a pretend date), even in a dry run, needs `--rehearsal`, and `--rehearsal` is refused on `frost-frost-db-1`: both are for the local rehearsal database only. Without them the run is a FAIL and changes nothing. A psql that gives no answer within its time limit is an unclear ending, never retried: the job reads the catalog and reports what it found. Like `frost-partitions`, it SKIPs between 02:45 and 06:30 UTC, while a `pg_dump` runs, within 10 minutes of a FROST start, and while Liquibase holds its lock. It loads `frost-partitions` from its own directory, so the two are installed side by side.
+
+It ends with **STOP** (exit 1, nothing changed) when:
+- the keep list has no OK sync from the last 36 h (checked again just before a `drop`);
+- the keep list has fewer stations than a sync once recorded, misses a signed-off station, or has fewer than 20 full-rate datastreams;
+- the list has not been signed off, or has stations added since the sign-off (until G8);
+- the two SC classifiers disagree;
+- the SC datastream count moved more than 10 % since the last report;
+- free disk is under 1.5 × the keeper + 25 GB;
+- there is no report of the slice from the last 7 days, or the report found a problem;
+- another slice is halfway through, or `obs_stage` is not empty.
+
+It ends with **FAIL** on anything unexpected: a step that did not finish, a keeper whose shape differs, or counts that do not add up. The next step then refuses until `clean` or `undo` has run.
+
+Each `--execute` run, and the cron's `--record` dry run, writes `/var/lib/frost-upkeep/retention.json` for the `retention` check of [`server_health.py`](../server_health.py). That check reports:
+- a FAIL or STOP;
+- a copy still `copying` after 24 h, or `copied` after 72 h;
+- a table in `obs_stage` that belongs to no copy under way;
+- a retired or undone table older than 14 days;
+- a swap whose per-source check failed (only SC may go down: run `undo` before the drop), or a swap more than 6 h old with no per-source check (run `refresh --slice <slice>`);
+- a FAIL or STOP that no later run of the same week has cleared (a success on another week does not clear it; a clean `auto` clears a failed hand-run command);
+- a `retention_log` trigger left over;
+- after G8, no finished run for 8 days.
+
+**Install on server 2, later.** Each step needs the owner's OK:
+
+```bash
+git -C /opt/frost/sensorthings-testbed-connector pull --ff-only
+cd /opt/frost/sensorthings-testbed-connector/deploy/frost
+# G2: the schema (it only creates geo_retention, obs_stage and obs_retired), then the server-1 sync.
+# Removing a keep-list station by hand (owner only) is one transaction with SET LOCAL, never a session SET:
+#   begin; set local geo_retention.allow_remove = on; delete from geo_retention.keep_stations where ...; commit;
+docker exec -i frost-frost-db-1 psql -X -v ON_ERROR_STOP=1 -U sensorthings -d sensorthings < retention/schema.sql
+# G4: the job, next to frost-partitions, and production dry runs
+install -m 755 frost-retention /usr/local/sbin/frost-retention
+frost-retention report --slice OBS_20261222
+frost-retention report --slice OBS_OLD
+install -m 644 frost-retention.cron /etc/cron.d/frost-retention
+# G5 and later, owner watching: copy, swap and drop, each with --slice and --execute
+# G8: put retention_execute = on in /etc/frost-upkeep.conf
+```
+
+Results: `journalctl -t frost-retention`, the status file, and `geo_retention.runs`.
 
 ## OBS_DS_PHENTIME
 
