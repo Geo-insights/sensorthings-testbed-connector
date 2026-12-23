@@ -36,12 +36,14 @@ It skips (exit 0, status SKIP) at these times:
 - within 10 minutes of a FROST start;
 - while Liquibase holds its lock.
 
-It ends with FAIL (exit 1) in these cases, and changes nothing:
+It ends with FAIL (exit 1, also without `--execute`) in these cases, and changes nothing:
 - the layout is not what it expects;
 - `OBS_FUTURE` holds rows (plan §3.4 says what to do then);
 - the locks are not granted within 10 tries, 60 s apart.
 
-Each run writes `/var/lib/frost-upkeep/partitions.json`, which the `partitions` check of [`server_health.py`](../server_health.py) reads.
+When psql or docker ends without a clear answer (a lost connection, a killed `docker exec`, a timeout), the job does not claim "nothing changed". It reads the catalog, reports OK if the new slices are there, and FAIL with what it found if not. After a timeout only the docker CLI is killed: psql may still run inside the container and commit later. The FAIL then says so, and the next day's run reads the catalog again (NOOP if it did commit).
+
+Each `--execute` run writes `/var/lib/frost-upkeep/partitions.json`, which the `partitions` check of [`server_health.py`](../server_health.py) reads. A dry run only prints, so looking after a FAIL does not clear it. The file also keeps when the job first ran, when it last finished a run (OK or NOOP), and a FAIL that only SKIPs have followed; the health check reports a FAIL, and three days without a finished run.
 
 **Install order on server 2** (as root; the server clock is UTC). Each step needs the owner's OK, because `--execute` writes to the FROST database:
 
@@ -55,7 +57,7 @@ frost-partitions --execute           # the first top-up, owner watching (plan ga
 install -m 644 frost-partitions.cron /etc/cron.d/frost-partitions
 ```
 
-Install the job first and the `partitions` health check (a new `server_health.py`) after its first run. Today's slices end on 2027-01-19, so before the first top-up the check reports "slices end in N days" from 2026-12-29 on. Installing the job before 2027-01-12 is safe, but it adds weeks at once: fewer than 42 days are ready from now on.
+Install the job first and the `partitions` health check (a new `server_health.py`) after its first `--execute` run. Today's slices end on 2027-01-19, so before the first top-up the check reports "slices end in N days" from 2026-12-29 on, and once `/var/lib/frost-upkeep` exists it reports "has never run" until that run. Installing the job before 2027-01-12 is safe, but it adds weeks at once: fewer than 42 days are ready from now on.
 
 Results: `journalctl -t frost-partitions`, and the status file.
 

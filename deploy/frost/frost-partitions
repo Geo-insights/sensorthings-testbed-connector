@@ -10,8 +10,10 @@ adds weeks in ONE short transaction: drop the empty catch-all OBS_FUTURE, create
 weeks, create OBS_FUTURE again from the new end. Idempotent: on most days it does nothing.
 
 Run daily at 09:30 UTC from /etc/cron.d/frost-partitions (deploy/frost/README.md). Exit code
-0 for OK/NOOP/DRYRUN/SKIP, 1 for FAIL. The result also goes to STATUS_FILE, which
-server_health.py reads: a FAIL there is mailed.
+0 for OK/NOOP/DRYRUN/SKIP, 1 for FAIL (dry runs too). Runs with --execute also write their
+result to STATUS_FILE, which server_health.py reads: a FAIL there is mailed, and so is a job
+that has not finished a run (OK or NOOP) for three days. A dry run only prints, so looking
+cannot hide a FAIL.
 Standard library only: it runs on the host, outside the containers.
 """
 
@@ -222,8 +224,14 @@ def topup_sql(plan: Plan) -> str:
     """The one transaction of plan 3.3. Locks first, in the order and modes test 5 measured:
     DATASTREAMS and FEATURES in SHARE ROW EXCLUSIVE (what CREATE ... PARTITION OF takes on
     them in PostgreSQL 16; reads of them go on), then OBSERVATIONS in ACCESS EXCLUSIVE (what
-    DROP and CREATE ... PARTITION OF take on it). All within a 5 s budget, so writers wait at
-    most that long; then every DDL statement runs with the locks already held."""
+    DROP and CREATE ... PARTITION OF take on it), then OBS_FUTURE in ACCESS EXCLUSIVE (DROP).
+    ONLY: without it LOCK TABLE also locks every slice in turn, and would wait (holding the
+    parent, so writers stall) for an autovacuum on some slice the DDL never touches. OBS_FUTURE
+    is the one slice the DDL does touch, so it is locked by name, in the same loop: a wait for
+    it shares the 5 s budget, is retried and names its holder. Nothing that holds OBS_FUTURE
+    alone (autovacuum, the health check's read) waits for the parent, so this adds no deadlock.
+    All within a 5 s budget, so writers wait at most that long; then every DDL statement runs
+    with the locks already held."""
     if not plan.new_weeks:
         raise ValueError("nothing to add")
     future = plan.future
@@ -238,7 +246,7 @@ def topup_sql(plan: Plan) -> str:
         "begin;",
         "set local timezone = 'UTC';",
         # Take each lock with whatever is left of a 5 s budget (lock_timeout applies per wait,
-        # and there are three tables). On a timeout, say who holds a lock on that table.
+        # and there are four tables). On a timeout, say who holds a lock on that table.
         "do $lock$",
         "declare",
         "  deadline timestamptz := clock_timestamp() + interval '5 s';",
@@ -248,14 +256,15 @@ def topup_sql(plan: Plan) -> str:
         "  foreach step slice 1 in array array[",
         "      array['public.\"DATASTREAMS\"', 'share row exclusive'],",
         "      array['public.\"FEATURES\"', 'share row exclusive'],",
-        "      array['public.\"OBSERVATIONS\"', 'access exclusive']] loop",
+        "      array['public.\"OBSERVATIONS\"', 'access exclusive'],",
+        "      array['public.\"OBS_FUTURE\"', 'access exclusive']] loop",
         "    left_ms := least(3000, floor(extract(epoch from deadline - clock_timestamp()) * 1000))::int;",
         "    if left_ms <= 0 then",
         "      raise exception using errcode = '55P03', message = 'lock budget of 5 s spent before ' || step[1];",
         "    end if;",
         "    perform set_config('lock_timeout', left_ms || 'ms', true);",
         "    begin",
-        "      execute format('lock table %s in %s mode', step[1], step[2]);",
+        "      execute format('lock table only %s in %s mode', step[1], step[2]);",
         "    exception when lock_not_available then",
         "      raise exception using errcode = '55P03', message = format('lock on %s not granted in %s ms; held by: %s',",
         "        step[1], left_ms, (select coalesce(string_agg(format('pid %s %s (%s, xact %s s)', a.pid,",
@@ -336,6 +345,14 @@ def sqlstate(stderr: str) -> str | None:
     return m[1] if m else None
 
 
+def error_text(stderr: str, limit: int = 500) -> str:
+    """psql's ERROR and DETAIL lines on one line, cut to ``limit``: the SQLSTATE and the message
+    first, without VERBOSITY verbose's CONTEXT and LOCATION. Without an ERROR line (docker or a
+    lost connection), the end of stderr."""
+    keep = [" ".join(line.split()) for line in stderr.splitlines() if re.search(r"\b(ERROR|DETAIL):", line)]
+    return " | ".join(keep)[:limit] if keep else " ".join(stderr.split())[-limit:]
+
+
 def frost_ready(inspect_output: str, now: dt.datetime) -> str | None:
     """None when FROST runs, is not unhealthy and has been up MIN_FROST_UPTIME; else why not.
     ``inspect_output``: "running|health|StartedAt" from `docker inspect -f`."""
@@ -373,7 +390,7 @@ def psql_command(container: str) -> list[str]:
 def psql(container: str, sql: str, run: Runner | None = None) -> str:
     r = (run or _run)(psql_command(container), sql)
     if r.returncode != 0:
-        raise RuntimeError(f"psql exit {r.returncode}: {r.stderr.strip()[-400:]}")
+        raise RuntimeError(f"psql exit {r.returncode}: {error_text(r.stderr, 400)}")
     return r.stdout.strip()
 
 
@@ -387,32 +404,75 @@ def write_status(path: Path, status: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def read_status(path: Path) -> dict[str, Any]:
+    """The previous run's status, or {} when there is none or it is unreadable."""
+    try:
+        previous = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return previous if isinstance(previous, dict) else {}
+
+
+def carry_forward(status: dict[str, Any], previous: dict[str, Any],
+                  clock: Callable[[], dt.datetime] | None = None) -> dict[str, Any]:
+    """Add what server_health.py needs across runs. ``last_progress``: real time of the last OK or
+    NOOP, so a job that skips day after day is reported after three days. ``first_run``: real time
+    of the first status written, so the three days also hold before any OK or NOOP.
+    ``unresolved_fail``: the last FAIL's message while only SKIPs have followed it, so a SKIP does
+    not silence a FAIL."""
+    real_now = (clock or (lambda: dt.datetime.now(UTC)))().isoformat(timespec="seconds")
+    out = dict(status)
+    out["first_run"] = previous.get("first_run") or real_now
+    if status["result"] in ("OK", "NOOP"):
+        out["last_progress"] = real_now
+        out.pop("unresolved_fail", None)
+        return out
+    out["last_progress"] = previous.get("last_progress")
+    if status["result"] == "SKIP":
+        fail = previous.get("message") if previous.get("result") == "FAIL" else previous.get("unresolved_fail")
+        if fail:
+            out["unresolved_fail"] = fail
+    return out
+
+
 def log(message: str) -> None:
     print(f"frost-partitions: {message}", flush=True)
 
 
 def execute_topup(plan: Plan, container: str, run: Runner | None = None,
                   sleep: Callable[[float], None] | None = None,
-                  tries: int = TRIES, wait: float = RETRY_SECONDS) -> tuple[bool, int, str]:
-    """Run the transaction, retrying lock and deadlock failures. (ok, tries used, last error)."""
+                  tries: int = TRIES, wait: float = RETRY_SECONDS) -> tuple[bool, int, str, bool]:
+    """Run the transaction, retrying lock and deadlock failures.
+
+    Returns (committed, tries used, last error, rolled back). "Rolled back" is only claimed when
+    psql stopped the script on a SQL error (exit 3 with a SQLSTATE): then the transaction never
+    reached COMMIT. A lost connection, a docker failure or a timeout leaves the outcome open, and
+    the caller reads the catalog to find out."""
     run, sleep = run or _run, sleep or time.sleep
     sql = topup_sql(plan)
     last = ""
     for attempt in range(1, tries + 1):
         started = time.monotonic()
-        r = run(psql_command(container), sql)
+        try:
+            r = run(psql_command(container), sql)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            last = f"{type(exc).__name__} after {time.monotonic() - started:.0f}s running psql"
+            log(f"try {attempt}: {last}")
+            return False, attempt, last, False
         took = time.monotonic() - started
         if r.returncode == 0:
             log(f"try {attempt}: committed in {took:.2f}s")
-            return True, attempt, ""
+            return True, attempt, "", False
         state = sqlstate(r.stderr)
-        last = " ".join(r.stderr.split())[-400:]
-        log(f"try {attempt}: failed after {took:.2f}s (SQLSTATE {state}): {last}")
+        last = error_text(r.stderr)
+        log(f"try {attempt}: failed after {took:.2f}s (exit {r.returncode}, SQLSTATE {state}): {last}")
+        if r.returncode != 3 or state is None:
+            return False, attempt, f"exit {r.returncode}: {last}", False
         if state not in RETRY_SQLSTATES:
-            return False, attempt, last
+            return False, attempt, last, True
         if attempt < tries:
             sleep(wait)
-    return False, tries, last
+    return False, tries, last, True
 
 
 def main(argv: Sequence[str]) -> int:
@@ -431,8 +491,10 @@ def main(argv: Sequence[str]) -> int:
     def finish(result: str, message: str, **extra: Any) -> int:
         status.update(result=result, message=message, **extra)
         log(f"{result}: {message}")
+        if not args.execute:  # a dry run only prints: looking must not clear a FAIL
+            return 1 if result == "FAIL" else 0
         try:
-            write_status(args.status_file, status)
+            write_status(args.status_file, carry_forward(status, read_status(args.status_file)))
         except OSError as exc:
             log(f"cannot write {args.status_file}: {type(exc).__name__}")
             return 1
@@ -494,16 +556,26 @@ def main(argv: Sequence[str]) -> int:
         return finish("SKIP", frost)
 
     log(f"executing: {summary}")
-    ok, used, err = execute_topup(plan, args.container)
+    ok, used, err, rolled_back = execute_topup(plan, args.container)
     status["tries"] = used
-    if not ok:
+    if not ok and rolled_back:
         return finish("FAIL", f"top-up not committed after {used} tries, nothing changed: {err}")
-    try:  # verify from the catalog, not from the transaction's word
+    # Verify from the catalog: not on the transaction's word, nor on psql's when it ended unclearly.
+    head = "committed" if ok else f"try {used} ended unclearly ({err})"
+    try:
         after = check_layout(parse_catalog(psql(args.container, CATALOG_QUERY)))
     except Exception as exc:
-        return finish("FAIL", f"committed, but the check afterwards failed ({type(exc).__name__}: {exc})")
+        return finish("FAIL", f"{head}; the check afterwards failed ({type(exc).__name__}: {exc})")
     if after.lower != plan.new_future:
-        return finish("FAIL", f"committed, but OBS_FUTURE starts {after.lower} instead of {plan.new_future}")
+        assert after.lower is not None
+        # After a timeout, psql may still run inside the container (only the docker CLI was
+        # killed) and commit later; the next run reads the catalog again and settles it.
+        late = "; a psql still running may yet commit, the next run will tell" if not ok else ""
+        return finish("FAIL", f"{head}; OBS_FUTURE starts {after.lower:%Y-%m-%d} at the check, "
+                              f"not {plan.new_future:%Y-%m-%d}{late}")
+    if not ok:
+        log(f"{head}, but the catalog shows the new slices: it committed")
+        status["unclear"] = err
     status.update(added=names, ready_until=plan.new_future.isoformat(),
                   days_ready=round((plan.new_future - now) / DAY, 1))
     return finish("OK", summary)

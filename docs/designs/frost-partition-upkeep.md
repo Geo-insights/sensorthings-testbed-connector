@@ -87,12 +87,13 @@ Sources:
   - `CREATE TABLE … PARTITION OF` takes SHARE ROW EXCLUSIVE on `DATASTREAMS` and `FEATURES` (for the inherited FKs) and ACCESS EXCLUSIVE on `OBSERVATIONS`. SHARE ROW EXCLUSIVE lets reads of those two tables go on; it blocks their writes.
   - `DROP TABLE` of the empty `OBS_FUTURE` takes ACCESS EXCLUSIVE on `OBSERVATIONS` and **no lock** on the tables its FKs point to. The earlier assumption (ACCESS EXCLUSIVE on both) was wrong for this case.
   - Detaching a slice and dropping a retired table (Part B) are measured in the Part B tests, before G5.
+  - **`LOCK TABLE ONLY "OBSERVATIONS"`.** Without ONLY, LOCK TABLE also locks every slice in turn, which none of the DDL needs. It then waits, holding the parent (so every FROST write stalls), for whatever holds a slice. An autovacuum on OBS_OLD is one such holder, and an anti-wraparound one cannot be cancelled. Found in the pre-merge review of PR #91 and measured 12-23: with SHARE UPDATE EXCLUSIVE (autovacuum's lock) held on OBS_OLD, the lock without ONLY failed after 3.27 s with 55P03 "held by: nobody", and the lock with ONLY committed the top-up in 0.8 s. OBS_FUTURE, the one slice the DDL drops, is then locked by name in the same loop, so a wait for it shares the 5 s budget, is retried and names its holder. Its other possible holders (autovacuum on an empty table, the health check's read of it) take no lock on the parent, so this adds no deadlock.
   - Taking a lower lock first and a higher one mid-transaction is a classic deadlock. **So every lock is taken at the top of the transaction, before any DDL**, in the modes above.
 - **Order: `DATASTREAMS` and `FEATURES` first, then `OBSERVATIONS`.**
   - This is the order `2_switch.sql:26-31` settled on after the opposite order deadlocked locally.
   - Neither order is safe against every write. An insert locks `OBSERVATIONS` and then `DATASTREAMS` (through its trigger), while creating or PATCHing a datastream locks `DATASTREAMS` first. The job therefore makes itself the loser of any deadlock (next point).
 - **Settings:**
-  - `SET deadlock_timeout = '50ms'` in the job's session. The session whose wait exceeds its deadlock_timeout runs the deadlock check and aborts itself, so the job loses and FROST's write goes through.
+  - `SET deadlock_timeout = '50ms'` in the job's session. The session whose wait exceeds its deadlock_timeout runs the deadlock check and aborts itself, so the job loses and FROST's write goes through. Not always: PostgreSQL checks once per wait, so a writer that joins the cycle more than 50 ms after the job started waiting finds it at its own check (1 s) and is the one aborted. FROST then answers 500 and the connector sends the batch again. A NOWAIT loop on `OBSERVATIONS` would avoid that, but while it polls it holds `DATASTREAMS`, which a writer already holding `OBSERVATIONS` needs. The two would then wait out the 5 s budget on every try under load. So the job keeps the plain wait.
   - `lock_timeout = '3s'`. It applies to each wait, so the driver also enforces a **total budget of 5 s per try**.
   - `statement_timeout = '2s'` once the locks are held.
   - `client_connection_check_interval = '1s'`, so a dropped SSH session aborts at once instead of holding locks.
@@ -106,7 +107,8 @@ set deadlock_timeout = '50ms';
 set client_connection_check_interval = '1s';
 set local lock_timeout = '3s';
 lock table public."DATASTREAMS", public."FEATURES" in share row exclusive mode;  -- measured in test 5
-lock table public."OBSERVATIONS" in access exclusive mode;
+lock table only public."OBSERVATIONS" in access exclusive mode;  -- ONLY: not every slice in turn
+lock table public."OBS_FUTURE" in access exclusive mode;          -- the one slice the DDL drops
 set local statement_timeout = '2s';
 do $$ begin
   if exists (select 1 from public."OBS_FUTURE" limit 1) then
@@ -157,7 +159,7 @@ create index on public."OBS_FUTURE" ("FEATURE_ID");
   - the catalog has exactly one MAXVALUE slice and no DEFAULT slice;
   - the names follow the pattern.
 - **Running SQL:** `docker exec frost-frost-db-1 psql -X -v ON_ERROR_STOP=1 -f - < file.sql`, from a file on the host, never a heredoc.
-- **Status:** written to `/var/lib/frost-upkeep/partitions.json` (result, ready-until date, time).
+- **Status:** written by `--execute` runs only to `/var/lib/frost-upkeep/partitions.json` (result, ready-until date, time, `last_progress` = the last OK or NOOP, `first_run` = the first status written, `unresolved_fail` = a FAIL that only SKIPs have followed). A dry run only prints, so it cannot clear a FAIL.
 
 ## 4. Parts B and C: retention by copy and swap
 

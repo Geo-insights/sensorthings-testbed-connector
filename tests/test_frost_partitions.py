@@ -141,19 +141,22 @@ def test_steady_state_top_up_adds_five_weeks_to_reach_70_days():
 
 def test_topup_sql_locks_first_then_drops_and_creates():
     """protects=the order measured safe in test 5: DATASTREAMS and FEATURES in SHARE ROW EXCLUSIVE, then
-    OBSERVATIONS, all before any DDL; one transaction; bounds re-checked under the lock; fails_when=a DDL
+    OBSERVATIONS, then OBS_FUTURE (the one slice the DDL touches), all before any DDL; one transaction; bounds re-checked under the lock; fails_when=a DDL
     statement waits for a lock while holding others (writers stall) or the job drops a non-empty OBS_FUTURE."""
     sql = fp.topup_sql(fp.plan_weeks(production()[-1], T("2027-01-12 09:30")))
     lines = sql.splitlines()
     i_ds = sql.index("""array['public."DATASTREAMS"', 'share row exclusive']""")
     i_feat = sql.index("""array['public."FEATURES"', 'share row exclusive']""")
     i_obs = sql.index("""array['public."OBSERVATIONS"', 'access exclusive']""")
+    i_fut = sql.index("""array['public."OBS_FUTURE"', 'access exclusive']] loop""")
     i_check = sql.index("do $check$")
     i_drop = sql.index('drop table public."OBS_FUTURE";')
     i_create = sql.index("create table")
-    assert i_ds < i_feat < i_obs < i_check < i_drop < i_create
+    assert i_ds < i_feat < i_obs < i_fut < i_check < i_drop < i_create
     assert lines[:2] == ["\\set ON_ERROR_STOP on", "\\set VERBOSITY verbose"]
     assert sql.count("begin;") == 1 and lines[-1] == "commit;"
+    # ONLY: the parent alone, never each slice in turn (an autovacuum on OBS_OLD would stall writers)
+    assert "execute format('lock table only %s in %s mode', step[1], step[2]);" in sql
     assert "set deadlock_timeout = '50ms';" in lines
     assert "<> 'FOR VALUES FROM (''2027-01-19 00:00:00+00'') TO (MAXVALUE)' then" in sql
     assert ('create table public."OBS_20270119" partition of public."OBSERVATIONS" '
@@ -186,6 +189,26 @@ def test_sqlstate_is_read_from_verbose_errors():
     assert fp.sqlstate("psql: error: connection refused") is None
 
 
+VERBOSE_DEADLOCK = """psql:<stdin>:34: ERROR:  40P01: deadlock detected
+DETAIL:  Process 4711 waits for AccessExclusiveLock on relation 16502 of database 16384; blocked by process 4712.
+Process 4712 waits for RowExclusiveLock on relation 16410 of database 16384; blocked by process 4711.
+HINT:  See server log for query details.
+CONTEXT:  SQL statement "lock table only public."OBSERVATIONS" in access exclusive mode"
+PL/pgSQL function inline_code_block line 15 at EXECUTE
+LOCATION:  DeadLockReport, deadlock.c:1135
+"""
+
+
+def test_error_text_keeps_the_error_line():
+    """protects=the mailed message starts with the SQLSTATE and the error; fails_when=VERBOSITY verbose's
+    CONTEXT and LOCATION push the ERROR line out of the cut (a 40P01 is longer than the old 400 characters)."""
+    text = fp.error_text(VERBOSE_DEADLOCK)
+    assert text.startswith("psql:<stdin>:34: ERROR: 40P01: deadlock detected | DETAIL: Process 4711 waits")
+    assert "LOCATION" not in text and "CONTEXT" not in text and len(text) <= 500
+    assert fp.error_text("Error response from daemon: No such container: db\n") == (
+        "Error response from daemon: No such container: db")
+
+
 @pytest.mark.parametrize(("clock", "quiet"), [("02:44", False), ("02:45", True), ("06:29", True), ("06:30", False),
                                                ("09:30", False)])
 def test_quiet_hours_belong_to_the_backups(clock: str, quiet: bool):
@@ -211,7 +234,7 @@ def test_frost_ready():
 class FakeRun:
     """Answers psql and docker the way the server would; records what was run."""
 
-    def __init__(self, topup_errors: Sequence[str] = (), future_rows: bool = False, catalog_after: str | None = None,
+    def __init__(self, topup_errors: Sequence[Any] = (), future_rows: bool = False, catalog_after: str | None = None,
                  pg_dump: int = 0, frost: str = "true|healthy|2000-01-01T00:00:00Z") -> None:
         self.topup_errors = list(topup_errors)
         self.future_rows = future_rows
@@ -243,7 +266,13 @@ class FakeRun:
             return ok("t" if self.future_rows else "f")
         assert "begin;" in stdin and stdin.rstrip().endswith("commit;")
         if self.topup_errors:
-            return subprocess.CompletedProcess(command, 3, "", self.topup_errors.pop(0))
+            error = self.topup_errors.pop(0)
+            if isinstance(error, BaseException):
+                raise error
+            if isinstance(error, tuple):  # (exit code, stderr, committed anyway)
+                self.committed = error[2]
+                return subprocess.CompletedProcess(command, error[0], "", error[1])
+            return subprocess.CompletedProcess(command, 3, "", error)
         self.committed = True
         return ok("")
 
@@ -272,20 +301,35 @@ def _plan() -> Any:
 def test_lock_and_deadlock_failures_are_retried():
     """protects=losing a lock wait or a deadlock to FROST's writers means wait a minute and try again (plan 3.2);
     fails_when=the job gives up on the first busy moment, or never stops retrying."""
-    run, sleeps = FakeRun([LOCKED, DEADLOCK]), []
-    assert fp.execute_topup(_plan(), "db", run, sleeps.append) == (True, 3, "")
+    run, sleeps = FakeRun([LOCKED, VERBOSE_DEADLOCK]), []
+    assert fp.execute_topup(_plan(), "db", run, sleeps.append) == (True, 3, "", False)
     assert sleeps == [60, 60]
 
     run, sleeps = FakeRun([LOCKED] * 3), []
-    ok, used, err = fp.execute_topup(_plan(), "db", run, sleeps.append, tries=3)
-    assert (ok, used, sleeps) == (False, 3, [60, 60]) and "55P03" in err
+    ok, used, err, rolled_back = fp.execute_topup(_plan(), "db", run, sleeps.append, tries=3)
+    assert (ok, used, sleeps, rolled_back) == (False, 3, [60, 60], True) and "55P03" in err
 
 
 def test_other_failures_are_not_retried():
     """protects=a real error stops at once; fails_when=a broken statement is run ten times."""
     run, sleeps = FakeRun([SYNTAX]), []
-    ok, used, err = fp.execute_topup(_plan(), "db", run, sleeps.append)
-    assert (ok, used, sleeps) == (False, 1, []) and "42601" in err
+    ok, used, err, rolled_back = fp.execute_topup(_plan(), "db", run, sleeps.append)
+    assert (ok, used, sleeps, rolled_back) == (False, 1, [], True) and "42601" in err
+
+
+@pytest.mark.parametrize("error", [
+    (2, "psql: error: server closed the connection unexpectedly", False),
+    (137, "", False),
+    (3, "psql:<stdin>:3: FATAL: terminating connection", False),  # exit 3, but no SQLSTATE read
+    subprocess.TimeoutExpired(["docker"], 120),
+    FileNotFoundError("docker"),
+])
+def test_unclear_failures_claim_no_rollback(error: Any):
+    """protects=only a SQL error with a SQLSTATE counts as rolled back; fails_when=a lost connection (perhaps
+    during COMMIT), a killed docker exec or a timeout is reported as "nothing changed", or crashes the job."""
+    run, sleeps = FakeRun([error]), []
+    ok, used, _err, rolled_back = fp.execute_topup(_plan(), "db", run, sleeps.append)
+    assert (ok, used, rolled_back, sleeps) == (False, 1, False, [])
 
 
 # ---------------------------------------------------------------- the whole run
@@ -298,21 +342,28 @@ def job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     monkeypatch.setattr(fp.time, "sleep", lambda s: None)
     status = tmp_path / "state" / "partitions.json"
 
-    def run(fake: FakeRun, *args: str) -> tuple[int, dict[str, Any]]:
+    def run(fake: FakeRun, *args: str) -> tuple[int, dict[str, Any] | None]:
         monkeypatch.setattr(fp, "_run", fake)
         code = fp.main(["--status-file", str(status), "--lock-file", str(tmp_path / "lock"), *args])
-        return code, json.loads(status.read_text())
+        return code, json.loads(status.read_text()) if status.exists() else None
 
     return run
 
 
-def test_dry_run_changes_nothing(job: Any):
-    """protects=without --execute nothing but reads runs (D7), and the status says what would happen;
-    fails_when=a dry run takes locks or creates tables."""
+def test_dry_run_changes_nothing(job: Any, capsys: pytest.CaptureFixture[str]):
+    """protects=without --execute nothing but reads runs (D7), it prints what would happen, and it leaves the
+    status file alone; fails_when=a dry run takes locks or creates tables, or a person looking after a FAIL
+    overwrites it with DRYRUN and so silences the health check's mail."""
+    code, status = job(FakeRun([LOCKED] * fp.TRIES), "--execute", "--now", "2027-01-12T09:30Z")
+    assert code == 1 and status is not None and status["result"] == "FAIL"
     fake = FakeRun()
-    code, status = job(fake, "--now", "2027-01-12T09:30Z")
-    assert code == 0 and status["result"] == "DRYRUN" and fake.topups == 0
-    assert status["would_add"][0] == "OBS_20270119" and status["days_ready"] == 6.6
+    code, after = job(fake, "--now", "2027-01-12T09:30Z")
+    assert code == 0 and fake.topups == 0 and after == status
+    out = capsys.readouterr().out
+    assert "DRYRUN: add OBS_20270119, " in out and "(6.6 days ready now, 48.6 after)" in out
+    # a dry run that finds a FAIL still exits 1, and still leaves the file alone
+    code, after = job(FakeRun(future_rows=True), "--now", "2027-01-12T09:30Z")
+    assert code == 1 and after == status and "FAIL: OBS_FUTURE holds rows" in capsys.readouterr().out
 
 
 def test_execute_adds_the_weeks_and_checks_the_result(job: Any):
@@ -325,7 +376,24 @@ def test_execute_adds_the_weeks_and_checks_the_result(job: Any):
 
     wrong = FakeRun(catalog_after=_catalog(production("2027-02-23")))
     code, status = job(wrong, "--execute", "--now", "2027-01-12T09:30Z")
-    assert code == 1 and status["result"] == "FAIL" and "instead of" in status["message"]
+    assert code == 1 and status["result"] == "FAIL"
+    assert status["message"].startswith("committed; OBS_FUTURE starts 2027-02-23 at the check, not 2027-03-02")
+
+
+def test_an_unclear_end_is_settled_from_the_catalog(job: Any):
+    """protects=when psql ends without a SQL error (connection lost, docker killed), the catalog decides
+    what happened; fails_when=a commit that did happen is reported as FAIL "nothing changed", or one that did
+    not is reported OK."""
+    lost = "psql: error: server closed the connection unexpectedly"
+    code, status = job(FakeRun([(2, lost, True)]), "--execute", "--now", "2027-01-12T09:30Z")
+    assert code == 0 and status["result"] == "OK" and status["days_ready"] == 48.6
+    assert status["unclear"].startswith("exit 2: psql: error: server closed")
+
+    code, status = job(FakeRun([(2, lost, False)]), "--execute", "--now", "2027-01-12T09:30Z")
+    assert code == 1 and status["result"] == "FAIL" and "nothing changed" not in status["message"]
+    assert status["message"].startswith("try 1 ended unclearly (exit 2: psql: error: server closed")
+    assert "OBS_FUTURE starts 2027-01-19 at the check, not 2027-03-02" in status["message"]
+    assert status["message"].endswith("a psql still running may yet commit, the next run will tell")
 
 
 def test_noop_when_enough_is_ready(job: Any):
@@ -370,3 +438,32 @@ def test_lock_retries_then_fail(job: Any):
     code, status = job(fake, "--execute", "--now", "2027-01-12T09:30Z")
     assert code == 1 and status["result"] == "FAIL" and status["tries"] == fp.TRIES
     assert "held by: pid 7" in status["message"] and not fake.committed
+
+
+def test_status_carries_progress_and_unresolved_failures():
+    """protects=a SKIP neither hides an earlier FAIL nor looks like progress; fails_when=a job that fails once and
+    then skips every day (a stuck Liquibase lock, a long pg_dump) stays silent until the 21-day warning."""
+    clock = lambda: T("2027-01-12 09:31")  # noqa: E731
+    first = fp.carry_forward({"result": "SKIP", "message": "pg_dump"}, {}, clock)
+    assert first["first_run"] == "2027-01-12T09:31:00+00:00" and first["last_progress"] is None
+    ok = fp.carry_forward({"result": "NOOP", "message": "m"}, {"unresolved_fail": "old", "first_run": "f"}, clock)
+    assert ok["last_progress"] == "2027-01-12T09:31:00+00:00" and "unresolved_fail" not in ok
+    assert ok["first_run"] == "f"  # kept from the first status ever written
+    fail = fp.carry_forward({"result": "FAIL", "message": "locks"}, ok, clock)
+    assert fail["last_progress"] == ok["last_progress"] and "unresolved_fail" not in fail
+    skip = fp.carry_forward({"result": "SKIP", "message": "pg_dump"}, fail, clock)
+    assert skip["unresolved_fail"] == "locks" and skip["last_progress"] == ok["last_progress"]
+    again = fp.carry_forward({"result": "SKIP", "message": "pg_dump"}, skip, clock)
+    assert again["unresolved_fail"] == "locks"
+    assert "unresolved_fail" not in fp.carry_forward({"result": "SKIP", "message": "x"}, ok, clock)
+
+
+def test_status_file_is_carried_between_runs(job: Any):
+    """protects=main() writes the carried fields; fails_when=only the helper does it and main() forgets."""
+    code, status = job(FakeRun(), "--execute", "--now", "2026-12-01T09:30Z")
+    assert code == 0 and status is not None and status["result"] == "NOOP" and status["last_progress"]
+    code, failed = job(FakeRun([SYNTAX]), "--execute", "--now", "2027-01-12T09:30Z")
+    assert code == 1 and failed is not None and failed["last_progress"] == status["last_progress"]
+    code, skipped = job(FakeRun(pg_dump=1), "--execute", "--now", "2027-01-12T09:30Z")
+    assert code == 0 and skipped is not None and skipped["result"] == "SKIP"
+    assert "42601" in skipped["unresolved_fail"]

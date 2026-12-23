@@ -48,6 +48,8 @@ When you are done, run `docker compose -f deploy/frost/partition-test/docker-com
 - `CREATE TABLE … PARTITION OF` takes SHARE ROW EXCLUSIVE on `DATASTREAMS` and `FEATURES`, because of the inherited FKs. That lock lets reads of those tables go on. On `OBSERVATIONS` it takes ACCESS EXCLUSIVE.
 - `DROP TABLE` of the empty `OBS_FUTURE` takes ACCESS EXCLUSIVE on `OBSERVATIONS` and nothing on the tables its FKs point to.
 - So the job locks `DATASTREAMS` and `FEATURES` in SHARE ROW EXCLUSIVE first, then `OBSERVATIONS` in ACCESS EXCLUSIVE. Option 1 of plan §3.1 (drop and recreate `OBS_FUTURE`) stays.
+- `OBSERVATIONS` is locked with `ONLY`, the parent alone. A second session held SHARE UPDATE EXCLUSIVE, which is autovacuum's lock, on `OBS_OLD`. With `ONLY` the top-up committed in 0.8 s. Without it, the lock also went for every slice in turn, waited on `OBS_OLD` while holding the parent, and failed after 3.27 s with `55P03 … held by: nobody`. Both runs were done after the pre-merge review of PR #91, by piping the job's SQL into psql.
+- `OBS_FUTURE` is locked by name as the fourth step of the same loop. A second session held ACCESS SHARE on it for 10 s: try 1 failed after 3.03 s with `55P03 … held by: pid 1421 obs_future_holder`, and try 2 committed in 0.50 s. The same day, under `load.py`, the final job committed in 0.49 s: 832 requests, none failed, the slowest one overlapping the DDL 204 ms.
 
 **Top-up under load (test 4 + 5).** Each run was a dry run followed by `--execute --now 2027-01-12T09:30Z`, adding the 6 weeks 01-19 … 02-23 and moving `OBS_FUTURE` to 03-02. Meanwhile `load.py` sent:
 - about 10 `CreateObservations` requests a second (20 rows each);
