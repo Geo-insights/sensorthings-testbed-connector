@@ -87,6 +87,47 @@ select coalesce(json_agg(s order by s.lower nulls first), '[]') from (
 # clock, or slices that ran out). It also stops the job (plan 3.4). Stops at the first row.
 FUTURE_ROWS_QUERY = 'select exists (select 1 from only public."OBS_FUTURE" limit 1);\n'
 
+# Sensor.Community retention by copy and swap (plan Part B, 4.4-4.8 and 6.4). Silent until the job
+# is installed: no status file and no schema geo_retention. Automatic mode (gate G8) is a line
+# retention_execute=on in UPKEEP_CONF; only then is a missing or idle job a problem.
+RETENTION_STATUS = Path("/var/lib/frost-upkeep/retention.json")
+UPKEEP_CONF = Path("/etc/frost-upkeep.conf")
+RETIRED_MAX_DAYS = 14.0  # weeks are dropped after 8 days, OBS_OLD after 7 plus the backup check
+UNDONE_MAX_DAYS = 14.0
+STAGE_MAX_HOURS = 24.0  # a keeper being built: the copy takes under an hour
+RETENTION_LOG_MAX_DAYS = 14.0  # the change log stays on a swapped slice until phase 4
+RETENTION_PROGRESS_MAX_DAYS = 8.0  # weekly runs: one missed Tuesday plus a day
+# Catalog and the tiny geo_retention tables only: no scan of OBSERVATIONS or its slices. Works
+# without geo_retention: runs is read through query_to_xml only when the table exists, because a
+# plain reference to a missing table fails the whole statement when it is parsed.
+RETENTION_QUERY = """\
+select json_build_object(
+  'schema', to_regnamespace('geo_retention') is not null,
+  'retired', (select coalesce(json_agg(c.relname order by c.relname), '[]')
+              from pg_class c join pg_namespace n on n.oid = c.relnamespace
+              where n.nspname = 'obs_retired' and c.relkind in ('r', 'p')),
+  'stage', (select coalesce(json_agg(c.relname order by c.relname), '[]')
+            from pg_class c join pg_namespace n on n.oid = c.relnamespace
+            where n.nspname = 'obs_stage' and c.relkind in ('r', 'p')),
+  'runs', (select coalesce(json_agg(r order by r.slice), '[]')
+           from xmltable('/table/row' passing
+                  case when to_regclass('geo_retention.runs') is not null then query_to_xml(
+                    'select slice, state, extract(epoch from started_at) as started_at,
+                            extract(epoch from copied_at) as copied_at, extract(epoch from swapped_at) as swapped_at,
+                            extract(epoch from dropped_at) as dropped_at, extract(epoch from undone_at) as undone_at
+                     from geo_retention.runs', false, false, '') end
+                columns slice text, state text, started_at float8, copied_at float8, swapped_at float8,
+                        dropped_at float8, undone_at float8) r),
+  'triggers', (select coalesce(json_agg(c.relname order by c.relname), '[]')
+               from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace
+               where t.tgname = 'retention_log' and not t.tgisinternal and n.nspname = 'public')
+);
+"""
+# Keep-list sync on server 1 (plan section 5): daily at 09:00 UTC; 36 h allows one missed run.
+KEEPLIST_CRON = Path("/etc/cron.d/frost-keeplist-sync")
+KEEPLIST_STATUS = Path("/var/lib/frost-keeplist/sync.json")
+KEEPLIST_MAX_AGE_HOURS = 36.0
+
 
 
 def run(*command: str) -> str:
@@ -244,6 +285,131 @@ def read_partition_status(path: Path, now: float) -> tuple[Any, float | None]:
     return json.loads(path.read_text()), (now - path.stat().st_mtime) / 3600
 
 
+def retention_auto_on(conf: str) -> bool:
+    """Whether UPKEEP_CONF (key=value lines, # comments) switches automatic retention on. The last line wins."""
+    on = False
+    for line in conf.splitlines():
+        key, sep, value = line.split("#", 1)[0].partition("=")
+        if sep and key.strip() == "retention_execute":
+            on = value.strip() == "on"
+    return on
+
+
+def _suffix_age_days(name: str, marker: str, now: float) -> int | None:
+    """Whole days since the UTC date in ``<slice><marker><YYYYMMDD>``; None when the name has no such date."""
+    head, sep, day = name.rpartition(marker)
+    if not (sep and head and len(day) == 8 and day.isdigit()):
+        return None
+    try:
+        start = dt.datetime.strptime(day, "%Y%m%d").replace(tzinfo=dt.UTC)
+    except ValueError:
+        return None
+    return math.floor((now - start.timestamp()) / 86400)
+
+
+def retention_problems(status: Any, status_age_hours: float | None, catalog: str, now: float,
+                       auto_on: bool) -> list[str]:
+    """A failed or stopped retention run, slices or keepers left behind, a change log that outlives its slice,
+    and (automatic mode only) a job that has stopped finishing runs.
+
+    ``status``: frost-retention's status file as JSON (None when absent), ``status_age_hours`` its age;
+    ``catalog``: RETENTION_QUERY's JSON; ``auto_on``: retention_execute=on in UPKEEP_CONF (after gate G8).
+    """
+    cat = json.loads(catalog or "{}")
+    if status is None and not cat.get("schema") and not auto_on:
+        return []  # not installed
+    out: list[str] = []
+    if status is not None:
+        command = " ".join(str(x) for x in (status.get("command"), status.get("slice")) if x)
+        what = f" ({command})" if command else ""
+        if status.get("result") in ("FAIL", "STOP"):
+            verb = "failed" if status["result"] == "FAIL" else "stopped"
+            out.append(f"retention: frost-retention {verb}{what}: {str(status.get('message', ''))[:200]}")
+        elif status.get("unresolved_fail"):
+            out.append(f"retention: frost-retention failed, only skipped since: {str(status['unresolved_fail'])[:200]}")
+
+    runs = {r.get("slice"): r for r in cat.get("runs") or []}
+
+    def hours_since(row: dict[str, Any], field: str) -> float | None:
+        stamp = row.get(field)
+        return None if stamp is None else (now - float(stamp)) / 3600
+
+    for name in cat.get("retired") or []:
+        days = _suffix_age_days(name, "_retired_", now)
+        if days is None:
+            out.append(f"retention: obs_retired holds {name}, not named <slice>_retired_<YYYYMMDD>")
+        elif days > RETIRED_MAX_DAYS:
+            out.append(f"retention: retired slice {name} is {days} days old "
+                       f"(limit {RETIRED_MAX_DAYS:g}; not dropped)")
+    for slice_, row in sorted(runs.items(), key=lambda kv: str(kv[0])):
+        hours = hours_since(row, "started_at")
+        if row.get("state") in ("copying", "copied") and hours is not None and hours > STAGE_MAX_HOURS:
+            out.append(f"retention: {slice_} has been {row['state']} for {hours:.0f} h "
+                       f"since its copy began (limit {STAGE_MAX_HOURS:g})")
+    for name in cat.get("stage") or []:
+        if "_undone_" in name:
+            days = _suffix_age_days(name, "_undone_", now)
+            if days is None or days > UNDONE_MAX_DAYS:
+                age = "of unknown age" if days is None else f"{days} days old"
+                out.append(f"retention: obs_stage holds {name}, {age} (limit {UNDONE_MAX_DAYS:g})")
+            continue
+        keeper_of = name.removesuffix("_keep") if name.endswith("_keep") else None
+        if keeper_of is None or runs.get(keeper_of, {}).get("state") not in ("copying", "copied"):
+            out.append(f"retention: obs_stage holds {name} with no copy under way (left behind)")
+    for name in cat.get("triggers") or []:
+        row = runs.get(name, {})
+        if row.get("state") not in ("copying", "copied", "swapped"):
+            out.append(f"retention: retention_log trigger on {name}, which has no copy or swap under way")
+            continue
+        hours = hours_since(row, "swapped_at")
+        if row["state"] == "swapped" and hours is not None and hours / 24 > RETENTION_LOG_MAX_DAYS:
+            out.append(f"retention: retention_log trigger on {name}, swapped {hours / 24:.1f} days ago "
+                       f"(limit {RETENTION_LOG_MAX_DAYS:g}; old slice not dropped)")
+
+    if not auto_on:
+        return out
+    if status is None:
+        out.append(f"retention: automatic retention is on but frost-retention has never run (no {RETENTION_STATUS})")
+        return out
+    limit = RETENTION_PROGRESS_MAX_DAYS
+    if status_age_hours is not None and status_age_hours / 24 > limit:
+        out.append(f"retention: frost-retention last ran {status_age_hours / 24:.1f} days ago (limit {limit:g})")
+    progress = status.get("last_progress")
+    if not progress:
+        out.append("retention: automatic retention is on but frost-retention has never finished a run "
+                   f"(last: {status.get('result')})")
+        return out
+    try:
+        idle = (now - dt.datetime.fromisoformat(progress).timestamp()) / 86400
+    except (TypeError, ValueError):
+        out.append(f"retention: frost-retention status has an unreadable time: {str(progress)[:40]}")
+        return out
+    if idle > limit:
+        out.append(f"retention: frost-retention has not finished a run for {idle:.1f} days "
+                   f"(limit {limit:g}; last: {status.get('result')}: {str(status.get('message', ''))[:100]})")
+    return out
+
+
+def keeplist_problems(now: float, cron: Path = KEEPLIST_CRON, status: Path = KEEPLIST_STATUS) -> list[str]:
+    """A keep-list sync that failed or stopped (server 1). Silent where the sync is not installed."""
+    if not cron.exists():
+        return []
+    if not status.is_file():
+        return [f"keeplist: the keep-list sync is installed but has never run (no {status})"]
+    try:
+        data = json.loads(status.read_text())
+        result = data.get("result")
+    except (ValueError, AttributeError):
+        return [f"keeplist: sync status {status} is unreadable"]
+    out = []
+    if result != "OK":
+        out.append(f"keeplist: the keep-list sync ended {result}: {str(data.get('message', ''))[:200]}")
+    age = (now - status.stat().st_mtime) / 3600
+    if age > KEEPLIST_MAX_AGE_HOURS:
+        out.append(f"keeplist: the keep-list sync last ran {age:.0f} h ago (limit {KEEPLIST_MAX_AGE_HOURS:g})")
+    return out
+
+
 def problems(role: str) -> tuple[list[str], int | None]:
     """What is wrong now, and (FROST server) the newest observation id. A check that cannot run is a problem."""
     out = disk_problems(role, shutil.disk_usage("/").free)
@@ -274,11 +440,20 @@ def problems(role: str) -> tuple[list[str], int | None]:
                                       installed=PARTITION_STATUS.parent.is_dir())
 
         attempt("partitions", partitions)
+
+        def retention() -> list[str]:
+            now = time.time()
+            status, age = read_partition_status(RETENTION_STATUS, now)
+            auto_on = UPKEEP_CONF.is_file() and retention_auto_on(UPKEEP_CONF.read_text())
+            return retention_problems(status, age, run_sql(RETENTION_QUERY), now, auto_on)
+
+        attempt("retention", retention)
     else:
         attempt("connector", lambda: connector_problems(
             fetch_json(f"{CONNECTOR_URL}/health"), fetch_json(f"{CONNECTOR_URL}/connector/freshness")))
         attempt("backup", lambda: backup_problems(time.time()))
         attempt("offsite", lambda: offsite_problems(time.time()))
+        attempt("keeplist", lambda: keeplist_problems(time.time(), KEEPLIST_CRON, KEEPLIST_STATUS))
     return out, newest
 
 
