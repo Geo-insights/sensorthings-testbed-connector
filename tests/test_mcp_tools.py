@@ -47,13 +47,17 @@ class SourceFrost:
     """A FROST that answers the per-source count and freshness queries.
 
     counts: source -> (Things, Datastreams); latest: source -> phenomenonTime within the
-    last 24 h, None for nothing recent, or an exception to raise.
+    last 24 h, None for nothing recent, or an exception to raise; spans: source -> the
+    phenomenonTime intervals of its datastreams with observations (the fallback, however old).
     """
 
-    def __init__(self, counts: dict[str, tuple[int, int]], latest: dict[str, object] | None = None) -> None:
+    def __init__(self, counts: dict[str, tuple[int, int]], latest: dict[str, object] | None = None,
+                 spans: dict[str, list[str]] | None = None) -> None:
         self.counts = counts
         self.latest = latest or {}
+        self.spans = spans or {}
         self.filters: list[str] = []
+        self.span_pages: list[tuple[str, int]] = []
         self.breakers: dict[str, CircuitBreaker] = {}
 
     @staticmethod
@@ -71,8 +75,13 @@ class SourceFrost:
         self.filters.append(filter_ or "")
         return {"value": [], "@iot.count": self.counts.get(self._source(filter_), (0, 0))[0]}
 
-    async def get_datastreams(self, top=1000, skip=0, expand=None, filter_=None, count=False, source=None):  # type: ignore[no-untyped-def]
+    async def get_datastreams(self, top=1000, skip=0, expand=None, filter_=None, count=False, source=None,  # type: ignore[no-untyped-def]
+                              select=None):
         self.filters.append(filter_ or "")
+        if select == "phenomenonTime":
+            key = self._source(filter_)
+            self.span_pages.append((key, skip))
+            return {"value": [{"phenomenonTime": s} for s in self.spans.get(key, [])[skip:skip + top]]}
         return {"value": [], "@iot.count": self.counts.get(self._source(filter_), (0, 0))[1]}
 
     async def get_observations(self, top=100, skip=0, expand=None, filter_=None, orderby=None,  # type: ignore[no-untyped-def]
@@ -242,21 +251,89 @@ async def test_get_data_freshness_classifies_status():
 
     now = datetime.datetime.now(datetime.UTC)
     frost = SourceFrost(
-        counts={"knmi_weather": (1, 1), "bro_groundwater": (1, 1), "sensor_community": (1, 1)},
+        counts={"knmi_weather": (1, 1), "luchtmeetnet": (1, 1), "sensor_community": (1, 1)},
         latest={"knmi_weather": (now - datetime.timedelta(minutes=30)).isoformat(),
-                "bro_groundwater": (now - datetime.timedelta(hours=12)).isoformat(),
+                "luchtmeetnet": (now - datetime.timedelta(hours=12)).isoformat(),
                 "sensor_community": None},
     )
     result = await tool_impls.get_data_freshness(frost)  # type: ignore[arg-type]
     assert isinstance(result, FreshnessResult)
     statuses = {r.source: r.status for r in result.sources}
     assert statuses["knmi_weather"] == "fresh"
-    assert statuses["bro_groundwater"] == "stale"
-    assert statuses["sensor_community"] == "offline"  # a station, nothing in 24 h
+    assert statuses["luchtmeetnet"] == "stale"
+    assert statuses["sensor_community"] == "offline"  # a station, no observation at all
     assert statuses["ohnics"] == "no_data"  # no stations
     assert [r.status for r in result.sources][:3] == ["fresh", "stale", "offline"]
     obs_filters = [f for f in frost.filters if f.startswith("Datastream/")]
     assert obs_filters and all("phenomenonTime ge " in f for f in obs_filters)
+    knmi = next(r for r in result.sources if r.source == "knmi_weather")
+    assert (knmi.fresh_within_seconds, knmi.offline_after_seconds) == (3600, 86_400)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source", "age", "status"), [
+    ("samen_meten", datetime.timedelta(minutes=82), "fresh"),  # Iust's test: stale after 1 h was wrong
+    ("samen_meten", datetime.timedelta(hours=8), "stale"),
+    ("luchtmeetnet", datetime.timedelta(minutes=90), "fresh"),
+    ("luchtmeetnet", datetime.timedelta(hours=4), "stale"),
+    ("knmi_weather", datetime.timedelta(minutes=90), "stale"),
+])
+async def test_freshness_follows_each_sources_normal_delay(source: str, age: datetime.timedelta,
+                                                           status: str) -> None:
+    """protects=per-source thresholds (Iust's MCP test 2026-12-24); fails_when=a source that publishes
+    hours late by design is called stale while on time; no_claim=the delays themselves (sources.py)"""
+    now = datetime.datetime.now(datetime.UTC)
+    frost = SourceFrost(counts={source: (1, 1)}, latest={source: (now - age).isoformat()})
+    result = await tool_impls.get_data_freshness(frost)  # type: ignore[arg-type]
+    assert next(e for e in result.sources if e.source == source).status == status
+
+
+@pytest.mark.asyncio
+async def test_a_source_silent_for_weeks_shows_its_last_date_from_the_datastreams():
+    """protects=Iust's MCP test 2026-12-24: Kafka sent its last value on 11-27, freshness showed no date;
+    fails_when=latest_observation stays null although FROST has observations; no_claim=FROST's own
+    upkeep of Datastream phenomenonTime (checked on production 2026-12-24)"""
+    frost = SourceFrost(counts={"kafka": (4, 19)}, latest={"kafka": None}, spans={"kafka": [
+        "2026-11-27T09:00:00Z/2026-11-27T09:24:27Z",
+        "2026-10-01T00:00:00Z/2026-11-26T08:00:00Z",
+        "2026-11-27T09:24:00.000Z",  # a single instant
+    ]})
+    result = await tool_impls.get_data_freshness(frost)  # type: ignore[arg-type]
+    kafka = next(e for e in result.sources if e.source == "kafka")
+    assert kafka.status == "offline"
+    assert kafka.latest_observation == "2026-11-27T09:24:27Z"
+    assert kafka.age_seconds is not None and kafka.age_seconds > 20 * 86_400
+    assert "Thing/properties/source eq 'kafka' and phenomenonTime ne null" in frost.filters
+
+
+@pytest.mark.asyncio
+async def test_bro_groundwater_delivered_weeks_late_is_fresh():
+    """protects=Iust's MCP test 2026-12-24: BRO's 488 stations looked empty; fails_when=a level of 15
+    days old (normal for BRO) reads offline or without a date"""
+    now = datetime.datetime.now(datetime.UTC)
+    end = (now - datetime.timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    frost = SourceFrost(counts={"bro_groundwater": (488, 488)}, latest={"bro_groundwater": None},
+                        spans={"bro_groundwater": [f"2005-03-04T00:00:00Z/{end}", "2004-01-01T00:00:00Z/2005-03-04T00:00:00Z"]})
+    result = await tool_impls.get_data_freshness(frost)  # type: ignore[arg-type]
+    bro = next(e for e in result.sources if e.source == "bro_groundwater")
+    assert (bro.status, bro.latest_observation) == ("fresh", end)
+    assert bro.delay_note and "months" in bro.delay_note
+
+
+@pytest.mark.asyncio
+async def test_the_datastream_fallback_reads_every_page_up_to_its_cap():
+    """fails_when=the newest end sits on a later page and is missed, or the pages never stop"""
+    old = ["2026-01-01T00:00:00Z/2026-02-01T00:00:00Z"] * tool_impls.FROST_MAX_TOP
+    frost = SourceFrost(counts={"samen_meten": (1, 1)}, latest={"samen_meten": None},
+                        spans={"samen_meten": [*old, "2026-01-01T00:00:00Z/2026-12-01T00:00:00Z"]})
+    result = await tool_impls.get_data_freshness(frost)  # type: ignore[arg-type]
+    assert next(e for e in result.sources if e.source == "samen_meten").latest_observation == "2026-12-01T00:00:00Z"
+    assert [p for p in frost.span_pages if p[0] == "samen_meten"] == [("samen_meten", 0), ("samen_meten", 1000)]
+
+    endless = SourceFrost(counts={"samen_meten": (1, 1)}, latest={"samen_meten": None},
+                          spans={"samen_meten": old * 20})
+    await tool_impls.get_data_freshness(endless)  # type: ignore[arg-type]
+    assert len([p for p in endless.span_pages if p[0] == "samen_meten"]) == tool_impls._DATASTREAM_PAGES
 
 
 @pytest.mark.asyncio
@@ -582,15 +659,16 @@ class ReadingsFrost(SourceFrost):
     """SourceFrost that also answers the readings query (a Datastreams query with an $expand)."""
 
     def __init__(self, rows: list[dict], counts: dict[str, tuple[int, int]] | None = None,
-                 latest: dict[str, object] | None = None) -> None:
-        super().__init__(counts or {}, latest)
+                 latest: dict[str, object] | None = None, spans: dict[str, list[str]] | None = None) -> None:
+        super().__init__(counts or {}, latest, spans)
         self.rows = rows
         self.obs_filters: list[str] = []
 
-    async def get_datastreams(self, top=1000, skip=0, expand=None, filter_=None, count=False, source=None):  # type: ignore[no-untyped-def]
+    async def get_datastreams(self, top=1000, skip=0, expand=None, filter_=None, count=False, source=None,  # type: ignore[no-untyped-def]
+                              select=None):
         if expand:
             return {"value": self.rows}
-        return await super().get_datastreams(top, skip, expand, filter_, count, source)
+        return await super().get_datastreams(top, skip, expand, filter_, count, source, select)
 
     async def get_observations(self, top=100, skip=0, expand=None, filter_=None, orderby=None,  # type: ignore[no-untyped-def]
                                count=False, select=None, source=None):
@@ -709,6 +787,21 @@ async def test_a_reading_older_than_a_day_is_flagged_stale_with_its_age():
     assert old.age_seconds is not None and old.age_seconds >= 8 * 86400 - 5
     fresh = next(r for r in result.readings if r.value == 1.8)
     assert fresh.flags == [] and fresh.age_seconds is not None and fresh.age_seconds < 600
+    assert "8 days old" in old.flags[0].detail and "24 hours" in old.flags[0].detail
+
+
+@pytest.mark.asyncio
+async def test_a_groundwater_level_weeks_old_is_not_flagged_stale_but_one_years_old_is():
+    """protects=BRO's own offline limit in the stale flag; fails_when=every BRO level is flagged stale
+    (they all arrive weeks late) or a level from last year is not"""
+    weeks, years = 15 * 24 * 60, 400 * 24 * 60
+    result = await _latest([
+        _row("GEO_BRO GMW1", "bro_groundwater", "Groundwater level", "m", -1.2, weeks),
+        _row("GEO_BRO GMW2", "bro_groundwater", "Groundwater level", "m", -1.4, years, ds_id=2),
+    ])
+    flags = {r.value: [f.code for f in r.flags] for r in result.readings}
+    assert flags == {-1.2: [], -1.4: ["stale"]}
+    assert "365 days" in next(r for r in result.readings if r.value == -1.4).flags[0].detail
 
 
 @pytest.mark.asyncio
@@ -753,7 +846,7 @@ async def test_empty_because_the_only_source_is_offline_names_it():
     assert reason is not None and reason.code == "no_station_in_radius"
     assert [(s.source, s.status) for s in reason.sources] == [("bro_groundwater", "offline")]
     assert "BRO groundwater levels" in reason.message and "Groundwater level" in reason.message
-    assert "last 24 hours" in reason.message
+    assert "offline: no observations" in reason.message and "wider radius will not" in reason.message
     assert any("ObservedProperty/name eq 'Groundwater level'" in f and "'bro_groundwater'" in f
                for f in frost.filters)
 
@@ -828,7 +921,7 @@ async def test_freshness_of_other_sources_asks_one_day_window():
 
     now = datetime.datetime.now(datetime.UTC)
     frost = ReadingsFrost([], counts={"luchtmeetnet": (1, 1)},
-                          latest={"luchtmeetnet": (now - datetime.timedelta(hours=2)).isoformat()})
+                          latest={"luchtmeetnet": (now - datetime.timedelta(hours=4)).isoformat()})
     result = await tool_impls.get_data_freshness(frost)  # type: ignore[arg-type]
     assert next(e for e in result.sources if e.source == "luchtmeetnet").status == "stale"
     lm = [f for f in frost.obs_filters if "'luchtmeetnet'" in f]
@@ -999,10 +1092,11 @@ async def test_a_source_that_could_not_be_counted_is_not_claimed_to_measure_the_
     import httpx
 
     class CountFails(ReadingsFrost):
-        async def get_datastreams(self, top=1000, skip=0, expand=None, filter_=None, count=False, source=None):  # type: ignore[no-untyped-def]
+        async def get_datastreams(self, top=1000, skip=0, expand=None, filter_=None, count=False, source=None,  # type: ignore[no-untyped-def]
+                                  select=None):
             if count and source == "luchtmeetnet":
                 raise httpx.ReadTimeout("timeout")
-            return await super().get_datastreams(top, skip, expand, filter_, count, source)
+            return await super().get_datastreams(top, skip, expand, filter_, count, source, select)
 
     frost = CountFails([], counts={"bro_groundwater": (5, 5)}, latest={"bro_groundwater": None})
     result = await tool_impls.get_latest_readings(frost, 52.5168, 6.083, radius_km=50,  # type: ignore[arg-type]

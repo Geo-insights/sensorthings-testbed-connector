@@ -40,8 +40,11 @@ async def _structured(target: Target, tool: str) -> dict:  # type: ignore[type-a
 async def test_freshness_statuses(fakes: Target) -> None:
     by_source = {e["source"]: e for e in (await _structured(fakes, "get_data_freshness"))["sources"]}
     assert by_source["luchtmeetnet"]["status"] == "fresh"
-    assert by_source["sensor_community"]["status"] == "offline"  # a station, nothing in 24 h
+    sc = by_source["sensor_community"]
+    assert sc["status"] == "offline"  # its last observation is 3 days old
+    assert sc["latest_observation"] and sc["age_seconds"] >= 3 * 86_400 - 60  # the date, from its datastreams
     assert by_source["levellog"]["status"] == "no_data"  # no stations at all
+    assert by_source["samen_meten"]["fresh_within_seconds"] == 6 * 3600
     assert by_source["knmi_weather"]["source_attribution"].startswith("Data: KNMI")
 
 

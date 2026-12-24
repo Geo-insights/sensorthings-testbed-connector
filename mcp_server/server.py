@@ -487,9 +487,12 @@ async def get_latest_readings(
 async def get_data_freshness(ctx: Context | None = None) -> FreshnessResult:
     """Check how recent each source's newest observation is.
 
-    Per source: latest_observation, age_seconds and a status: "fresh" (under 1 hour old),
-    "stale" (under 24 hours), "offline" (nothing in the last 24 hours), "no_data" (no
-    stations) or "unreachable" (the query for that source failed or timed out). One
+    Per source: latest_observation (however old), age_seconds and a status judged by that
+    source's normal delay: "fresh" (younger than fresh_within_seconds, e.g. 1 hour for live
+    sensors, 6 hours for Samen Meten, 90 days for BRO groundwater, which owners deliver
+    months late), "stale" (later than normal), "offline" (older than offline_after_seconds,
+    24 hours for most sources), "no_data" (no stations) or "unreachable" (the query for
+    that source failed or timed out). delay_note says why a source is late by nature. One
     failing source is reported as unreachable; it does not fail the call.
 
     Use it when readings come back empty or old, or to check source health.

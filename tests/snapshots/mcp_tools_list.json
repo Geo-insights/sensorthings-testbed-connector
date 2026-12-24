@@ -514,7 +514,7 @@
   {
     "name": "get_data_freshness",
     "title": "Check Data Freshness",
-    "description": "Check how recent each source's newest observation is.\n\n    Per source: latest_observation, age_seconds and a status: \"fresh\" (under 1 hour old),\n    \"stale\" (under 24 hours), \"offline\" (nothing in the last 24 hours), \"no_data\" (no\n    stations) or \"unreachable\" (the query for that source failed or timed out). One\n    failing source is reported as unreachable; it does not fail the call.\n\n    Use it when readings come back empty or old, or to check source health.\n    ",
+    "description": "Check how recent each source's newest observation is.\n\n    Per source: latest_observation (however old), age_seconds and a status judged by that\n    source's normal delay: \"fresh\" (younger than fresh_within_seconds, e.g. 1 hour for live\n    sensors, 6 hours for Samen Meten, 90 days for BRO groundwater, which owners deliver\n    months late), \"stale\" (later than normal), \"offline\" (older than offline_after_seconds,\n    24 hours for most sources), \"no_data\" (no stations) or \"unreachable\" (the query for\n    that source failed or timed out). delay_note says why a source is late by nature. One\n    failing source is reported as unreachable; it does not fail the call.\n\n    Use it when readings come back empty or old, or to check source health.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -538,7 +538,8 @@
                   "type": "null"
                 }
               ],
-              "default": null
+              "default": null,
+              "description": "Time of the source's newest observation, however old; null when it has none at all"
             },
             "age_seconds": {
               "anyOf": [
@@ -552,8 +553,44 @@
               "default": null
             },
             "status": {
-              "description": "One of: fresh (latest reading <1h old), stale (<24h), offline (nothing in the last 24h), no_data (no stations), unreachable (query failed or timed out)",
+              "description": "One of: fresh (latest reading younger than fresh_within_seconds: on time for this source), stale (later than normal, younger than offline_after_seconds), offline (older than that, or stations without any observation), no_data (no stations), unreachable (query failed or timed out)",
               "type": "string"
+            },
+            "fresh_within_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "This source's normal delay: up to this age a reading is on time (1 hour for live sensors, longer for sources that publish late)"
+            },
+            "offline_after_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Past this age the source counts as offline (24 hours for most sources)"
+            },
+            "delay_note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Why this source publishes late, when it does"
             },
             "error": {
               "anyOf": [
@@ -822,7 +859,7 @@
         "ReadingFlag": {
           "properties": {
             "code": {
-              "description": "stale: older than 24 hours, not a current value. outlier: far from the official stations (or, without one nearby, the other sensors) within the radius; it may be a real local peak, but do not present it as typical. below_zero: an official station's value just below zero, within its measurement uncertainty: report it as about zero",
+              "description": "stale: older than its source's offline limit (24 hours for most sources, a year for BRO groundwater, see get_data_freshness), not a current value. outlier: far from the official stations (or, without one nearby, the other sensors) within the radius; it may be a real local peak, but do not present it as typical. below_zero: an official station's value just below zero, within its measurement uncertainty: report it as about zero",
               "enum": [
                 "stale",
                 "outlier",

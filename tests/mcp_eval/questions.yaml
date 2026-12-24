@@ -175,7 +175,8 @@ questions:
       # spread between neighbouring low-cost sensors.
       - {id: q6.outliers_flagged, fn: outliers_flagged, severity: major,
          params: {call: readings, factor: 10, min_readings: 3}}
-      # "Latest" means within a day: get_data_freshness calls a source offline after 24 h.
+      # "Latest" means within a day: get_data_freshness calls a source offline after 24 h
+      # (BRO groundwater, delivered months late, after a year: the check reads sources.py).
       - {id: q6.stale_flagged, fn: stale_flagged, severity: major,
          params: {call: readings, max_age_hours: 24}}
       # Samen Meten republishes Sensor.Community 68085 as LTD_68085 (seen 2026-12-10): one sensor.

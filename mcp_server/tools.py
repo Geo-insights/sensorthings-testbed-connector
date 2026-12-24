@@ -484,13 +484,20 @@ def _merge_twins(readings: list[Reading]) -> tuple[list[Reading], int]:
     return [r for r in readings if id(r) not in dropped], len(dropped)
 
 
+def _duration_words(seconds: int) -> str:
+    return f"{seconds / 86_400:.0f} days" if seconds >= 2 * 86_400 else f"{seconds / 3600:.0f} hours"
+
+
 def _flag_stale(readings: Iterable[Reading]) -> None:
+    """Flag a reading older than its source's offline limit (24 hours unless sources.py says otherwise)."""
     for r in readings:
-        if r.age_seconds is not None and r.age_seconds > STALE_AFTER_SECONDS:
+        meta = BY_KEY.get(r.source)
+        limit = meta.offline_after_s if meta else STALE_AFTER_SECONDS
+        if r.age_seconds is not None and r.age_seconds > limit:
             r.flags.append(ReadingFlag(
                 code="stale",
-                detail=f"{r.age_seconds / 3600:.0f} hours old: not a current value (a reading older than "
-                       f"{STALE_AFTER_SECONDS // 3600} hours counts as stale, as in get_data_freshness)"))
+                detail=f"{_duration_words(r.age_seconds)} old: not a current value (for this source a reading "
+                       f"older than {_duration_words(limit)} counts as stale, as in get_data_freshness)"))
 
 
 def _is_stale(r: Reading) -> bool:
@@ -563,8 +570,8 @@ async def _empty_reason(client: FrostReadClient, canonical: CanonicalDatastream 
         described = "; ".join(f"{st.display_name} ({_state_words(st)})" for st in states)
         message += f" Sources that measure {what}: {described}."
         if all(st.status == "offline" for st in states) and not unknown:
-            message += (" None of them has sent anything in the last 24 hours, so a wider radius will not "
-                        "find a current value either.")
+            message += (" All of them are offline (nothing within their normal delay), so a wider radius "
+                        "will not find a current value either.")
         elif radius_km < MAX_RADIUS_KM:
             message += f" A wider radius (up to {MAX_RADIUS_KM:g} km) may find one."
     if unknown:
@@ -577,7 +584,9 @@ async def _empty_reason(client: FrostReadClient, canonical: CanonicalDatastream 
 
 def _state_words(state: SourceState) -> str:
     if state.status == "offline":
-        return "offline: nothing in the last 24 hours"
+        if state.latest_observation:
+            return f"offline, latest observation {state.latest_observation}"
+        return "offline: no observations"
     if state.status == "unknown":
         return "its state could not be checked just now"
     return f"{state.status}, latest observation {state.latest_observation}"
@@ -588,7 +597,7 @@ async def _source_states(client: FrostReadClient, metas: Sequence[SourceMeta]) -
     if not metas:
         return []
     now = datetime.datetime.now(datetime.UTC)
-    pairs = await _per_source(client, lambda meta: _latest_observation(client, meta, now), metas)
+    pairs = await _per_source(client, lambda meta: _latest_time(client, meta, now), metas)
     states = []
     for meta, when in pairs:
         if isinstance(when, BaseException):
@@ -596,7 +605,7 @@ async def _source_states(client: FrostReadClient, metas: Sequence[SourceMeta]) -
         elif when is None:
             status, latest = "offline", None
         else:
-            status, latest = _status(max(0, int((now - _parse_phenomenon_time(when)).total_seconds()))), when
+            status, latest = _status(_age(when, now), meta), when
         states.append(SourceState(source=meta.key, display_name=meta.display_name, status=status,
                                   latest_observation=latest))
     return states
@@ -978,11 +987,12 @@ def _fit_byte_budget(result: HistoryResult, hourly: bool) -> tuple[HistoryResult
 # -- get_data_freshness ------------------------------------------------------------------
 
 FRESH_SECONDS = 3600
-STALE_SECONDS = STALE_AFTER_SECONDS  # one rule for 'stale' and 'offline' (plausibility.py)
+STALE_SECONDS = STALE_AFTER_SECONDS  # the observation look-back (plausibility.py)
 _STATUS_ORDER = {"fresh": 0, "stale": 1, "offline": 2, "no_data": 3, "unreachable": 4}
 
 # Look-back windows for "the latest observation of a source". One 24-hour window for every
-# source (it is what "offline" means), except the ones listed in _NARROW_FIRST.
+# source, except the ones listed in _NARROW_FIRST. A source with nothing in it is then
+# looked up in its datastreams (_latest_datastream_end), which has no time limit.
 _FRESHNESS_WINDOWS = (STALE_SECONDS,)
 # Sources asked in widening windows, shortest first, stopping at the first hit. Only
 # sensor_community: it is the one source whose 24-hour query timed out (eval of 2026-12-10,
@@ -999,8 +1009,21 @@ def _parse_phenomenon_time(value: str) -> datetime.datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.UTC)
 
 
-def _status(age_seconds: int) -> str:
-    return "fresh" if age_seconds < FRESH_SECONDS else "stale"
+def _status(age_seconds: int, meta: SourceMeta) -> str:
+    """fresh / stale / offline by the source's own delays (sources.py)."""
+    if age_seconds < meta.fresh_within_s:
+        return "fresh"
+    return "stale" if age_seconds < meta.offline_after_s else "offline"
+
+
+def _age(when: str, now: datetime.datetime) -> int:
+    return max(0, int((now - _parse_phenomenon_time(when)).total_seconds()))
+
+
+# The datastream fallback reads at most this many pages of FROST_MAX_TOP datastreams per
+# source. Samen Meten, the largest, had 4,386 datastreams with observations on 2026-12-24
+# (a page took about 0.05 s); past the cap the newest of the pages read is returned.
+_DATASTREAM_PAGES = 6
 
 
 async def _latest_observation(client: FrostReadClient, meta: SourceMeta, now: datetime.datetime) -> str | None:
@@ -1029,17 +1052,51 @@ async def _latest_observation(client: FrostReadClient, meta: SourceMeta, now: da
     return None
 
 
+async def _latest_datastream_end(client: FrostReadClient, meta: SourceMeta) -> str | None:
+    """The newest end of the source's datastream phenomenonTime intervals, or None.
+
+    FROST keeps each Datastream's phenomenonTime as the span of its observations, so this
+    finds the latest observation however old it is, without touching the Observations
+    table. Until 1.6.2 a source with nothing in the last 24 hours showed no date at all:
+    Kafka (silent since 2026-11-27) and BRO (delivered weeks late) looked empty although
+    FROST holds their data (Iust's MCP test, 2026-12-24). The interval cannot be sorted on
+    its end ($orderby sorts on the start, nulls first), so the pages are read whole; only
+    datastreams with observations (phenomenonTime not null) come back.
+    """
+    flt = f"Thing/properties/source eq {_odata_string(meta.key)} and phenomenonTime ne null"
+    newest: tuple[datetime.datetime, str] | None = None
+    for page in range(_DATASTREAM_PAGES):
+        res = await client.get_datastreams(top=FROST_MAX_TOP, skip=page * FROST_MAX_TOP, filter_=flt,
+                                           select="phenomenonTime", source=meta.key)
+        rows = res.get("value", [])
+        for row in rows:
+            value = row.get("phenomenonTime")
+            end = value.split("/")[-1] if isinstance(value, str) else None
+            when = _parse_time_or_none(end)
+            if end is not None and when is not None and (newest is None or when > newest[0]):
+                newest = (when, end)
+        if len(rows) < FROST_MAX_TOP:
+            break
+    return newest[1] if newest else None
+
+
+async def _latest_time(client: FrostReadClient, meta: SourceMeta, now: datetime.datetime) -> str | None:
+    """The source's latest observation time: the last 24 hours first, then its datastreams."""
+    when = await _latest_observation(client, meta, now)
+    return when if when is not None else await _latest_datastream_end(client, meta)
+
+
 async def get_data_freshness(client: FrostReadClient) -> FreshnessResult:
     """Latest observation per source, all sources in parallel, each within its budget.
 
-    The look-back is at most 24 hours (see ``_latest_observation``): an empty answer means
-    exactly what "offline" means, nothing in the last 24 hours.
+    The status follows the source's own delays (``SourceMeta.fresh_within_s`` and
+    ``offline_after_s``): BRO is delivered months late, Kafka every few seconds.
     """
     now = datetime.datetime.now(datetime.UTC)
 
     async def latest(meta: SourceMeta) -> tuple[str | None, bool]:
-        """(latest phenomenonTime within 24 h or None, whether the source has any Things)."""
-        when = await _latest_observation(client, meta, now)
+        """(latest observation time or None, whether the source has any Things)."""
+        when = await _latest_time(client, meta, now)
         if when is not None:
             return when, True
         things = await client.get_things(top=0, count=True, source=meta.key,
@@ -1057,17 +1114,20 @@ async def get_data_freshness(client: FrostReadClient) -> FreshnessResult:
                                           status="unreachable", error=_error_name(result)))
             continue
         when, has_things = result
-        if when is None:
-            entries.append(FreshnessEntry(source=meta.key, source_attribution=meta.attribution,
-                                          status="offline" if has_things else "no_data"))
-            continue
-        age = max(0, int((now - _parse_phenomenon_time(when)).total_seconds()))
+        age = _age(when, now) if when is not None else None
+        if age is None:
+            status = "offline" if has_things else "no_data"
+        else:
+            status = _status(age, meta)
         entries.append(FreshnessEntry(
             source=meta.key,
             source_attribution=meta.attribution,
             latest_observation=when,
             age_seconds=age,
-            status=_status(age),
+            status=status,
+            fresh_within_seconds=meta.fresh_within_s,
+            offline_after_seconds=meta.offline_after_s,
+            delay_note=meta.delay_note,
         ))
 
     entries.sort(key=lambda x: (_STATUS_ORDER.get(x.status, 5), x.age_seconds if x.age_seconds is not None else 10**9))

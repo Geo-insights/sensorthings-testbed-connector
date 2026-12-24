@@ -240,8 +240,9 @@ def outlier_detail(parameter: str, value: object, reference: list[float], agains
 
 # -- Staleness ----------------------------------------------------------------------
 
-# get_data_freshness calls a source offline after 24 hours without an observation; a
-# "latest" reading older than that is not a current value.
+# get_data_freshness calls most sources offline after 24 hours without an observation; a
+# "latest" reading older than that is not a current value. Sources that publish late by
+# nature (BRO) have their own limit in sources.py (SourceMeta.offline_after_s).
 STALE_AFTER_SECONDS = 86_400
 
 
