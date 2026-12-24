@@ -184,7 +184,8 @@ _UNITS = {"cooling_effect_deg_c": ("°C", "Cooling effect"), "infiltration_rate_
 
 def _policy(code: str, name: str, rtype: str, text: str, doc: str, date: str, slugs: list[str],
             amount: float | None = None, unit: str | None = None, applies_to: str | None = None,
-            activity: str | None = None, valid_until: str | None = None) -> list[dict[str, Any]]:
+            activity: str | None = None, valid_until: str | None = None,
+            probably_ended_from: str | None = None, validity_source: str | None = None) -> list[dict[str, Any]]:
     """One rule as PostgREST returns it: one row per linked measure."""
     return [{
         "gemeente_code": code, "gemeente_name": name, "requirement_type": rtype, "requirement_text": text,
@@ -193,7 +194,8 @@ def _policy(code: str, name: str, rtype: str, text: str, doc: str, date: str, sl
         "subsidy_amount": amount, "subsidy_unit": unit, "quantitative_value": None, "quantitative_unit": None,
         "issuer_level": {"gmb": "gemeente", "prb": "provincie"}[doc.split("-")[0]],
         "applies_to": applies_to, "activity": activity,
-        "valid_until": valid_until, "extracted_at": "2026-11-20T10:00:00+00:00", "slug": slug,
+        "valid_until": valid_until, "probably_ended_from": probably_ended_from,
+        "validity_source": validity_source, "extracted_at": "2026-11-20T10:00:00+00:00", "slug": slug,
     } for slug in slugs]
 
 
@@ -213,6 +215,22 @@ POLICY_ROWS: list[dict[str, Any]] = [
     *_policy("GM0599", "Rotterdam", "incentive", "Het subsidieplafond voor 2021 en 2022 bedraagt € 500.000",
              "gmb-2021-479044", "2021-12-29", ["blue-roof"], applies_to="whole_scheme",
              activity="Subsidieplafond", valid_until="2022-12-31"),
+    # A sewerage plan for 2019-2023 with no proven end (the scope review found no stop day in CVDR):
+    # probably expired since 2024-01-01, on the evidence of its title, and still validity unknown.
+    *_policy("GM0599", "Rotterdam", "mandate", "Hemelwater van nieuwe daken wordt op eigen terrein geborgen",
+             "gmb-2019-310001", "2019-05-02", ["underground-water-storage", "infiltration-crate-tank"],
+             applies_to="measures", activity="Hemelwaterberging op eigen terrein",
+             probably_ended_from="2024-01-01",
+             validity_source="periode in de titel: Gemeentelijk Rioleringsplan Rotterdam 2019-2023"),
+    # A regulation that went on without one sentence: that rule has its own end, the other holds.
+    *_policy("GM0599", "Rotterdam", "incentive", "Subsidie voor het afkoppelen van een regenpijp: € 50 per stuk",
+             "gmb-2022-310002", "2022-03-01", ["infiltration-crate-tank"], 50.0, "EUR/stuk",
+             applies_to="measures", activity="Afkoppelen met een infiltratievoorziening op eigen terrein",
+             valid_until="2023-06-30",
+             validity_source="tekst niet meer in CVDR700002_2, in werking 2023-07-01 (CVDR)"),
+    *_policy("GM0599", "Rotterdam", "incentive", "Subsidie voor een wadi op eigen terrein: € 15 per m2",
+             "gmb-2022-310002", "2022-03-01", ["wadi-infiltration-swale"], 15.0, "EUR/m2",
+             applies_to="measures", activity="De aanleg van een wadi op eigen terrein"),
     # Utrecht after the scope review (measure_miner reports/policy_scope): a condition of the whole
     # city scheme, still linked to the seven measures it pays for; a rule for something that is no
     # measure, which keeps its old links in the table; the province's roof rule, now on the roof
@@ -386,18 +404,29 @@ SITE_LAYERS = [
 
 
 def _postgrest_or(tree: str, row: Mapping[str, Any]) -> bool:
-    """PostgREST's or=(col.op.value,...) for the eq and like clauses the server sends (* is the
-    like wildcard). A row without the column, or with it empty, never matches an eq clause, as a
-    null does not in PostgREST."""
+    """PostgREST's or=(col.op.value,...) for the clauses the server sends: eq, like (* is the
+    wildcard), is.null and not.like with a "quoted" value. A null (or missing) column matches
+    only is.null, as in PostgREST: eq, like and not.like are all unknown on a null."""
     for clause in tree.strip("()").split(","):
         column, op, pattern = clause.split(".", 2)
-        if op == "eq":
-            if row.get(column) is not None and str(row.get(column)) == pattern:
+        value = row.get(column)
+        if op == "is" and pattern == "null":
+            if value is None:
                 return True
             continue
-        if op != "like":
+        negate = op == "not"
+        if negate:
+            op, pattern = pattern.split(".", 1)
+        pattern = pattern.strip('"')
+        if value is None:
+            continue
+        if op == "eq":
+            hit = str(value) == pattern
+        elif op == "like":
+            hit = re.fullmatch(".*".join(map(re.escape, pattern.split("*"))), str(value), re.S) is not None
+        else:
             raise AssertionError(f"the eval fake does not know the operator in {clause!r}")
-        if re.fullmatch(".*".join(map(re.escape, pattern.split("*"))), str(row.get(column) or ""), re.S):
+        if hit != negate:
             return True
     return False
 
@@ -537,8 +566,9 @@ def supabase_handler(data: EvalData) -> Callable[[httpx.Request], httpx.Response
                 rows = [r for r in rows if needle in r["gemeente_name"].casefold()]
             if (slug_filter := _eq(params, "bgi_measures.slug")) is not None:
                 rows = [r for r in rows if r["slug"] == slug_filter]
-            # The issuer filter the server sends, applied as PostgREST would, so a filter that
-            # matches nothing shows up instead of being hidden by the server's own post-filter.
+            # The issuer filter (and the expired read's rule-only filter) the server sends, applied
+            # as PostgREST would, so a filter that matches nothing shows up instead of being hidden
+            # by the server's own post-filter.
             if (tree := params.get("or")) is not None:
                 rows = [r for r in rows if _postgrest_or(tree, r)]
             names = {m["slug"]: m["name"] for m in data.measures}

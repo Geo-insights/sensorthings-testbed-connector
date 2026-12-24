@@ -414,14 +414,38 @@ def _applies_to(row: Mapping[str, Any]) -> AppliesTo | None:
     return cast("AppliesTo", stored) if isinstance(stored, str) and stored in APPLIES_TO else None
 
 
-def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
-    if not valid_until:
-        return "unknown"
+def _date(value: object) -> datetime.date | None:
+    """A date column (2026-12-31, or a timestamp that starts with one); None when empty or unreadable."""
+    if not value:
+        return None
     try:
-        end = datetime.date.fromisoformat(str(valid_until)[:10])
+        return datetime.date.fromisoformat(str(value)[:10])
     except ValueError:
+        return None
+
+
+def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
+    end = _date(valid_until)
+    if end is None:
         return "unknown"
     return "valid" if end >= today else "expired"
+
+
+def _text(value: object) -> str | None:
+    """A text column on one line; None when empty."""
+    return (" ".join(str(value).split()) or None) if value else None
+
+
+def _probably_expired_warning(probably_ended_from: object, source: object, today: datetime.date) -> str | None:
+    """Why a rule without an end date is probably expired: its own evidence (the period in the title
+    of its regulation has passed), set by the policy scope review (measure_miner reports/policy_scope)
+    only where no end date could be proven. None until that day comes."""
+    start = _date(probably_ended_from)
+    if start is None or start > today:
+        return None
+    evidence = _text(source) or "no evidence recorded"
+    return (f"Probably expired since {start.isoformat()} ({evidence}). No end date is on record, so validity "
+            "stays unknown; check the source before presenting it as open.")
 
 
 # The publication number in an official URL (gmb-2024-170067): one document, whatever the title or
@@ -439,37 +463,54 @@ def _document_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
     return row.get("document_title"), row.get("document_date"), url
 
 
-# Columns of the expired-rules read: only what the warning names.
+# Columns of the expired-rules read: only what the warning names, and where the end comes from.
 _EXPIRED_SELECT = "requirement_text,document_title,document_date,source_url,valid_until"
 _WARNING_QUOTE_CHARS = 120
 
+# validity_source of an end that holds for one rule only: a later version of the regulation no
+# longer has the rule's text, while the regulation itself goes on (measure_miner
+# computation/policy_validity.py, rule_end; its test pins this wording). Such an end says nothing
+# about the document's other rules, so it never makes them possibly expired.
+RULE_ONLY_END = "tekst niet meer in "
+
+
+def _ends_the_document(row: Mapping[str, Any]) -> bool:
+    """Whether an expired rule says something about its document's other rules."""
+    return not str(row.get("validity_source") or "").startswith(RULE_ONLY_END)
+
 
 async def _expired_by_document(
-    client: SupabaseReadClient, gemeente_code: str, today: datetime.date,
+    client: SupabaseReadClient, gemeente_code: str, today: datetime.date, *, with_source: bool,
 ) -> dict[tuple[Any, ...], list[Mapping[str, Any]]] | None:
     """Every expired rule of the municipality, per document, whatever measure or issuer it has.
 
     A read of its own: the main read may be narrowed to one measure (!inner), one issuer or the
     row cap, and the expired rule of a document (a 2021/2022 subsidy ceiling) is often linked to
     no measure or another one. None when the read fails (e.g. before mcp_04 adds valid_until):
-    the answer then says its rules were not checked.
+    the answer then says its rules were not checked. with_source: the table has validity_source
+    (the main read, select *, shows it); before the scope review adds it there are no rule-only ends.
     """
+    params = {
+        "select": _EXPIRED_SELECT + (",validity_source" if with_source else ""),
+        "gemeente_code": f"eq.{gemeente_code}",
+        "valid_until": f"lt.{today.isoformat()}",
+        "order": "valid_until.desc",
+        "limit": str(_POLICY_ROW_CAP),
+    }
+    if with_source:
+        # Rule-only ends are left out by the database too, so they do not use up the row cap.
+        params["or"] = f'(validity_source.is.null,validity_source.not.like."{RULE_ONLY_END}*")'
     try:
-        rows = await client.get("measure_policy_context", params={
-            "select": _EXPIRED_SELECT,
-            "gemeente_code": f"eq.{gemeente_code}",
-            "valid_until": f"lt.{today.isoformat()}",
-            "order": "valid_until.desc",
-            "limit": str(_POLICY_ROW_CAP),
-        })
+        rows = await client.get("measure_policy_context", params=params)
     except (httpx.HTTPError, SupabaseCircuitOpen) as exc:
         logger.warning("get_policy_requirements: expired-rules read failed for %s: %s",
                        gemeente_code, type(exc).__name__)
         return None
     by_document: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
     for r in rows or []:
-        # The filter is re-checked here: a rule counts only if it has really expired.
-        if _validity(r.get("valid_until"), today) == "expired":
+        # The filter is re-checked here: a rule counts only if it has really expired, and only
+        # when its end is not one of that rule alone.
+        if _validity(r.get("valid_until"), today) == "expired" and _ends_the_document(r):
             by_document.setdefault(_document_key(r), []).append(r)
     return by_document
 
@@ -488,8 +529,8 @@ def _possibly_expired_warning(expired: list[Mapping[str, Any]]) -> str:
 
 VALIDITY_NOT_CHECKED = (
     "Validity not checked: the expired rules of this municipality could not be read just now, so a rule "
-    "with validity unknown may belong to a document whose other rules have expired (it would carry "
-    "validity_warning). Do not present any of them as open; check the source.")
+    "with validity unknown and no validity_warning may belong to a document whose other rules have "
+    "expired (it would carry validity_warning). Do not present any of them as open; check the source.")
 
 
 async def get_policy_requirements(
@@ -596,6 +637,9 @@ async def get_policy_requirements(
                 grouped[key].measure_names.append(measure)
             continue
         valid_until = r.get("valid_until")
+        validity = _validity(valid_until, today)
+        # Only a rule without a proven end can be probably expired (the scope review never sets both).
+        probably_ended_from = _date(r.get("probably_ended_from")) if validity == "unknown" else None
         grouped[key] = PolicyRequirement(
             requirement_type=r["requirement_type"],
             requirement_text=r["requirement_text"],
@@ -612,15 +656,21 @@ async def get_policy_requirements(
             quantitative_value=r.get("quantitative_value"),
             quantitative_unit=r.get("quantitative_unit"),
             valid_until=valid_until,
-            validity=_validity(valid_until, today),
+            validity=validity,
+            probably_ended_from=probably_ended_from.isoformat() if probably_ended_from else None,
+            validity_source=_text(r.get("validity_source")),
+            validity_warning=(_probably_expired_warning(probably_ended_from, r.get("validity_source"), today)
+                              if probably_ended_from else None),
             issuer_level=row_issuer_level(r),
         )
     # A rule without an end date in a document whose other rule has expired is possibly expired.
     # Decided on every rule of the document (a read of its own), before the issuer filter and limit.
-    unknown = [q for q in grouped.values() if q.validity == "unknown"]
+    # A rule that is probably expired on its own evidence (above) keeps that warning.
+    unknown = [q for q in grouped.values() if q.validity == "unknown" and q.validity_warning is None]
     checked = True
     if unknown:
-        expired = await _expired_by_document(client, gemeente_code, today)
+        expired = await _expired_by_document(client, gemeente_code, today,
+                                             with_source=any("validity_source" in r for r in rows))
         checked = expired is not None
         for q in unknown:
             document = _document_key({"document_title": q.document_title, "document_date": q.document_date,
@@ -636,7 +686,7 @@ async def get_policy_requirements(
         issuer_counts[q.issuer_level] = issuer_counts.get(q.issuer_level, 0) + 1
     truncated = rows_cut or len(requirements) > limit
     requirements = requirements[:limit]
-    not_checked = not checked and any(q.validity == "unknown" for q in requirements)
+    not_checked = not checked and any(q.validity == "unknown" and q.validity_warning is None for q in requirements)
 
     return PolicyResult(
         gemeente_code=gemeente_code,

@@ -133,6 +133,18 @@ questions:
       # asked about, so the warning must come from all of the document's rules.
       - {id: q3.roof_possibly_expired, fn: possibly_expired_warned, severity: major, modes: [offline],
          params: {call: roof, text_pattern: "groenoppervlak op daken"}}
+      # A plan for a period that has passed (title "... 2019-2023") without a proven end is
+      # probably expired, with that evidence, and never valid (Iust, 2026-12-24).
+      - {id: q3.period_passed_warned, fn: probably_expired_warned, severity: major, params: {call: all}}
+      # One sentence dropped from a later version ends that rule only: the rest of the regulation
+      # is not possibly expired because of it.
+      - {id: q3.rule_end_stays_with_its_rule, fn: rule_end_stays_with_its_rule, severity: major,
+         params: {call: all}}
+      # Offline only: the fakes seed a 2019-2023 plan and a regulation that dropped one sentence.
+      - {id: q3.period_passed_seeded, fn: probably_expired_warned, severity: major, modes: [offline],
+         params: {call: all, at_least: 1}}
+      - {id: q3.rule_end_seeded, fn: rule_end_stays_with_its_rule, severity: major, modes: [offline],
+         params: {call: all, at_least: 1}}
 
   - id: q4
     question: "Welke subsidies en regels gelden in Utrecht, en welke daarvan komen van de provincie?"

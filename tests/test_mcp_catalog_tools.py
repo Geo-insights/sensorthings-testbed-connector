@@ -505,6 +505,124 @@ async def test_without_a_publication_number_title_date_and_url_decide():
     assert rules["Andere"].validity_warning is None
 
 
+_WATERPLAN = "periode in de titel: Stedelijk Waterplan 2019-2023"
+
+
+def _failing_expired_read(main_rows: list[dict]) -> AsyncMock:
+    """A fake whose expired-rules read fails (as before mcp_04), so only a rule's own evidence counts."""
+    import httpx
+
+    async def get(table, *, schema="bgi_catalog", params=None):
+        if _expired_query(params or {}):
+            request = httpx.Request("GET", "https://example.test")
+            raise httpx.HTTPStatusError("400", request=request, response=httpx.Response(400, request=request))
+        return main_rows
+
+    client = AsyncMock()
+    client.get.side_effect = get
+    return client
+
+
+@pytest.mark.asyncio
+async def test_a_rule_whose_title_period_has_passed_is_probably_expired():
+    """Iust 2026-12-24: a plan for 2019-2023 still looked open. Without a proven end the scope review
+    stores the first day after the period (probably_ended_from) and where it comes from."""
+    rows = [_policy_row("Afkoppelen bij herinrichting", "Wadi", valid_until=None,
+                        probably_ended_from="2024-01-01", validity_source=_WATERPLAN)]
+    result = await catalog_tools.get_policy_requirements(_failing_expired_read(rows), "GM0758")
+    (rule,) = result.requirements
+    assert rule.validity == "unknown"  # a guess is never an end date
+    assert rule.valid_until is None
+    assert rule.probably_ended_from == "2024-01-01" and rule.validity_source == _WATERPLAN
+    assert rule.validity_warning is not None
+    assert rule.validity_warning.startswith("Probably expired since 2024-01-01")
+    assert "Stedelijk Waterplan 2019-2023" in rule.validity_warning
+    # Its own evidence needs no sibling check, so a failing one leaves nothing unchecked.
+    assert result.validity_note is None
+
+
+@pytest.mark.asyncio
+async def test_a_period_that_has_not_passed_gives_no_warning_yet():
+    rows = [_policy_row("Afkoppelen bij herinrichting", "Wadi", probably_ended_from="2999-01-01",
+                        validity_source="periode in de titel: Programma 2022-2998")]
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, []), "GM0758")
+    (rule,) = result.requirements
+    assert rule.validity == "unknown" and rule.validity_warning is None
+    assert rule.probably_ended_from == "2999-01-01"  # shown, so the period can be named
+
+
+@pytest.mark.asyncio
+async def test_a_proven_end_wins_over_a_probable_one_and_names_its_source():
+    rows = [_policy_row("Loopt nog", "Green roof", valid_until="2999-12-31", probably_ended_from="2024-01-01",
+                        validity_source="CVDR1_2: vervalt per 3000-01-01 (CVDR)"),
+            _policy_row("Afgelopen", "Green roof", valid_until="2022-12-31", probably_ended_from="2020-01-01",
+                        validity_source="CVDR1_2: vervalt per 2023-01-01 (CVDR)",
+                        source_url="https://example.test/gmb-2021-7")]
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, rows[1:]), "GM0599")
+    rules = {r.requirement_text: r for r in result.requirements}
+    assert rules["Loopt nog"].validity == "valid" and rules["Loopt nog"].probably_ended_from is None
+    assert rules["Afgelopen"].validity == "expired" and rules["Afgelopen"].probably_ended_from is None
+    assert all(r.validity_warning is None for r in result.requirements)
+    assert rules["Loopt nog"].validity_source == "CVDR1_2: vervalt per 3000-01-01 (CVDR)"
+
+
+@pytest.mark.asyncio
+async def test_a_rule_s_own_end_does_not_make_the_rest_of_its_document_possibly_expired():
+    """A later version dropped one sentence and the regulation went on: its other rules hold."""
+    dropped = _policy_row("Oude zin", None, valid_until="2022-11-11",
+                          validity_source=f"{catalog_tools.RULE_ONLY_END}CVDR683388_2, in werking 2022-11-12 (CVDR)")
+    roof = _policy_row("Subsidie groen dak", "Green roof", validity_source=None)
+    client = _policy_client([dropped, roof], [dropped])
+    result = await catalog_tools.get_policy_requirements(client, "GM0599")
+    rules = {r.requirement_text: r for r in result.requirements}
+    assert rules["Oude zin"].validity == "expired"
+    assert rules["Subsidie groen dak"].validity_warning is None
+    expired_params = next(c.kwargs["params"] for c in client.get.call_args_list
+                          if _expired_query(c.kwargs["params"]))
+    assert expired_params["select"].endswith(",validity_source")
+    assert expired_params["or"] == '(validity_source.is.null,validity_source.not.like."tekst niet meer in *")'
+
+
+@pytest.mark.asyncio
+async def test_an_end_of_the_whole_regulation_still_warns_the_rest_of_its_document():
+    ended = _policy_row(_CEILING, None, valid_until="2022-12-31",
+                        validity_source="CVDR1_2: vervalt per 2023-01-01 (CVDR)")
+    roof = _policy_row("Subsidie groen dak", "Green roof", validity_source=None)
+    result = await catalog_tools.get_policy_requirements(_policy_client([ended, roof], [ended]), "GM0599")
+    rules = {r.requirement_text: r for r in result.requirements}
+    assert "possibly expired" in (rules["Subsidie groen dak"].validity_warning or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_before_the_scope_review_the_expired_read_does_not_ask_for_validity_source():
+    """The column comes with the scope review; asking for it before would turn the read into a 400."""
+    rows = [_policy_row(_CEILING, None, valid_until="2022-12-31"), _policy_row("Subsidie groen dak", "Green roof")]
+    client = _policy_client(rows, rows[:1])
+    result = await catalog_tools.get_policy_requirements(client, "GM0599")
+    expired_params = next(c.kwargs["params"] for c in client.get.call_args_list
+                          if _expired_query(c.kwargs["params"]))
+    assert "validity_source" not in expired_params["select"] and "or" not in expired_params
+    rules = {r.requirement_text: r for r in result.requirements}
+    assert rules["Subsidie groen dak"].validity_warning is not None  # #94's warning as it was
+
+
+@pytest.mark.asyncio
+async def test_a_rule_s_own_probable_end_wins_over_a_sibling_s_end():
+    ceiling = _policy_row(_CEILING, None, valid_until="2022-12-31", validity_source="CVDR1_2: vervalt per 2023-01-01 (CVDR)")
+    roof = _policy_row("Subsidie groen dak", "Green roof", probably_ended_from="2024-01-01", validity_source=_WATERPLAN)
+    result = await catalog_tools.get_policy_requirements(_policy_client([ceiling, roof], [ceiling]), "GM0599")
+    rules = {r.requirement_text: r for r in result.requirements}
+    assert (rules["Subsidie groen dak"].validity_warning or "").startswith("Probably expired since 2024-01-01")
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_probable_end_is_ignored():
+    rows = [_policy_row("Subsidie groen dak", "Green roof", probably_ended_from="ooit", validity_source="x")]
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, []), "GM0599")
+    (rule,) = result.requirements
+    assert rule.probably_ended_from is None and rule.validity_warning is None
+
+
 @pytest.mark.asyncio
 async def test_policy_query_asks_for_every_column():
     """"*" so valid_until shows up once the migration adds it, without breaking before."""
