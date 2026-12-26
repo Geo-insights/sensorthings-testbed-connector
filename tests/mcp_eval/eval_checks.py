@@ -727,7 +727,11 @@ def stale_flagged(calls: Calls, call: str, max_age_hours: float) -> CheckResult:
 
     An age alone is not enough: every reading carries age_seconds, so a client would have to
     notice an old one by itself, which is what the eval of 2026-12-10 showed it does not.
+    A source that publishes late by nature has its own, longer limit (BRO groundwater: a year,
+    mcp_server/sources.py); max_age_hours is the limit of all other sources.
     """
+    from mcp_server.sources import BY_KEY
+
     outcome = (calls.get(call) or [None])[0]
     if outcome is None or not outcome.ok:
         raise ValueError(f"call {call!r} failed")
@@ -739,7 +743,9 @@ def stale_flagged(calls: Calls, call: str, max_age_hours: float) -> CheckResult:
             continue
         when = dt.datetime.fromisoformat(str(ts).split("/")[0].replace("Z", "+00:00"))
         age_h = (now - when).total_seconds() / 3600
-        if age_h > max_age_hours and not _stale_flagged(r):
+        meta = BY_KEY.get(str(r.get("source")))
+        limit_h = max(max_age_hours, meta.offline_after_s / 3600) if meta else max_age_hours
+        if age_h > limit_h and not _stale_flagged(r):
             bad.append(f"{r.get('station_name')} {r.get('parameter')} {age_h:.0f} h old")
     return _fail(f"stale readings without a flag: {bad}") if bad else _ok()
 

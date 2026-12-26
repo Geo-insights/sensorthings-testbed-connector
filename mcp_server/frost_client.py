@@ -141,8 +141,11 @@ class FrostReadClient:
         filter_: str | None = None,
         count: bool = False,
         source: str | None = None,
+        select: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, str] = {"$top": str(top), "$skip": str(skip)}
+        if select:
+            params["$select"] = select
         if expand:
             params["$expand"] = expand
         if filter_:
