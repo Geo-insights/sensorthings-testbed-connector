@@ -704,7 +704,9 @@ async def get_policy_requirements(
     for q in requirements:
         issuer_counts[q.issuer_level] = issuer_counts.get(q.issuer_level, 0) + 1
     truncated = rows_cut or len(requirements) > limit
-    expired_left_out = sum(q.validity == "expired" for q in requirements[limit:])
+    # Not counted when the read was cut: rules never read (current ones too) would be missing,
+    # and "every rule not shown has expired" could be false.
+    expired_left_out = None if rows_cut else sum(q.validity == "expired" for q in requirements[limit:])
     requirements = requirements[:limit]
     not_checked = not checked and any(q.validity == "unknown" and q.validity_warning is None for q in requirements)
 

@@ -1188,6 +1188,11 @@ async def test_current_rules_come_first_within_each_issuer():
     assert warned == ["A dak", "B plan"]
     assert result.issuer_counts == {"gemeente": 5, "provincie": 2}
     assert (result.truncated, result.expired_left_out) == (False, 0)
+    # With measure_slug the same order (the fake ignores the filter; the sort runs after the read).
+    by_slug = await catalog_tools.get_policy_requirements(_policy_client(rows, expired), "GM0599",
+                                                          measure_slug="green-roof")
+    assert [r.requirement_text for r in by_slug.requirements] == [
+        r.requirement_text for r in result.requirements]
 
 
 @pytest.mark.asyncio
@@ -1199,6 +1204,19 @@ async def test_the_limit_cuts_expired_rules_first_and_counts_them():
     # B plan (probably expired) is left out too, but has no end date: only the two proven ends count.
     assert result.expired_left_out == 2
     assert result.issuer_counts == {"gemeente": 5, "provincie": 2}  # before limit, as before
+
+
+@pytest.mark.asyncio
+async def test_no_expired_count_when_the_read_was_cut(monkeypatch: pytest.MonkeyPatch):
+    """When the row cap cuts the read, rules never read (current ones too) are not counted, so
+    expired_left_out is None rather than a count that could say every rule not shown has expired."""
+    monkeypatch.setattr(catalog_tools, "_POLICY_ROW_CAP", 3)
+    rows, expired = _validity_mix()  # 7 rows: more than the cap
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, expired), "GM0599", limit=1)
+    assert (result.count, result.truncated, result.expired_left_out) == (1, True, None)
+    # The cap alone, without the limit, also gives None.
+    whole = await catalog_tools.get_policy_requirements(_policy_client(rows, expired), "GM0599")
+    assert (whole.truncated, whole.expired_left_out) == (True, None)
 
 
 @pytest.mark.asyncio

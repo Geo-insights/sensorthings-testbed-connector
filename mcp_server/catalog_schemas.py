@@ -253,11 +253,12 @@ class PolicyResult(BaseModel):
         default=False,
         description="More requirements are on record than were returned: raise limit or filter by measure_slug",
     )
-    expired_left_out: int = Field(
+    expired_left_out: int | None = Field(
         default=0,
         description="How many of the requirements left out by limit have expired (validity expired). When it "
                     "equals the number left out (issuer_counts added up, minus count), every rule not shown "
-                    "has expired: say so rather than suggest a higher limit for current rules",
+                    "has expired: say so rather than suggest a higher limit for current rules. None when more "
+                    "rules are on record than could be read (then the left-out rules are not all known)",
     )
     validity_note: str | None = Field(
         default=None,

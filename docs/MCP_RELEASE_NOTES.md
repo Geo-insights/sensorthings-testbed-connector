@@ -25,15 +25,20 @@ held only expired rules. Code only; no data touched.
   its 9 rules of 2024 (no end date), so the 20 shown were 15 expired rules of 2021 and 5 of 2020.
   Now the 9 come first, then 11 of the 2021 rules.
 - **New in the answer**: `expired_left_out`, how many of the rules the limit left out have
-  expired. Rotterdam: 30 left out, all 30 expired. `issuer_counts` and `truncated` are unchanged.
+  expired. Rotterdam: 30 left out, all 30 expired. It is `null` when the read hit its cap of
+  1,000 rows (then rules that were never read, current ones too, are not counted; five
+  municipalities hit the cap today). `issuer_counts` and `truncated` are unchanged.
+- When the check for possibly expired rules cannot run (`validity_note` set), a rule that is
+  really possibly expired has no `validity_warning` and is sorted with the other unknown rules.
 - Issuer before validity, checked on production: Utrecht (GM0344) has 67 valid provincial rules
   and 78 of its own without an end date. Validity first would fill the default 20 with the
   province's rules. No municipality has expired rules of its own next to current rules of
   another authority, so the issuer order hides no current rule today.
 - The database read keeps its order (type, newest document) and its cap of 1,000 rows.
   Ordering it by `valid_until` was checked and not done: nulls first would cut Eindhoven's
-  (GM0772) 10 valid rows behind its 4,374 without an end date; nulls last would read GM1724's
-  1,208 expired rows before its 435 without one.
+  (GM0772) 10 valid rows behind its 4,374 rows without an end date; nulls last would read GM1724's
+  1,208 expired rows before its 435 rows without one (rows, not rules: one rule has a row per
+  linked measure).
 - Version 1.6.4 in `server.json`; the tools/list snapshot changes with the descriptions and the
   new output field. Registry publish: owner.
 
