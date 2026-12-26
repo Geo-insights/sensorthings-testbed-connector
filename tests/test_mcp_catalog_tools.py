@@ -16,6 +16,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from mcp_server import catalog_tools, ranking
+from mcp_server.catalog_schemas import APPLIES_TO
 
 
 def _measure(i: int, *, heat: int | None = None, completeness: float = 50.0) -> dict:
@@ -1257,6 +1258,116 @@ async def test_within_a_band_the_read_order_by_type_and_newest_document_stays():
         "Subsidie 0", "Subsidie 1", "Subsidie 2", "Subsidie 2020", "Plicht 2021"]
     # The read keeps its type order; current rules go first after it (see catalog_tools).
     assert client.get.call_args_list[0].kwargs["params"]["order"] == "requirement_type,document_date.desc"
+
+
+def _scoped(text: str, applies_to: str | None, *, valid_until: str | None = "2999-01-01", pub: str = "gmb-2024-1",
+            kind: str = "mandate", measure: str | None = "Wadi") -> dict:
+    """A rule with its applies_to (None: not reviewed), valid by default, in its own document."""
+    extra: dict[str, object] = {"applies_to": applies_to} if applies_to else {}
+    return _policy_row(text, measure, valid_until=valid_until, requirement_type=kind,
+                       source_url=f"{_OB}/{pub}.html", **extra)
+
+
+@pytest.mark.asyncio
+async def test_within_a_validity_band_rules_about_measures_come_first():
+    """Rotterdam 2026-12-26: 8 of its 9 current rules are about other things (maintenance
+    standards, budgets) and came before its one rule about a measure. Within an issuer and
+    validity band: measures, then whole_scheme and project_type, then not reviewed, then
+    other_activity; inside each, the read order (type, newest document) stays."""
+    rows = [
+        _scoped("Onderhoud 1", "other_activity", kind="incentive"),
+        _scoped("Niet beoordeeld", None, kind="incentive"),
+        _scoped("Wadi plicht", "measures", kind="incentive"),
+        _scoped("Plafond", "whole_scheme"),
+        _scoped("Onderhoud 2", "other_activity"),
+        _scoped("Soort project", "project_type"),
+        _scoped("Dak advies", "measures", kind="recommendation"),
+    ]
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, []), "GM0599")
+    assert [(r.requirement_text, r.applies_to) for r in result.requirements] == [
+        ("Wadi plicht", "measures"), ("Dak advies", "measures"),
+        ("Plafond", "whole_scheme"), ("Soort project", "project_type"),
+        ("Niet beoordeeld", None),
+        ("Onderhoud 1", "other_activity"), ("Onderhoud 2", "other_activity"),
+    ]
+    assert all(r.validity == "valid" for r in result.requirements)
+
+
+@pytest.mark.asyncio
+async def test_applies_to_never_moves_a_rule_across_validity_bands_or_issuers():
+    """A current rule about something else stays ahead of an expired rule about a measure, and the
+    municipality's own rules stay ahead of the province's, whatever they are about."""
+    expired = [_scoped("Oude wadi", "measures", valid_until="2023-06-30", pub="gmb-2021-9"),
+               _scoped("Oude provincie", "measures", valid_until="2023-06-30", pub="prb-2021-8")]
+    rows = [
+        *expired,
+        _scoped("Provincie wadi", "measures", pub="prb-2025-5"),
+        _scoped("Begroting", "other_activity", valid_until=None, pub="gmb-2024-170067"),  # unknown
+        _scoped("Open wadi", "measures", valid_until=None, pub="gmb-2024-170067"),  # unknown
+        _scoped("Onderhoud", "other_activity", pub="gmb-2025-4"),  # valid
+        _scoped("Ook verlopen", "measures", valid_until=None, pub="gmb-2021-9"),  # possibly expired
+    ]
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, expired), "GM0599")
+    assert [(r.requirement_text, r.issuer_level, r.validity, r.applies_to) for r in result.requirements] == [
+        ("Onderhoud", "gemeente", "valid", "other_activity"),
+        ("Open wadi", "gemeente", "unknown", "measures"),
+        ("Begroting", "gemeente", "unknown", "other_activity"),
+        ("Ook verlopen", "gemeente", "unknown", "measures"),  # warned: probably/possibly expired band
+        ("Oude wadi", "gemeente", "expired", "measures"),
+        ("Provincie wadi", "provincie", "valid", "measures"),
+        ("Oude provincie", "provincie", "expired", "measures"),
+    ]
+    assert result.requirements[3].validity_warning is not None
+    assert result.issuer_counts == {"gemeente": 5, "provincie": 2}
+
+
+@pytest.mark.asyncio
+async def test_the_limit_cuts_other_activity_rules_before_measure_rules_of_the_same_band():
+    """Rotterdam's current rules as read: 6 mandates and 2 recommendations about other things, one
+    recommendation about a measure; the expired subsidy rules follow. expired_left_out still counts
+    only the expired rules left out."""
+    def current(text: str, applies_to: str, kind: str) -> dict:
+        return _scoped(text, applies_to, valid_until=None, pub="gmb-2024-170067", kind=kind)
+
+    old = [_scoped(f"Subsidie {i}", "measures", valid_until="2023-06-30", pub="gmb-2021-479044",
+                   kind="incentive") for i in range(3)]
+    rows = [*old,
+            *(current(f"Beheer {i}", "other_activity", "mandate") for i in range(6)),
+            current("Oevers", "measures", "recommendation"),
+            current("Meten 1", "other_activity", "recommendation"),
+            current("Meten 2", "other_activity", "recommendation")]
+    client = _policy_client(rows, old)
+    result = await catalog_tools.get_policy_requirements(client, "GM0599", limit=3)
+    assert [r.requirement_text for r in result.requirements] == ["Oevers", "Beheer 0", "Beheer 1"]
+    assert (result.count, result.truncated, result.expired_left_out) == (3, True, 3)
+    full = await catalog_tools.get_policy_requirements(client, "GM0599", limit=100)
+    assert [r.requirement_text for r in full.requirements] == [
+        "Oevers", *(f"Beheer {i}" for i in range(6)), "Meten 1", "Meten 2",
+        "Subsidie 0", "Subsidie 1", "Subsidie 2"]
+    assert (full.truncated, full.expired_left_out) == (False, 0)
+    # The cut falls in the expired band: the same count as before this order.
+    cut = await catalog_tools.get_policy_requirements(client, "GM0599", limit=10)
+    assert (cut.truncated, cut.expired_left_out) == (True, 2)
+
+
+@pytest.mark.asyncio
+async def test_with_measure_slug_other_activity_rules_stay_out_and_the_rest_keep_the_order():
+    rows = [
+        _scoped("Onderhoud", "other_activity"),
+        _scoped("Niet beoordeeld", None),
+        _scoped("Plafond", "whole_scheme"),
+        _scoped("Wadi plicht", "measures"),
+    ]
+    client = _policy_client(rows, [])  # the fake ignores the slug filter; the tool skips other_activity
+    result = await catalog_tools.get_policy_requirements(client, "GM0599", measure_slug="wadi")
+    assert [r.requirement_text for r in result.requirements] == ["Wadi plicht", "Plafond", "Niet beoordeeld"]
+    assert result.issuer_counts == {"gemeente": 3}
+    assert (result.truncated, result.expired_left_out) == (False, 0)
+
+
+def test_every_applies_to_value_has_a_place_in_the_order():
+    """A value added to AppliesTo without a rank would raise KeyError in the sort."""
+    assert set(catalog_tools._APPLIES_TO_ORDER) == {*APPLIES_TO, None}
 
 
 @pytest.mark.asyncio
