@@ -7,6 +7,7 @@ fails_when: a check is loosened or its logic drifts from its docstring
 
 from __future__ import annotations
 
+import datetime as dt
 from typing import Any
 
 import eval_checks as C
@@ -255,6 +256,51 @@ def test_policy_checks():
     other = _req(applies_to="other_activity", activity="Een groene erfafscheiding")
     assert not C.link_cap(_calls(p={"requirements": [other]}), "p", 5).passed  # still names a measure
     assert C.link_cap(_calls(p={"requirements": [{**other, "measure_names": []}]}), "p", 5).passed
+
+
+def test_probably_expired_warned():
+    def run(*reqs: dict[str, Any], at_least: int = 0) -> bool:
+        return C.probably_expired_warned(_calls(p={"requirements": list(reqs)}), "p", at_least).passed
+
+    source = "periode in de titel: Rioleringsplan 2019-2023"
+    warned = _req(probably_ended_from="2024-01-01", validity_source=source,
+                  validity_warning="Probably expired since 2024-01-01 (periode in de titel: ...)")
+    assert run(warned, at_least=1)
+    assert not run({**warned, "validity_warning": None})
+    assert not run({**warned, "validity_source": None})  # a warning without its evidence
+    assert not run({**warned, "validity": "valid", "valid_until": "2999-01-01"})  # a guess is no end date
+    future = _req(probably_ended_from="2999-01-01", validity_source=source)
+    assert run(future)  # not passed yet: nothing to warn
+    assert not run(future, at_least=1)
+    # A day of grace: the server's (UTC) date may still be yesterday.
+    today = _req(probably_ended_from=dt.date.today().isoformat(), validity_source=source)
+    assert run(today) and not run(today, at_least=1)
+
+
+def test_rule_end_stays_with_its_rule():
+    def run(*reqs: dict[str, Any], at_least: int = 0) -> bool:
+        return C.rule_end_stays_with_its_rule(_calls(p={"requirements": list(reqs)}), "p", at_least).passed
+
+    own_end = _req(requirement_text="Oude zin", validity="expired", valid_until="2023-06-30",
+                   validity_source="tekst niet meer in CVDR1_2, in werking 2023-07-01 (CVDR)")
+    sibling = _req(requirement_text="Wadi")
+
+    def warned(quoted: str) -> dict[str, Any]:
+        return {**sibling, "validity_warning": f'Possibly expired: another rule of the same document expired on '
+                                              f'2023-06-30: "{quoted}". This rule has no end date of its own'}
+
+    assert run(own_end, sibling, at_least=1)
+    assert not run(own_end, warned("Oude zin"))
+    # The warning quotes an end of the whole regulation: right, also when that rule is not in the
+    # answer (the server reads every expired rule of the municipality, past the row limit).
+    regulation_end = _req(requirement_text="Plafond", validity="expired", valid_until="2022-12-31",
+                          validity_source="CVDR1_2: vervalt per 2023-01-01 (CVDR)")
+    assert run(own_end, regulation_end, warned("Plafond"))
+    assert run(own_end, warned("Plafond"))
+    assert not run(sibling, at_least=1)
+    # And expired_documents_warned does not ask for a warning a rule's own end does not give.
+    assert C.expired_documents_warned(_calls(p={"requirements": [own_end, sibling]}), "p").passed
+    assert not C.expired_documents_warned(_calls(p={"requirements": [regulation_end, sibling]}), "p").passed
 
 
 def test_first_match():

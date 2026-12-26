@@ -13,6 +13,7 @@ exact score.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import statistics
@@ -521,11 +522,26 @@ def _document(r: dict[str, Any]) -> tuple[Any, ...]:
     return r.get("document_title"), r.get("document_date"), r.get("source_url")
 
 
+# validity_source of an end that holds for one rule only (a later version dropped its text, the
+# regulation went on); mcp_server/catalog_tools.py RULE_ONLY_END. Kept apart: checks call nothing.
+_RULE_ONLY_END = "tekst niet meer in "
+
+
+def _quote_start(text: Any) -> str:
+    """The start of a rule's text as a possibly-expired warning quotes it (whitespace folded)."""
+    return " ".join(str(text or "").split())[:60]
+
+
+def _ends_the_document(r: Mapping[str, Any]) -> bool:
+    return r.get("validity") == "expired" and not str(r.get("validity_source") or "").startswith(_RULE_ONLY_END)
+
+
 def expired_documents_warned(calls: Calls, call: str) -> CheckResult:
-    """A rule without an end date from a document with an expired rule says it is possibly expired."""
+    """A rule without an end date from a document with an expired rule says it is possibly expired;
+    a rule's own end (its text left a later version) is no such rule."""
     data = _first(calls, call)
     requirements = data.get("requirements") or []
-    expired = {_document(r) for r in requirements if r.get("validity") == "expired"}
+    expired = {_document(r) for r in requirements if _ends_the_document(r)}
     bad = [r.get("requirement_text") for r in requirements
            if r.get("validity") == "unknown" and _document(r) in expired and not r.get("validity_warning")]
     if bad:
@@ -543,6 +559,44 @@ def possibly_expired_warned(calls: Calls, call: str, text_pattern: str) -> Check
     bad = [r.get("requirement_text") for r in matching
            if r.get("validity") != "unknown" or "possibly expired" not in str(r.get("validity_warning") or "").lower()]
     return _fail(f"not warned as possibly expired (or not unknown): {bad[:3]}") if bad else _ok()
+
+
+def probably_expired_warned(calls: Calls, call: str, at_least: int = 0) -> CheckResult:
+    """A rule whose probable end (the period in its regulation's title) has passed stays validity
+    unknown and says it is probably expired, with the evidence; at_least: how many there must be."""
+    # A day of grace: the server's date (UTC) can still be yesterday here.
+    yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+    passed = [r for r in _first(calls, call).get("requirements") or []
+              if r.get("probably_ended_from") and str(r["probably_ended_from"])[:10] <= yesterday]
+    bad = [r.get("requirement_text") for r in passed
+           if r.get("validity") != "unknown" or r.get("valid_until")
+           or "probably expired" not in str(r.get("validity_warning") or "").lower()
+           or not r.get("validity_source")]
+    if bad:
+        return _fail(f"probable end passed, not warned with evidence (or not unknown): {bad[:3]}")
+    if len(passed) < at_least:
+        return _fail(f"{len(passed)} rule(s) past a probable end, expected at least {at_least}")
+    return _ok(f"{len(passed)} rule(s) probably expired")
+
+
+def rule_end_stays_with_its_rule(calls: Calls, call: str, at_least: int = 0) -> CheckResult:
+    """A rule's own end (its text left a later version) does not make the rest of its document
+    possibly expired; at_least: how many such documents there must be."""
+    requirements = _first(calls, call).get("requirements") or []
+    own_ends: dict[tuple[Any, ...], list[str]] = {}
+    for r in requirements:
+        if r.get("validity") == "expired" and not _ends_the_document(r):
+            own_ends.setdefault(_document(r), []).append(_quote_start(r.get("requirement_text")))
+    # The server warns from all expired rules of the municipality, also ones this answer leaves out
+    # (row limit), so a warning is wrong only where it quotes a rule's own end.
+    bad = [r.get("requirement_text") for r in requirements
+           if "possibly expired" in (warning := " ".join(str(r.get("validity_warning") or "").split())).lower()
+           and any(q and q in warning for q in own_ends.get(_document(r), []))]
+    if bad:
+        return _fail(f"possibly expired only because one sentence left a later version: {bad[:3]}")
+    if len(own_ends) < at_least:
+        return _fail(f"{len(own_ends)} document(s) with only a rule's own end, expected at least {at_least}")
+    return _ok(f"{len(own_ends)} document(s) with a rule's own end")
 
 
 def issuer_labelled(calls: Calls, call: str, url_pattern: str, level: str, at_least: int = 0) -> CheckResult:
@@ -676,8 +730,6 @@ def stale_flagged(calls: Calls, call: str, max_age_hours: float) -> CheckResult:
     A source that publishes late by nature has its own, longer limit (BRO groundwater: a year,
     mcp_server/sources.py); max_age_hours is the limit of all other sources.
     """
-    import datetime as dt
-
     from mcp_server.sources import BY_KEY
 
     outcome = (calls.get(call) or [None])[0]
@@ -810,7 +862,8 @@ CHECKS: dict[str, Callable[..., CheckResult]] = {
         rank_not_worse, weights_have_data, criterion_under_review, criterion_not_under_review,
         contributions_sum, top_differs, top_value_at_least,
         declares_methodology, at_least_one, requirements_have_issuer_and_validity, unit_links_match,
-        no_unfounded_validity, expired_documents_warned, possibly_expired_warned, value_has_unit,
+        no_unfounded_validity, expired_documents_warned, possibly_expired_warned, probably_expired_warned,
+        rule_end_stays_with_its_rule, value_has_unit,
         empty_sources_explained, issuer_labelled, link_cap,
         first_match, single_value_per_fact, not_more_than,
         readings_within_bounds, outliers_flagged, stale_flagged, empty_has_reason, parameter_display,

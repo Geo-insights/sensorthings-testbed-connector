@@ -2185,6 +2185,30 @@
               ],
               "type": "string"
             },
+            "probably_ended_from": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Set on a rule with validity unknown whose regulation has no proven end but a probable one: the first day after the period its title names (e.g. Stedelijk Waterplan 2019-2023), or the day a later version that keeps none of its rules came into force. Once it has passed, validity_warning says the rule is probably expired; validity_source gives the evidence"
+            },
+            "validity_source": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Where valid_until or probably_ended_from comes from, in Dutch: the article that ends the regulation (gelezen), its version in the official regulations database (CVDR), a later version that no longer has this rule's text, or the period in its title. Cite it with the date"
+            },
             "validity_warning": {
               "anyOf": [
                 {
@@ -2195,7 +2219,7 @@
                 }
               ],
               "default": null,
-              "description": "Set on a rule with validity unknown when another rule of the same document has expired (e.g. the scheme's subsidy ceiling for 2021/2022): the rule is possibly expired, with the reason. validity stays unknown, because the rule has no end date of its own. Mention it whenever you show the rule, and do not present it as open"
+              "description": "Set on a rule with validity unknown that is probably or possibly expired, with the reason. Probably expired: the period in its regulation's title has passed (probably_ended_from). Possibly expired: another rule of the same document has expired (e.g. the scheme's subsidy ceiling for 2021/2022). validity stays unknown, because the rule has no end date of its own. Mention it whenever you show the rule, and do not present it as open"
             },
             "issuer_level": {
               "default": "unknown",
@@ -2278,7 +2302,7 @@
             }
           ],
           "default": null,
-          "description": "Set when the check for possibly expired rules could not run: then no rule with validity unknown carries validity_warning, whether it is possibly expired or not. Say so"
+          "description": "Set when the check for possibly expired rules could not run: then a rule with validity unknown and no validity_warning may still be possibly expired. Say so"
         },
         "last_updated": {
           "anyOf": [
