@@ -1970,7 +1970,7 @@
   {
     "name": "get_policy_requirements",
     "title": "Get Municipality Policy Requirements",
-    "description": "Get the BGI policy requirements published for a Dutch municipality.\n\n    Extracted from Officiele Bekendmakingen (official government publications): what is\n    required, recommended or subsidized, with document titles, dates, amounts and source\n    URLs. Each rule has an issuer_level: the municipality's own rules (gemeente) come first,\n    then those of the province, water board or state; issuer_counts gives the split. applies_to\n    says whether a rule is about the measures it names, a whole scheme, a kind of project or\n    something that is no measure (activity names it); null means not reviewed. Within\n    each, by type and newest document first. truncated=true means more are on record: raise\n    limit, filter by measure_slug or by issuer_level.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "description": "Get the BGI policy requirements published for a Dutch municipality.\n\n    Extracted from Officiele Bekendmakingen (official government publications): what is\n    required, recommended or subsidized, with document titles, dates, amounts and source\n    URLs. Each rule has an issuer_level: the municipality's own rules (gemeente) come first,\n    then those of the province, water board or state; issuer_counts gives the split. applies_to\n    says whether a rule is about the measures it names, a whole scheme, a kind of project or\n    something that is no measure (activity names it); null means not reviewed. Within\n    each issuer, current rules first: valid, then validity unknown, then probably or possibly\n    expired (validity_warning), then expired; within those, by type and newest document first.\n    truncated=true means more are on record: raise limit, filter by measure_slug or by\n    issuer_level; expired_left_out says how many of those left out have expired.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2271,7 +2271,7 @@
           "description": "The issuer_level filter, as given (None: every issuer)"
         },
         "requirements": {
-          "description": "The municipality's own rules (issuer_level gemeente) first, then those of other authorities (provincie, waterschap, rijk, unknown); within each, by type and newest first",
+          "description": "The municipality's own rules (issuer_level gemeente) first, then those of other authorities (provincie, waterschap, rijk, unknown). Within each, current rules first: validity valid, then unknown, then unknown with a validity_warning (probably or possibly expired), then expired; within those, by type and newest document first",
           "items": {
             "$ref": "#/$defs/PolicyRequirement"
           },
@@ -2291,6 +2291,11 @@
           "default": false,
           "description": "More requirements are on record than were returned: raise limit or filter by measure_slug",
           "type": "boolean"
+        },
+        "expired_left_out": {
+          "default": 0,
+          "description": "How many of the requirements left out by limit have expired (validity expired). When it equals the number left out (issuer_counts added up, minus count), every rule not shown has expired: say so rather than suggest a higher limit for current rules",
+          "type": "integer"
         },
         "validity_note": {
           "anyOf": [

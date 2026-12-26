@@ -533,6 +533,19 @@ VALIDITY_NOT_CHECKED = (
     "expired (it would carry validity_warning). Do not present any of them as open; check the source.")
 
 
+def _currency_band(q: PolicyRequirement) -> int:
+    """Where a rule goes within its issuer: valid, unknown, probably/possibly expired, expired.
+
+    Rotterdam (2026-12-26) listed its 2020 and 2021 subsidy rules, all expired, before its 2024
+    ones (no end date): incentive sorts before mandate, so the limit of 20 held only expired rules.
+    """
+    if q.validity == "valid":
+        return 0
+    if q.validity == "expired":
+        return 3
+    return 2 if q.validity_warning else 1
+
+
 async def get_policy_requirements(
     client: SupabaseReadClient,
     gemeente_code_or_name: str,
@@ -584,6 +597,9 @@ async def get_policy_requirements(
     params: dict[str, str] = {
         "select": "*,bgi_measures(name,slug)",
         "gemeente_code": f"eq.{gemeente_code}",
+        # Not by valid_until (checked on production 2026-12-26): nulls first would cut Eindhoven's
+        # 10 valid rows behind its 4,374 without an end date, nulls last would read GM1724's 1,208
+        # expired rows before its 435 without one. Current rules go first after the read (below).
         "order": "requirement_type,document_date.desc",
         # One rule comes back once per linked measure, so limit counts requirements after
         # grouping (below), not rows: count and truncated used to disagree (19, truncated).
@@ -678,13 +694,17 @@ async def get_policy_requirements(
             if siblings := (expired or {}).get(document):
                 q.validity_warning = _possibly_expired_warning(siblings)
     requirements = [q for q in grouped.values() if level is None or q.issuer_level == level]
-    # The municipality's own rules first, then those of other authorities; the sort is
-    # stable, so within each issuer the order stays by type and newest document first.
-    requirements.sort(key=lambda q: _ISSUER_ORDER[q.issuer_level])
+    # The municipality's own rules first, then those of other authorities; within each issuer
+    # the current rules first, so the limit cuts expired rules before current ones. The sort is
+    # stable, so within each band the order stays by type and newest document first (the read).
+    # Issuer before validity: Utrecht's 67 valid provincial rules would otherwise fill the
+    # default 20 ahead of its 78 own rules (no end date); issuer_counts covers every issuer.
+    requirements.sort(key=lambda q: (_ISSUER_ORDER[q.issuer_level], _currency_band(q)))
     issuer_counts: dict[str, int] = {}
     for q in requirements:
         issuer_counts[q.issuer_level] = issuer_counts.get(q.issuer_level, 0) + 1
     truncated = rows_cut or len(requirements) > limit
+    expired_left_out = sum(q.validity == "expired" for q in requirements[limit:])
     requirements = requirements[:limit]
     not_checked = not checked and any(q.validity == "unknown" and q.validity_warning is None for q in requirements)
 
@@ -696,6 +716,7 @@ async def get_policy_requirements(
         issuer_counts=issuer_counts,
         count=len(requirements),
         truncated=truncated,
+        expired_left_out=expired_left_out,
         validity_note=VALIDITY_NOT_CHECKED if not_checked else None,
         # When the requirements were extracted from their documents (document_date is per rule).
         last_updated=_latest(r.get("extracted_at") for r in rows),

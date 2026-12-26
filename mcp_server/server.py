@@ -568,8 +568,10 @@ async def get_policy_requirements(
     then those of the province, water board or state; issuer_counts gives the split. applies_to
     says whether a rule is about the measures it names, a whole scheme, a kind of project or
     something that is no measure (activity names it); null means not reviewed. Within
-    each, by type and newest document first. truncated=true means more are on record: raise
-    limit, filter by measure_slug or by issuer_level.
+    each issuer, current rules first: valid, then validity unknown, then probably or possibly
+    expired (validity_warning), then expired; within those, by type and newest document first.
+    truncated=true means more are on record: raise limit, filter by measure_slug or by
+    issuer_level; expired_left_out says how many of those left out have expired.
 
     Premium tool: needs a premium account or an organization API key on API Pro.
     """
