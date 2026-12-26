@@ -223,6 +223,13 @@ def _raise_if_all_failed(pairs: list[tuple[SourceMeta, Any]]) -> None:
         raise circuit or errors[0]
 
 
+# A source with no Things in FROST: registered in sources.py, but nothing was ever registered for it
+# (connector source switched off, or it never found a station). Which of these is not visible here.
+NO_STATIONS_NOTE = ("No stations: this source is registered in Geo-Insights but has no stations in its "
+                    "database, so there are no readings from it anywhere. Why is not known here (e.g. its "
+                    "connector is not switched on).")
+
+
 async def list_sources(client: FrostReadClient) -> SourcesResult:
     """Every known source with its station and datastream counts.
 
@@ -245,8 +252,10 @@ async def list_sources(client: FrostReadClient) -> SourcesResult:
                                       datastream_count=None, source_attribution=meta.attribution,
                                       available=False, error=_error_name(result)))
         else:
+            empty = result[0] == 0
             sources.append(SourceInfo(name=meta.key, display_name=meta.display_name, station_count=result[0],
-                                      datastream_count=result[1], source_attribution=meta.attribution))
+                                      datastream_count=result[1], source_attribution=meta.attribution,
+                                      empty=empty, note=NO_STATIONS_NOTE if empty else None))
     return SourcesResult(sources=sources)
 
 
@@ -1128,6 +1137,7 @@ async def get_data_freshness(client: FrostReadClient) -> FreshnessResult:
             fresh_within_seconds=meta.fresh_within_s,
             offline_after_seconds=meta.offline_after_s,
             delay_note=meta.delay_note,
+            note=None if has_things else NO_STATIONS_NOTE,
         ))
 
     entries.sort(key=lambda x: (_STATUS_ORDER.get(x.status, 5), x.age_seconds if x.age_seconds is not None else 10**9))

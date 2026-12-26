@@ -71,7 +71,9 @@ MUNICIPALITIES = [
 # one containing the point, here: the nearest within 2 km.
 BUURTEN = [
     (52.0905, 5.0960, {"buurt_code": "BU03440123", "buurt_name": "Lombok-West", "wijk_code": "WK034401",
-                       "gemeente_code": "GM0344", "gemeente_name": "Utrecht", "population_density": 17750.0}),
+                       "gemeente_code": "GM0344", "gemeente_name": "Utrecht", "population_density": 17750.0,
+                       # As CBS gives it (x 1 000 euro); 31.4 is the value of the report that had no unit.
+                       "avg_income": 31.4}),
     (53.2194, 6.5665, {"buurt_code": "BU00140000", "buurt_name": "Binnenstad-Zuid", "wijk_code": "WK001400",
                        "gemeente_code": "GM0014", "gemeente_name": "Groningen", "population_density": 9800.0}),
     (51.9225, 4.4792, {"buurt_code": "BU05990110", "buurt_name": "Stadsdriehoek", "wijk_code": "WK059901",
@@ -182,7 +184,7 @@ _UNITS = {"cooling_effect_deg_c": ("°C", "Cooling effect"), "infiltration_rate_
 
 def _policy(code: str, name: str, rtype: str, text: str, doc: str, date: str, slugs: list[str],
             amount: float | None = None, unit: str | None = None, applies_to: str | None = None,
-            activity: str | None = None) -> list[dict[str, Any]]:
+            activity: str | None = None, valid_until: str | None = None) -> list[dict[str, Any]]:
     """One rule as PostgREST returns it: one row per linked measure."""
     return [{
         "gemeente_code": code, "gemeente_name": name, "requirement_type": rtype, "requirement_text": text,
@@ -191,7 +193,7 @@ def _policy(code: str, name: str, rtype: str, text: str, doc: str, date: str, sl
         "subsidy_amount": amount, "subsidy_unit": unit, "quantitative_value": None, "quantitative_unit": None,
         "issuer_level": {"gmb": "gemeente", "prb": "provincie"}[doc.split("-")[0]],
         "applies_to": applies_to, "activity": activity,
-        "valid_until": None, "extracted_at": "2026-11-20T10:00:00+00:00", "slug": slug,
+        "valid_until": valid_until, "extracted_at": "2026-11-20T10:00:00+00:00", "slug": slug,
     } for slug in slugs]
 
 
@@ -205,6 +207,12 @@ POLICY_ROWS: list[dict[str, Any]] = [
              "gmb-2021-479044", "2021-12-29",
              ["blue-roof", "extensive-green-roof", "intensive-green-roof", "sedum-moss-roof-lightweight"],
              10.0, "EUR/m2"),
+    # The same scheme's ceiling for 2021/2022, ended: the roof subsidy above has no end date of its
+    # own, so it is possibly expired. Linked to blue-roof only, so a question about the green roof
+    # does not read it with the rule it warns about.
+    *_policy("GM0599", "Rotterdam", "incentive", "Het subsidieplafond voor 2021 en 2022 bedraagt € 500.000",
+             "gmb-2021-479044", "2021-12-29", ["blue-roof"], applies_to="whole_scheme",
+             activity="Subsidieplafond", valid_until="2022-12-31"),
     # Utrecht after the scope review (measure_miner reports/policy_scope): a condition of the whole
     # city scheme, still linked to the seven measures it pays for; a rule for something that is no
     # measure, which keeps its old links in the table; the province's roof rule, now on the roof

@@ -183,6 +183,32 @@ def _req(**kw: Any) -> dict[str, Any]:
             "validity": "unknown", "issuer_level": "gemeente", "source_url": "https://x/gmb-2024-1.html", **kw}
 
 
+def test_value_has_unit():
+    args = ("c", "avg_income", "avg_income_unit", "avg_income_source")
+    full = {"avg_income": 31.4, "avg_income_unit": "x 1 000 EUR per inhabitant", "avg_income_source": "CBS"}
+    assert C.value_has_unit(_calls(c=full), *args).passed
+    assert not C.value_has_unit(_calls(c={"avg_income": 31.4}), *args).passed
+    assert not C.value_has_unit(_calls(c={**full, "avg_income_source": None}), *args).passed
+    assert C.value_has_unit(_calls(c={"avg_income": None}), *args).passed  # nothing given, nothing to label
+
+
+def test_empty_sources_explained():
+    def run(listed: list[dict[str, Any]], fresh: list[dict[str, Any]], at_least: int = 0) -> bool:
+        return C.empty_sources_explained(_calls(s={"sources": listed}, f={"sources": fresh}), "s", "f",
+                                         at_least).passed
+
+    note = "No stations: ..."
+    empty = {"name": "levellog", "station_count": 0, "empty": True, "note": note}
+    full = {"name": "knmi_weather", "station_count": 3, "empty": False}
+    no_data = {"source": "levellog", "status": "no_data", "note": note}
+    assert run([empty, full], [no_data], at_least=1)
+    assert not run([{**empty, "empty": False}], [no_data])  # station_count 0 shown as a working source
+    assert not run([{**empty, "note": None}], [no_data])
+    assert not run([{**full, "empty": True}], [])
+    assert not run([empty], [{**no_data, "note": None}])
+    assert not run([full], [], at_least=1)
+
+
 def test_policy_checks():
     calls = _calls(p={"requirements": [_req()]})
     assert C.at_least_one(calls, "p", "requirements").passed
@@ -198,6 +224,21 @@ def test_policy_checks():
     assert not C.no_unfounded_validity(_calls(p={"requirements": [_req(validity="valid")]}), "p").passed
     assert C.no_unfounded_validity(_calls(p={"requirements": [_req(validity="valid", valid_until="2030-01-01")]}),
                                    "p").passed
+    ceiling = _req(requirement_text="Plafond 2021/2022", validity="expired", valid_until="2022-12-31")
+    roof = _req(requirement_text="Groen dak EUR 10/m2")
+    warned = {**roof, "validity_warning": "Possibly expired: another rule of the same document expired"}
+    assert not C.expired_documents_warned(_calls(p={"requirements": [ceiling, roof]}), "p").passed
+    assert C.expired_documents_warned(_calls(p={"requirements": [ceiling, warned]}), "p").passed
+    # Another publication number is another document; the same one with another title is not.
+    other_doc = {**ceiling, "source_url": "https://x/gmb-2024-2.html"}
+    assert C.expired_documents_warned(_calls(p={"requirements": [other_doc, roof]}), "p").passed
+    retitled = {**ceiling, "document_title": "other", "source_url": "https://x/gmb-2024-1.pdf"}
+    assert not C.expired_documents_warned(_calls(p={"requirements": [retitled, roof]}), "p").passed
+    assert C.possibly_expired_warned(_calls(p={"requirements": [warned]}), "p", "groen dak").passed
+    assert not C.possibly_expired_warned(_calls(p={"requirements": [roof]}), "p", "groen dak").passed
+    assert not C.possibly_expired_warned(_calls(p={"requirements": [{**warned, "validity": "expired"}]}), "p",
+                                         "groen dak").passed
+    assert not C.possibly_expired_warned(_calls(p={"requirements": []}), "p", "groen dak").passed
     prb = _req(source_url="https://x/prb-2025-19188.html", issuer_level="gemeente")
     assert not C.issuer_labelled(_calls(p={"requirements": [prb]}), "p", r"/prb-\d{4}-", "provincie").passed
     assert C.issuer_labelled(_calls(p={"requirements": [{**prb, "issuer_level": "provincie"}]}), "p",

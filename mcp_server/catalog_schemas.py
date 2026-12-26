@@ -196,6 +196,15 @@ class PolicyRequirement(BaseModel):
             "gives no end date. Do not present an unknown subsidy as open: check the source"
         ),
     )
+    validity_warning: str | None = Field(
+        default=None,
+        description=(
+            "Set on a rule with validity unknown when another rule of the same document has expired (e.g. "
+            "the scheme's subsidy ceiling for 2021/2022): the rule is possibly expired, with the reason. "
+            "validity stays unknown, because the rule has no end date of its own. Mention it whenever you "
+            "show the rule, and do not present it as open"
+        ),
+    )
     issuer_level: IssuerLevel = Field(
         default="unknown",
         description=(
@@ -224,6 +233,10 @@ class PolicyResult(BaseModel):
         default=False,
         description="More requirements are on record than were returned: raise limit or filter by measure_slug",
     )
+    validity_note: str | None = Field(
+        default=None,
+        description="Set when the check for possibly expired rules could not run: then no rule with validity "
+                    "unknown carries validity_warning, whether it is possibly expired or not. Say so")
     last_updated: str | None = None
 
 
@@ -511,7 +524,18 @@ class ContextSummary(BaseModel):
     overweight_pct: float | None = None
     leefbaarometer_fysiek: float | None = None
     woz_value: float | None = None
-    avg_income: float | None = None
+    avg_income: float | None = Field(
+        default=None,
+        description="Average personal income per inhabitant of the buurt, in thousands of euro (see "
+                    "avg_income_unit): 31.4 is EUR 31,400",
+    )
+    avg_income_unit: str | None = Field(
+        default=None, description="The unit of avg_income, as CBS gives it; null when avg_income is null")
+    avg_income_source: str | None = Field(
+        default=None,
+        description="The CBS table avg_income comes from and its year (2023 or 2024: which one is not known "
+                    "per buurt here); null when avg_income is null",
+    )
     last_updated: str | None = None
 
 
