@@ -16,6 +16,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from mcp_server import catalog_tools, ranking
+from mcp_server.catalog_schemas import APPLIES_TO
 
 
 def _measure(i: int, *, heat: int | None = None, completeness: float = 50.0) -> dict:
@@ -1362,6 +1363,11 @@ async def test_with_measure_slug_other_activity_rules_stay_out_and_the_rest_keep
     assert [r.requirement_text for r in result.requirements] == ["Wadi plicht", "Plafond", "Niet beoordeeld"]
     assert result.issuer_counts == {"gemeente": 3}
     assert (result.truncated, result.expired_left_out) == (False, 0)
+
+
+def test_every_applies_to_value_has_a_place_in_the_order():
+    """A value added to AppliesTo without a rank would raise KeyError in the sort."""
+    assert set(catalog_tools._APPLIES_TO_ORDER) == {*APPLIES_TO, None}
 
 
 @pytest.mark.asyncio

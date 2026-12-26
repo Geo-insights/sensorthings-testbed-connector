@@ -243,7 +243,7 @@ class PolicyResult(BaseModel):
         description="The municipality's own rules (issuer_level gemeente) first, then those of other "
                     "authorities (provincie, waterschap, rijk, unknown). Within each, current rules first: "
                     "validity valid, then unknown, then unknown with a validity_warning (probably or possibly "
-                    "expired), then expired. Within each of those by applies_to: measures, then whole_scheme "
+                    "expired), then expired. Within each of those, by applies_to: measures, then whole_scheme "
                     "and project_type, then null (not reviewed), then other_activity; within those, by type and "
                     "newest document first")
     issuer_counts: dict[str, int] = Field(
