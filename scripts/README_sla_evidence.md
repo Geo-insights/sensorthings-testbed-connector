@@ -82,16 +82,17 @@ The harness hooks become no-ops with zero overhead on the ingest hot path. Exist
 
 ### 6. Commit evidence to the WBSO dossier
 
-Copy the staged artifacts into the MVP repository:
+Copy the staged artifacts into the platform repository, the dossier's home since 2026-12-26
+(Geo-Insights-MVP is retired, archived read-only on 2026-12-26). From the connector root:
 
 ```bash
 cp -r reports/sla_evidence_<timestamp>/ \
-  ../Geo-Insights-MVP/docs/WBSO/evidence/
+  ../geo-insights-platform/docs/WBSO/evidence/
 ```
 
 Commit in both repositories:
 - This repo: the generated `reports/` output (optional, for traceability)
-- `Geo-Insights-MVP`: the evidence copy in `docs/WBSO/evidence/`
+- `geo-insights-platform`: the evidence copy in `docs/WBSO/evidence/`
 
 ## Review amendment
 
