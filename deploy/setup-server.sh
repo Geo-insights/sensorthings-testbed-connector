@@ -45,7 +45,6 @@ chown geo:geo /opt/geo-insights
 su - geo -c '
     cd /opt/geo-insights
     git clone https://github.com/Geo-insights/sensorthings-testbed-connector.git 2>/dev/null || echo "connector repo already exists"
-    git clone https://github.com/Geo-insights/monitoring_module.git 2>/dev/null || echo "monitoring repo already exists"
 '
 
 # 8. Copy deployment files
@@ -67,13 +66,7 @@ su - geo -c '
         echo "# KAFKA_TGV_BOOTSTRAP_SERVERS=" >> connector.env
         echo "Created connector.env template"
     fi
-    if [ ! -f monitoring.env ]; then
-        echo "# Copy env vars from Render dashboard" > monitoring.env
-        echo "# DATABASE_URL=" >> monitoring.env
-        echo "# SUPABASE_URL=" >> monitoring.env
-        echo "Created monitoring.env template"
-    fi
-    chmod 600 connector.env monitoring.env
+    chmod 600 connector.env
 '
 
 # 10. Setup webhook as systemd service
@@ -104,10 +97,9 @@ echo ""
 echo "Next steps:"
 echo "  1. Add your SSH key:  ssh-copy-id geo@<this-server>"
 echo "  2. Fill in env vars:  ssh geo@<IP> 'nano /opt/geo-insights/connector.env'"
-echo "  3. Fill in env vars:  ssh geo@<IP> 'nano /opt/geo-insights/monitoring.env'"
-echo "  4. Set webhook secret: edit /etc/systemd/system/geo-insights-webhook.service"
-echo "  5. Start webhook:     systemctl enable --now geo-insights-webhook"
-echo "  6. Start services:    cd /opt/geo-insights && docker compose up -d"
-echo "  7. Add DNS A records: connector.geo-insights.nl + monitor.geo-insights.nl -> <IP>"
-echo "  8. Verify:            curl https://connector.geo-insights.nl/health"
+echo "  3. Set webhook secret: edit /etc/systemd/system/geo-insights-webhook.service"
+echo "  4. Start webhook:     systemctl enable --now geo-insights-webhook"
+echo "  5. Start services:    cd /opt/geo-insights && docker compose up -d"
+echo "  6. Add DNS A record:  connector.geo-insights.nl -> <IP>"
+echo "  7. Verify:            curl https://connector.geo-insights.nl/health"
 echo ""

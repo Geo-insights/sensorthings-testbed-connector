@@ -4,7 +4,7 @@
 FastAPI service that consumes sensor data from 10 sources and pushes to one or more OGC SensorThings FROST servers. Handles entity registration, observation posting, and multi-target fan-out.
 
 ## Relationship to main project
-Standalone service that feeds real-time sensor data into FROST servers consumed by the monitoring_module and Geo-Insights-MVP. Shares no database with the other services — all state is in local JSON entity caches and Kafka offsets.
+Standalone service that feeds real-time sensor data into FROST servers consumed by the geo-insights-platform and the MCP server (the legacy monitoring_module / Monitor was retired 2026-12-26). Shares no database with the other services — all state is in local JSON entity caches and Kafka offsets.
 
 ## Team
 Same as main Geo Insights project:

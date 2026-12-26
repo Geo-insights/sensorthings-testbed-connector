@@ -1,6 +1,8 @@
 # Hetzner VPS Deployment
 
-Runs the sensorthings-testbed-connector and monitoring-module on a single Hetzner CX22 VPS behind Caddy (auto-TLS).
+Runs the sensorthings-testbed-connector on a single Hetzner CX22 VPS behind Caddy (auto-TLS).
+
+> This folder is a stale copy of the server-1 setup. The live server-1 infrastructure is in the geo-insights-platform repo, `infra/hetzner`. The legacy Monitor (monitor.geo-insights.nl, monitoring_module) was retired on 2026-12-26 and is no longer part of this setup.
 
 ## Quick Start
 
@@ -11,7 +13,6 @@ bash setup-server.sh
 # Then as geo user:
 cd /opt/geo-insights
 nano connector.env    # paste env vars from Render
-nano monitoring.env   # paste env vars from Render
 docker compose up -d
 ```
 
@@ -19,13 +20,12 @@ docker compose up -d
 
 | File | Purpose |
 |------|---------|
-| `docker-compose.yml` | Caddy + connector + monitoring |
+| `docker-compose.yml` | Caddy + connector |
 | `Caddyfile` | Reverse proxy with auto Let's Encrypt |
 | `deploy.sh` | Pull + build + restart (webhook or manual) |
 | `webhook.py` | GitHub push webhook listener (port 9000) |
 | `setup-server.sh` | Initial server provisioning |
 | `connector.env` | Connector env vars (not committed) |
-| `monitoring.env` | Monitoring env vars (not committed) |
 | `frost/` | FROST's database (other server): the index `OBS_DS_PHENTIME`, see below |
 
 ## Manual Deploy
@@ -39,7 +39,6 @@ ssh geo@<IP> "cd /opt/geo-insights && ./deploy.sh"
 ```bash
 # Health checks
 curl https://connector.geo-insights.nl/health
-curl https://monitor.geo-insights.nl/health
 
 # Source freshness
 curl https://connector.geo-insights.nl/connector/freshness

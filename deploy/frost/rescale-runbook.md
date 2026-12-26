@@ -350,8 +350,7 @@ loop runs in production (`BACKGROUND_WORKERS`) was UNKNOWN. **Checked 2026-12-22
 `BACKGROUND_WORKERS=off` on `geo-insights-api-52` (platform staging, the only platform
 deployment), so the alert engine does not run at all and the tail risk does not apply.
 
-Monitoring's own legacy alert loop is off: `ALERTS_ENABLED=false` and
-`MAINTENANCE_ENABLED=false` on `geo-insights-monitoring-1`, **checked 2026-12-22**.
+The legacy Monitor (`geo-insights-monitoring-1`) was retired on 2026-12-26; its alert loop was already off (`ALERTS_ENABLED=false`, `MAINTENANCE_ENABLED=false`, checked 2026-12-22).
 
 **2.6 — Make the two compose changes now, days early, not in the window.** They were first
 written as a step inside the window. That is wrong for the one that matters:
