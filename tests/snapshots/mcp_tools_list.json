@@ -487,7 +487,32 @@
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "description": "Average personal income per inhabitant of the buurt, in thousands of euro (see avg_income_unit): 31.4 is EUR 31,400"
+        },
+        "avg_income_unit": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The unit of avg_income, as CBS gives it; null when avg_income is null"
+        },
+        "avg_income_source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The CBS table avg_income comes from and its year (2023 or 2024: which one is not known per buurt here); null when avg_income is null"
         },
         "last_updated": {
           "anyOf": [
@@ -565,6 +590,18 @@
                 }
               ],
               "default": null
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "With status no_data: why, in words"
             }
           },
           "required": [
@@ -2110,6 +2147,18 @@
               ],
               "type": "string"
             },
+            "validity_warning": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Set on a rule with validity unknown when another rule of the same document has expired (e.g. the scheme's subsidy ceiling for 2021/2022): the rule is possibly expired, with the reason. validity stays unknown, because the rule has no end date of its own. Mention it whenever you show the rule, and do not present it as open"
+            },
             "issuer_level": {
               "default": "unknown",
               "description": "Who issued the document: the catalogue's own issuer_level, else its official publication type: gemeente (gmb-, the municipality's own rule), provincie (prb-), waterschap (wsb-), rijk (stcrt-); unknown when neither says. Present rules of other authorities as such, not as the municipality's own",
@@ -2180,6 +2229,18 @@
           "default": false,
           "description": "More requirements are on record than were returned: raise limit or filter by measure_slug",
           "type": "boolean"
+        },
+        "validity_note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set when the check for possibly expired rules could not run: then no rule with validity unknown carries validity_warning, whether it is possibly expired or not. Say so"
         },
         "last_updated": {
           "anyOf": [
@@ -2689,6 +2750,23 @@
                 }
               ],
               "default": null
+            },
+            "empty": {
+              "default": false,
+              "description": "True when the source has no stations at all (station_count 0): it is registered here but has nothing to read, anywhere. Do not present it as a working source",
+              "type": "boolean"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Why the source is empty, in words; null when it is not"
             }
           },
           "required": [

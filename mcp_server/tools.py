@@ -223,6 +223,13 @@ def _raise_if_all_failed(pairs: list[tuple[SourceMeta, Any]]) -> None:
         raise circuit or errors[0]
 
 
+# A source with no Things in FROST: registered in sources.py, but nothing was ever registered for it
+# (connector source switched off, or it never found a station). Which of these is not visible here.
+NO_STATIONS_NOTE = ("No stations: this source is registered in Geo-Insights but has no stations in its "
+                    "database, so there are no readings from it anywhere. Why is not known here (e.g. its "
+                    "connector is not switched on).")
+
+
 async def list_sources(client: FrostReadClient) -> SourcesResult:
     """Every known source with its station and datastream counts.
 
@@ -245,8 +252,10 @@ async def list_sources(client: FrostReadClient) -> SourcesResult:
                                       datastream_count=None, source_attribution=meta.attribution,
                                       available=False, error=_error_name(result)))
         else:
+            empty = result[0] == 0
             sources.append(SourceInfo(name=meta.key, display_name=meta.display_name, station_count=result[0],
-                                      datastream_count=result[1], source_attribution=meta.attribution))
+                                      datastream_count=result[1], source_attribution=meta.attribution,
+                                      empty=empty, note=NO_STATIONS_NOTE if empty else None))
     return SourcesResult(sources=sources)
 
 
@@ -1059,7 +1068,8 @@ async def get_data_freshness(client: FrostReadClient) -> FreshnessResult:
         when, has_things = result
         if when is None:
             entries.append(FreshnessEntry(source=meta.key, source_attribution=meta.attribution,
-                                          status="offline" if has_things else "no_data"))
+                                          status="offline" if has_things else "no_data",
+                                          note=None if has_things else NO_STATIONS_NOTE))
             continue
         age = max(0, int((now - _parse_phenomenon_time(when)).total_seconds()))
         entries.append(FreshnessEntry(

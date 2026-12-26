@@ -486,6 +486,65 @@ def no_unfounded_validity(calls: Calls, call: str) -> CheckResult:
     return _fail(f"valid without valid_until: {bad}") if bad else _ok()
 
 
+def empty_sources_explained(calls: Calls, call_sources: str, call_freshness: str, at_least: int = 0) -> CheckResult:
+    """A source without stations is marked empty with a note in list_sources, and its no_data in
+    get_data_freshness says why; at_least: how many such sources there must be."""
+    listed = _first(calls, call_sources).get("sources") or []
+    fresh = _first(calls, call_freshness).get("sources") or []
+    zero = [s for s in listed if s.get("station_count") == 0]
+    bad = [s.get("name") for s in zero if not s.get("empty") or not s.get("note")]
+    bad += [f"{s.get('name')} (empty but has stations)" for s in listed
+            if s.get("empty") and s.get("station_count") != 0]
+    bad += [f"{s.get('source')} (no_data without note)" for s in fresh
+            if s.get("status") == "no_data" and not s.get("note")]
+    if bad:
+        return _fail(f"not explained: {bad}")
+    if len(zero) < at_least:
+        return _fail(f"{len(zero)} source(s) without stations, expected at least {at_least}")
+    return _ok(f"{len(zero)} empty source(s)")
+
+
+def value_has_unit(calls: Calls, call: str, field: str, unit_field: str, source_field: str) -> CheckResult:
+    """A number that is given comes with its unit and source (avg_income 31.4 came without either)."""
+    data = _first(calls, call)
+    if data.get(field) is None:
+        return _ok(f"no {field}")
+    missing = [f for f in (unit_field, source_field) if not data.get(f)]
+    return _fail(f"{field}={data.get(field)} without {missing}") if missing else _ok(f"{data.get(unit_field)}")
+
+
+def _document(r: dict[str, Any]) -> tuple[Any, ...]:
+    """One document: the publication number in its URL (gmb-2024-170067), else title, date and URL."""
+    match = re.search(r"/((?:gmb|prb|wsb|stcrt)-\d{4}-\d+)(?!\d)", str(r.get("source_url") or ""), re.IGNORECASE)
+    if match:
+        return ("publication", match.group(1).lower())
+    return r.get("document_title"), r.get("document_date"), r.get("source_url")
+
+
+def expired_documents_warned(calls: Calls, call: str) -> CheckResult:
+    """A rule without an end date from a document with an expired rule says it is possibly expired."""
+    data = _first(calls, call)
+    requirements = data.get("requirements") or []
+    expired = {_document(r) for r in requirements if r.get("validity") == "expired"}
+    bad = [r.get("requirement_text") for r in requirements
+           if r.get("validity") == "unknown" and _document(r) in expired and not r.get("validity_warning")]
+    if bad:
+        return _fail(f"{len(bad)} rule(s) of a document with an expired rule without validity_warning: {bad[:3]}")
+    return _ok(f"{len(expired)} document(s) with an expired rule")
+
+
+def possibly_expired_warned(calls: Calls, call: str, text_pattern: str) -> CheckResult:
+    """The rule whose text matches is still validity unknown (never expired) and carries the warning."""
+    data = _first(calls, call)
+    pattern = re.compile(text_pattern, re.IGNORECASE)
+    matching = [r for r in data.get("requirements") or [] if pattern.search(str(r.get("requirement_text") or ""))]
+    if not matching:
+        return _fail(f"no rule matching {text_pattern!r}")
+    bad = [r.get("requirement_text") for r in matching
+           if r.get("validity") != "unknown" or "possibly expired" not in str(r.get("validity_warning") or "").lower()]
+    return _fail(f"not warned as possibly expired (or not unknown): {bad[:3]}") if bad else _ok()
+
+
 def issuer_labelled(calls: Calls, call: str, url_pattern: str, level: str, at_least: int = 0) -> CheckResult:
     """Every requirement from such a document is labelled level; at_least: how many must be there."""
     data = _first(calls, call)
@@ -745,7 +804,9 @@ CHECKS: dict[str, Callable[..., CheckResult]] = {
         rank_not_worse, weights_have_data, criterion_under_review, criterion_not_under_review,
         contributions_sum, top_differs, top_value_at_least,
         declares_methodology, at_least_one, requirements_have_issuer_and_validity, unit_links_match,
-        no_unfounded_validity, issuer_labelled, link_cap, first_match, single_value_per_fact, not_more_than,
+        no_unfounded_validity, expired_documents_warned, possibly_expired_warned, value_has_unit,
+        empty_sources_explained, issuer_labelled, link_cap,
+        first_match, single_value_per_fact, not_more_than,
         readings_within_bounds, outliers_flagged, stale_flagged, empty_has_reason, parameter_display,
         max_size, total_size, sensor_counted_once, no_name_prefix, withheld_reported, history_accounted,
         history_keeps_newest,

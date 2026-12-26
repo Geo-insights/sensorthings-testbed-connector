@@ -61,6 +61,9 @@ questions:
     checks:
       - {id: q1.context_resolves, fn: context_resolves, severity: blocker,
          params: {call: context, gemeente_code: GM0344, buurt_contains: Lombok}}
+      # avg_income 31.4 came without a unit: CBS gives it in x 1 000 euro per inhabitant.
+      - {id: q1.income_has_unit, fn: value_has_unit, severity: major,
+         params: {call: context, field: avg_income, unit_field: avg_income_unit, source_field: avg_income_source}}
       - {id: q1.costs_carry_units, fn: costs_carry_units, severity: blocker, params: {call: rank}}
       - {id: q1.feasibility_not_claimed, fn: feasibility_not_claimed, severity: blocker, params: {call: rank}}
       - {id: q1.site_declared, fn: site_declared, severity: blocker, params: {call: rank_site}}
@@ -123,6 +126,13 @@ questions:
          params: {call: all, unit_pattern: "boom|tree",
                   allowed_measures: ["Street Trees (Large Canopy)", "Tree Trench"]}}
       - {id: q3.no_unfounded_validity, fn: no_unfounded_validity, severity: major, params: {call: all}}
+      # A scheme whose 2021/2022 subsidy ceiling has expired: its other rules (no end date of their
+      # own) are possibly expired, never presented as open, and still validity unknown.
+      - {id: q3.expired_documents_warned, fn: expired_documents_warned, severity: major, params: {call: all}}
+      # Offline only: the fakes seed the ceiling, linked to blue-roof and not to the green roof
+      # asked about, so the warning must come from all of the document's rules.
+      - {id: q3.roof_possibly_expired, fn: possibly_expired_warned, severity: major, modes: [offline],
+         params: {call: roof, text_pattern: "groenoppervlak op daken"}}
 
   - id: q4
     question: "Welke subsidies en regels gelden in Utrecht, en welke daarvan komen van de provincie?"
@@ -284,3 +294,17 @@ questions:
       # ranking.REFERENCE_VALUES); it was 53 on 2026-12-10, before the measure_miner#37 recompute.
       - {id: q10.top_biodiversity_at_least_median, fn: top_value_at_least, severity: minor,
          params: {call: bio, criterion: biodiversity, minimum: 58}}
+
+  - id: q11
+    question: "Welke sensorbronnen leveren data, en hoe actueel?"
+    calls:
+      - {id: sources, tool: list_sources, args: {}}
+      - {id: freshness, tool: get_data_freshness, args: {}}
+    checks:
+      # Meet je Stad and Levellog were listed with station_count 0 and no word more, as if they
+      # worked. A source without stations is marked empty with a note, here and in freshness.
+      - {id: q11.empty_sources_explained, fn: empty_sources_explained, severity: major,
+         params: {call_sources: sources, call_freshness: freshness}}
+      # Offline only: the fakes have no station for meet_je_stad, levellog and others.
+      - {id: q11.empty_sources_seeded, fn: empty_sources_explained, severity: major, modes: [offline],
+         params: {call_sources: sources, call_freshness: freshness, at_least: 2}}
