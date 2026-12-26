@@ -377,6 +377,134 @@ async def test_a_rule_about_something_else_is_not_given_for_a_measure():
     assert result.count == 2
 
 
+def _expired_query(params: dict) -> bool:
+    return str(params.get("valid_until", "")).startswith("lt.")
+
+
+def _policy_client(main_rows: list[dict], expired_rows: list[dict]) -> AsyncMock:
+    """A fake that answers the main query and the separate expired-rules query apart."""
+    async def get(table, *, schema="bgi_catalog", params=None):
+        return expired_rows if _expired_query(params or {}) else main_rows
+
+    client = AsyncMock()
+    client.get.side_effect = get
+    return client
+
+
+_CEILING = "Subsidieplafond 2021/2022 bedraagt EUR 500.000"
+
+
+@pytest.mark.asyncio
+async def test_rules_of_a_document_with_an_expired_rule_are_possibly_expired():
+    """A 2021/2022 subsidy ceiling had expired, the scheme's other rules (no end date) looked open."""
+    rows = [_policy_row(_CEILING, None, valid_until="2022-12-31", applies_to="whole_scheme"),
+            _policy_row("Subsidie groen dak EUR 30/m2", "Extensive green roof"),
+            _policy_row("Eigen regel", "Green roof", source_url="https://example.test/gmb-2024-9",
+                        document_title="Andere regeling")]
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, rows[:1]), "GM0599")
+    rules = {r.requirement_text: r for r in result.requirements}
+    roof = rules["Subsidie groen dak EUR 30/m2"]
+    assert roof.validity == "unknown"  # never set to expired: it has no end date of its own
+    assert roof.validity_warning is not None
+    assert "possibly expired" in roof.validity_warning.lower()
+    assert "2022-12-31" in roof.validity_warning and "Subsidieplafond" in roof.validity_warning
+    assert rules[_CEILING].validity == "expired" and rules[_CEILING].validity_warning is None
+    assert rules["Eigen regel"].validity_warning is None  # another document
+
+
+@pytest.mark.asyncio
+async def test_the_warning_holds_when_the_expired_rule_is_filtered_out_of_the_answer():
+    """Asked for one measure, the expired ceiling (linked to no or another measure) is not in the
+    main read: the warning comes from the separate read of the municipality's expired rules."""
+    roof = _policy_row("Subsidie groen dak EUR 30/m2", "Extensive green roof")
+    ceiling = _policy_row(_CEILING, None, valid_until="2022-12-31")
+    client = _policy_client([roof], [ceiling])
+    result = await catalog_tools.get_policy_requirements(client, "GM0599", "extensive-green-roof",
+                                                         issuer="gemeente", limit=1)
+    (rule,) = result.requirements
+    assert rule.validity == "unknown" and rule.validity_warning is not None
+    assert "2022-12-31" in rule.validity_warning
+    expired_params = next(c.kwargs["params"] for c in client.get.call_args_list
+                          if _expired_query(c.kwargs["params"]))
+    # The expired read is not narrowed by measure, issuer or applies_to.
+    assert expired_params["gemeente_code"] == "eq.GM0599"
+    assert not any(k.startswith("bgi_measures") for k in expired_params)
+    assert "or" not in expired_params and "!inner" not in expired_params["select"]
+
+
+@pytest.mark.asyncio
+async def test_valid_and_dated_rules_get_no_warning():
+    rows = [_policy_row(_CEILING, None, valid_until="2022-12-31"),
+            _policy_row("Loopt nog", "Green roof", valid_until="2999-01-01")]
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, rows[:1]), "GM0599")
+    assert all(r.validity_warning is None for r in result.requirements)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_expired_read_leaves_the_answer_as_it_was():
+    """Before mcp_04 there is no valid_until column: that filter is a 400, not a failed call."""
+    import httpx
+    roof = _policy_row("Subsidie groen dak", "Extensive green roof")
+
+    async def get(table, *, schema="bgi_catalog", params=None):
+        if _expired_query(params or {}):
+            request = httpx.Request("GET", "https://example.test")
+            raise httpx.HTTPStatusError("400", request=request, response=httpx.Response(400, request=request))
+        return [roof]
+
+    client = AsyncMock()
+    client.get.side_effect = get
+    result = await catalog_tools.get_policy_requirements(client, "GM0599")
+    assert result.requirements[0].validity_warning is None
+    # ... but the answer says the check did not run, so no rule looks checked and open.
+    assert result.validity_note is not None and "not checked" in result.validity_note.lower()
+
+
+@pytest.mark.asyncio
+async def test_a_checked_answer_has_no_validity_note():
+    rows = [_policy_row(_CEILING, None, valid_until="2022-12-31"), _policy_row("Subsidie groen dak", "Green roof")]
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, rows[:1]), "GM0599")
+    assert result.validity_note is None
+
+
+_PUB = "https://zoek.officielebekendmakingen.nl/gmb-2024-170067"
+
+
+@pytest.mark.asyncio
+async def test_the_same_publication_number_is_the_same_document():
+    """Rows of one document with a different title or URL form (.html, .pdf) are one document."""
+    ceiling = _policy_row(_CEILING, None, valid_until="2022-12-31", source_url=f"{_PUB}.pdf",
+                          document_title="Subsidieregeling (geconsolideerd)")
+    roof = _policy_row("Subsidie groen dak", "Green roof", source_url=f"{_PUB}.html",
+                       document_title="Subsidieregeling Duurzaam Dak", document_date="2024-03-01")
+    result = await catalog_tools.get_policy_requirements(_policy_client([ceiling, roof], [ceiling]), "GM0599")
+    rules = {r.requirement_text: r for r in result.requirements}
+    assert rules["Subsidie groen dak"].validity_warning is not None
+
+
+@pytest.mark.asyncio
+async def test_another_publication_number_is_another_document():
+    """Same title and date, but another publication: not the same document."""
+    ceiling = _policy_row(_CEILING, None, valid_until="2022-12-31",
+                          source_url="https://zoek.officielebekendmakingen.nl/gmb-2021-1.html")
+    roof = _policy_row("Subsidie groen dak", "Green roof",
+                       source_url="https://zoek.officielebekendmakingen.nl/gmb-2021-2.html")
+    result = await catalog_tools.get_policy_requirements(_policy_client([ceiling, roof], [ceiling]), "GM0599")
+    rules = {r.requirement_text: r for r in result.requirements}
+    assert rules["Subsidie groen dak"].validity_warning is None
+
+
+@pytest.mark.asyncio
+async def test_without_a_publication_number_title_date_and_url_decide():
+    ceiling = _policy_row(_CEILING, None, valid_until="2022-12-31", source_url="https://example.test/regeling.pdf")
+    roof = _policy_row("Subsidie groen dak", "Green roof", source_url="https://example.test/regeling.pdf")
+    other = _policy_row("Andere", "Green roof", source_url="https://example.test/andere.pdf")
+    result = await catalog_tools.get_policy_requirements(_policy_client([ceiling, roof, other], [ceiling]), "GM0599")
+    rules = {r.requirement_text: r for r in result.requirements}
+    assert rules["Subsidie groen dak"].validity_warning is not None
+    assert rules["Andere"].validity_warning is None
+
+
 @pytest.mark.asyncio
 async def test_policy_query_asks_for_every_column():
     """"*" so valid_until shows up once the migration adds it, without breaking before."""
@@ -495,6 +623,28 @@ async def test_context_summary_maps_the_buurt_row():
     assert result.buurt_code == "BU05990110"
     assert result.gemeente_name == "Rotterdam"
     assert result.dist_water_km == pytest.approx(0.1)
+
+
+@pytest.mark.asyncio
+async def test_context_summary_gives_the_income_unit_and_its_years():
+    """avg_income 31.4 came without a unit. CBS 85984NED/85618NED: x 1 000 euro per inhabitant;
+    the loader (scripts/build_cbs_buurt_indicators_sql.py) keeps it as is (factor 1.0)."""
+    client = AsyncMock()
+    client.rpc.return_value = [{"buurt_code": "BU03440123", "gemeente_code": "GM0344", "avg_income": 31.4}]
+    result = await catalog_tools.get_context_summary(client, 52.09, 5.10)
+    assert result.avg_income == 31.4  # the value is unchanged
+    assert result.avg_income_unit == "x 1 000 EUR per inhabitant"
+    assert result.avg_income_source is not None
+    assert "2023 or 2024" in result.avg_income_source
+    assert "85984NED" in result.avg_income_source and "85618NED" in result.avg_income_source
+
+
+@pytest.mark.asyncio
+async def test_context_summary_without_an_income_gives_no_unit():
+    client = AsyncMock()
+    client.rpc.return_value = [{"buurt_code": "BU03440123", "gemeente_code": "GM0344", "avg_income": None}]
+    result = await catalog_tools.get_context_summary(client, 52.09, 5.10)
+    assert result.avg_income is None and result.avg_income_unit is None and result.avg_income_source is None
 
 
 @pytest.mark.asyncio
@@ -823,7 +973,8 @@ async def test_the_issuer_filter_narrows_the_read_and_checks_each_rule():
     result = await catalog_tools.get_policy_requirements(client, "GM0344", issuer="provincie")
     assert [r.requirement_text for r in result.requirements] == ["Provinciale regel"]
     assert result.issuer_counts == {"provincie": 1} and result.issuer_level == "provincie"
-    assert client.get.call_args.kwargs["params"]["or"] == \
+    # The first read is the policy read; a second one fetches the expired rules (no "or" there).
+    assert client.get.call_args_list[0].kwargs["params"]["or"] == \
         "(issuer_level.eq.provincie,document_identifier.like.prb-*,source_url.like.*/prb-*)"
 
 
@@ -864,7 +1015,8 @@ async def test_policy_rows_with_and_without_the_issuer_level_column():
         ("Waterschapskeur", "waterschap"), ("Oude rij", "waterschap")]
     result = await catalog_tools.get_policy_requirements(client, "GM0344", issuer="waterschap")
     assert [r.requirement_text for r in result.requirements] == ["Waterschapskeur", "Oude rij"]
-    assert client.get.call_args.kwargs["params"]["or"] == \
+    # The policy read of this call (the expired-rules read follows it).
+    assert client.get.call_args_list[-2].kwargs["params"]["or"] == \
         "(issuer_level.eq.waterschap,document_identifier.like.wsb-*,source_url.like.*/wsb-*)"
 
 

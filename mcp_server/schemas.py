@@ -21,6 +21,11 @@ class SourceInfo(BaseModel):
     source_attribution: str
     available: bool = Field(default=True, description="False when this source could not be queried just now")
     error: str | None = None
+    empty: bool = Field(
+        default=False,
+        description="True when the source has no stations at all (station_count 0): it is registered here but "
+                    "has nothing to read, anywhere. Do not present it as a working source")
+    note: str | None = Field(default=None, description="Why the source is empty, in words; null when it is not")
 
 
 class SourcesResult(BaseModel):
@@ -174,6 +179,7 @@ class FreshnessEntry(BaseModel):
         default=None, description="Past this age the source counts as offline (24 hours for most sources)")
     delay_note: str | None = Field(default=None, description="Why this source publishes late, when it does")
     error: str | None = None
+    note: str | None = Field(default=None, description="With status no_data: why, in words")
 
 
 class FreshnessResult(BaseModel):
