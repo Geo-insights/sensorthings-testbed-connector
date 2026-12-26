@@ -1147,6 +1147,118 @@ async def test_unknown_issuers_are_filtered_after_the_read():
     assert "or" not in client.get.call_args.kwargs["params"]
 
 
+_OB = "https://zoek.officielebekendmakingen.nl"
+
+
+def _validity_mix() -> tuple[list[dict], list[dict]]:
+    """Every validity band, for the municipality and the province, read expired first (as the
+    type order delivered Rotterdam's 2020/2021 incentives before its 2024 rules). Main rows and
+    the rows the expired-rules read returns."""
+    ceiling = _policy_row("A plafond", None, valid_until="2022-12-31", source_url=f"{_OB}/gmb-2021-1.html")
+    prov_old = _policy_row("P verlopen", "Rain Garden", valid_until="2023-01-01", source_url=f"{_OB}/prb-2025-5.html")
+    rows = [
+        ceiling,
+        prov_old,
+        _policy_row("A dak", "Green Roof", source_url=f"{_OB}/gmb-2021-1.html"),  # possibly expired
+        _policy_row("B plan", "Wadi", probably_ended_from="2024-01-01", validity_source=_WATERPLAN,
+                    source_url=f"{_OB}/gmb-2024-2.html"),  # probably expired
+        _policy_row("C open", "Wadi", source_url=f"{_OB}/gmb-2024-3.html"),  # unknown, no warning
+        _policy_row("P geldig", "Rain Garden", valid_until="2999-01-01", source_url=f"{_OB}/prb-2025-5.html"),
+        _policy_row("D geldig", "Green Roof", valid_until="2999-01-01", source_url=f"{_OB}/gmb-2025-4.html"),
+    ]
+    return rows, [ceiling, prov_old]
+
+
+@pytest.mark.asyncio
+async def test_current_rules_come_first_within_each_issuer():
+    """Rotterdam 2026-12-26: 15 expired 2021 rules came first. Within an issuer: valid, unknown,
+    probably/possibly expired, expired; the municipality's own rules still before the province's."""
+    rows, expired = _validity_mix()
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, expired), "GM0599")
+    assert [(r.requirement_text, r.issuer_level, r.validity) for r in result.requirements] == [
+        ("D geldig", "gemeente", "valid"),
+        ("C open", "gemeente", "unknown"),
+        ("A dak", "gemeente", "unknown"),    # possibly expired; read before B plan, so first
+        ("B plan", "gemeente", "unknown"),   # probably expired
+        ("A plafond", "gemeente", "expired"),
+        ("P geldig", "provincie", "valid"),
+        ("P verlopen", "provincie", "expired"),
+    ]
+    warned = [r.requirement_text for r in result.requirements if r.validity_warning]
+    assert warned == ["A dak", "B plan"]
+    assert result.issuer_counts == {"gemeente": 5, "provincie": 2}
+    assert (result.truncated, result.expired_left_out) == (False, 0)
+    # With measure_slug the same order (the fake ignores the filter; the sort runs after the read).
+    by_slug = await catalog_tools.get_policy_requirements(_policy_client(rows, expired), "GM0599",
+                                                          measure_slug="green-roof")
+    assert [r.requirement_text for r in by_slug.requirements] == [
+        r.requirement_text for r in result.requirements]
+
+
+@pytest.mark.asyncio
+async def test_the_limit_cuts_expired_rules_first_and_counts_them():
+    rows, expired = _validity_mix()
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, expired), "GM0599", limit=3)
+    assert [r.requirement_text for r in result.requirements] == ["D geldig", "C open", "A dak"]
+    assert (result.count, result.truncated) == (3, True)
+    # B plan (probably expired) is left out too, but has no end date: only the two proven ends count.
+    assert result.expired_left_out == 2
+    assert result.issuer_counts == {"gemeente": 5, "provincie": 2}  # before limit, as before
+
+
+@pytest.mark.asyncio
+async def test_no_expired_count_when_the_read_was_cut(monkeypatch: pytest.MonkeyPatch):
+    """When the row cap cuts the read, rules never read (current ones too) are not counted, so
+    expired_left_out is None rather than a count that could say every rule not shown has expired."""
+    monkeypatch.setattr(catalog_tools, "_POLICY_ROW_CAP", 3)
+    rows, expired = _validity_mix()  # 7 rows: more than the cap
+    result = await catalog_tools.get_policy_requirements(_policy_client(rows, expired), "GM0599", limit=1)
+    assert (result.count, result.truncated, result.expired_left_out) == (1, True, None)
+    # The cap alone, without the limit, also gives None.
+    whole = await catalog_tools.get_policy_requirements(_policy_client(rows, expired), "GM0599")
+    assert (whole.truncated, whole.expired_left_out) == (True, None)
+
+
+@pytest.mark.asyncio
+async def test_the_issuer_filter_keeps_current_rules_first():
+    rows, expired = _validity_mix()
+    client = _policy_client(rows, expired)  # the fake ignores the filter; the tool re-checks
+    result = await catalog_tools.get_policy_requirements(client, "GM0599", issuer="provincie")
+    assert [r.requirement_text for r in result.requirements] == ["P geldig", "P verlopen"]
+    assert result.issuer_counts == {"provincie": 2}
+    cut = await catalog_tools.get_policy_requirements(client, "GM0599", issuer="provincie", limit=1)
+    assert [r.requirement_text for r in cut.requirements] == ["P geldig"]
+    assert (cut.truncated, cut.expired_left_out) == (True, 1)
+
+
+@pytest.mark.asyncio
+async def test_within_a_band_the_read_order_by_type_and_newest_document_stays():
+    """Rotterdam's rows as read (type, then newest document): the 2024 rules without an end date
+    now lead, in their own type order, and the expired rules follow in theirs."""
+    def rule(text: str, kind: str, date: str, valid_until: str | None, pub: str) -> dict:
+        return _policy_row(text, "Green Roof", valid_until=valid_until, requirement_type=kind,
+                           document_date=date, source_url=f"{_OB}/{pub}.html")
+
+    rows = [rule(f"Subsidie {i}", "incentive", "2021-12-29", "2023-06-30", "gmb-2021-479044") for i in range(3)]
+    rows += [rule("Subsidie 2020", "incentive", "2020-12-09", "2021-12-31", "gmb-2020-323796"),
+             rule("Plicht 2024 a", "mandate", "2024-04-17", None, "gmb-2024-170067"),
+             rule("Plicht 2024 b", "mandate", "2024-04-17", None, "gmb-2024-170067"),
+             rule("Plicht 2021", "mandate", "2021-12-29", "2023-06-30", "gmb-2021-479044"),
+             rule("Advies 2024", "recommendation", "2024-04-17", None, "gmb-2024-170067")]
+    expired = [r for r in rows if r.get("valid_until")]
+    client = _policy_client(rows, expired)
+    result = await catalog_tools.get_policy_requirements(client, "GM0599", limit=5)
+    assert [r.requirement_text for r in result.requirements] == [
+        "Plicht 2024 a", "Plicht 2024 b", "Advies 2024", "Subsidie 0", "Subsidie 1"]
+    assert all(r.validity_warning is None for r in result.requirements[:3])  # another document
+    assert (result.truncated, result.expired_left_out) == (True, 3)
+    full = await catalog_tools.get_policy_requirements(client, "GM0599", limit=100)
+    assert [r.requirement_text for r in full.requirements][3:] == [
+        "Subsidie 0", "Subsidie 1", "Subsidie 2", "Subsidie 2020", "Plicht 2021"]
+    # The read keeps its type order; current rules go first after it (see catalog_tools).
+    assert client.get.call_args_list[0].kwargs["params"]["order"] == "requirement_type,document_date.desc"
+
+
 @pytest.mark.asyncio
 async def test_an_unknown_issuer_level_is_an_error():
     client = AsyncMock()

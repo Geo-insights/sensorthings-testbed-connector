@@ -241,7 +241,9 @@ class PolicyResult(BaseModel):
                                                                        "(None: every issuer)")
     requirements: list[PolicyRequirement] = Field(
         description="The municipality's own rules (issuer_level gemeente) first, then those of other "
-                    "authorities (provincie, waterschap, rijk, unknown); within each, by type and newest first")
+                    "authorities (provincie, waterschap, rijk, unknown). Within each, current rules first: "
+                    "validity valid, then unknown, then unknown with a validity_warning (probably or possibly "
+                    "expired), then expired; within those, by type and newest document first")
     issuer_counts: dict[str, int] = Field(
         default_factory=dict,
         description="Requirements found per issuer_level, before limit: how many are the municipality's own "
@@ -250,6 +252,13 @@ class PolicyResult(BaseModel):
     truncated: bool = Field(
         default=False,
         description="More requirements are on record than were returned: raise limit or filter by measure_slug",
+    )
+    expired_left_out: int | None = Field(
+        default=0,
+        description="How many of the requirements left out by limit have expired (validity expired). When it "
+                    "equals the number left out (issuer_counts added up, minus count), every rule not shown "
+                    "has expired: say so rather than suggest a higher limit for current rules. None when more "
+                    "rules are on record than could be read (then the left-out rules are not all known)",
     )
     validity_note: str | None = Field(
         default=None,

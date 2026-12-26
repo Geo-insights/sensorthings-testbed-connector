@@ -12,6 +12,36 @@ under "After the #52 review", which change the login model of Phase 1.
 | `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
 | `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
 
+## 1.6.4: current policy rules first (26 Dec 2026)
+
+Seen live on 26 Dec 2026, after #97 was deployed: Rotterdam's answer (GM0599, default limit 20)
+held only expired rules. Code only; no data touched.
+
+- **`get_policy_requirements`**: within each issuer (the municipality's own rules still first),
+  current rules come first: `validity` valid, then unknown, then unknown with a
+  `validity_warning` (probably or possibly expired), then expired. Within each of those the order
+  is as before: by type, newest document first. Before, the type order alone decided, and
+  `incentive` sorts before `mandate`: Rotterdam's 31 expired 2020/2021 subsidy rules came before
+  its 9 rules of 2024 (no end date), so the 20 shown were 15 expired rules of 2021 and 5 of 2020.
+  Now the 9 come first, then 11 of the 2021 rules.
+- **New in the answer**: `expired_left_out`, how many of the rules the limit left out have
+  expired. Rotterdam: 30 left out, all 30 expired. It is `null` when the read hit its cap of
+  1,000 rows (then rules that were never read, current ones too, are not counted; five
+  municipalities hit the cap today). `issuer_counts` and `truncated` are unchanged.
+- When the check for possibly expired rules cannot run (`validity_note` set), a rule that is
+  really possibly expired has no `validity_warning` and is sorted with the other unknown rules.
+- Issuer before validity, checked on production: Utrecht (GM0344) has 67 valid provincial rules
+  and 78 of its own without an end date. Validity first would fill the default 20 with the
+  province's rules. No municipality has expired rules of its own next to current rules of
+  another authority, so the issuer order hides no current rule today.
+- The database read keeps its order (type, newest document) and its cap of 1,000 rows.
+  Ordering it by `valid_until` was checked and not done: nulls first would cut Eindhoven's
+  (GM0772) 10 valid rows behind its 4,374 rows without an end date; nulls last would read GM1724's
+  1,208 expired rows before its 435 rows without one (rows, not rules: one rule has a row per
+  linked measure).
+- Version 1.6.4 in `server.json`; the tools/list snapshot changes with the descriptions and the
+  new output field. Registry publish: owner.
+
 ## 1.6.3: a value without a confirmed source is "low" at most (24 Dec 2026)
 
 From Iust's MCP test of 24 Dec 2026 (point 5). Code only; no data touched.
