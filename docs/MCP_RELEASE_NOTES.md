@@ -12,6 +12,28 @@ under "After the #52 review", which change the login model of Phase 1.
 | `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
 | `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
 
+## 1.6.2: freshness by each source's own delay (24 Dec 2026)
+
+From Iust's MCP test of 24 Dec 2026 (points 3 and 4). Code only; no data touched.
+
+- **`get_data_freshness`**: a source is judged by its normal delay (`mcp_server/sources.py`),
+  not by one 1-hour/24-hour rule. Fresh within: 1 hour for KNMI, Sensor.Community, Ohnics and
+  TGV; 3 hours for Luchtmeetnet and Meet je Stad; 6 hours for Samen Meten and Levellog;
+  90 days for BRO groundwater. Offline after 24 hours, BRO after 365 days. Each entry now
+  carries `fresh_within_seconds`, `offline_after_seconds` and, for slow sources, `delay_note`.
+  Before, Luchtmeetnet and Samen Meten read stale an hour after their last value, which is
+  normal for them.
+- **The latest date, however old.** A source with nothing in the last 24 hours is looked up
+  in its Datastreams (`phenomenonTime`, which FROST keeps as the span of the observations;
+  at most 6 pages of 1,000, no Observations query). Before, Kafka (last value 27 Nov) and
+  BRO (488 stations, newest level 9 Dec) showed `latest_observation: null`, as if FROST held
+  nothing. Checked on production 24 Dec: a page takes about 0.05 s.
+- **`get_latest_readings`**: the `stale` flag uses the source's offline limit, so a BRO level
+  of a few weeks is no longer flagged; one older than a year is. The empty-result message
+  names a source's last date when it is offline.
+- Version 1.6.2 in `server.json`; the tools/list snapshot changes with the descriptions and
+  the new output fields. Registry publish: owner.
+
 ## 1.6.1: category permeable_surfaces (17 Dec 2026)
 
 Fix 15 of the Provincie Zuid-Holland walkthrough, owner decisions of 17 Dec 2026. Platform
