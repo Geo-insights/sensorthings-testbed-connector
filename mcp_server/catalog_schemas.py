@@ -58,7 +58,9 @@ class PerformanceParam(BaseModel):
     value_min: float | None = None
     value_max: float | None = None
     unit: str | None = None
-    confidence: str | None = None
+    confidence: str | None = Field(
+        default=None, description="high, medium, literature_coefficient, low or estimated. A value whose source "
+                                  "the catalogue cannot confirm counts as low at most")
     region: str | None = Field(default=None, description="Where the value was measured or published (NL, US, ...)")
     source: str | None = Field(
         default=None, description="Title of the source. Null when the value has several (see other_values) or the "
