@@ -350,6 +350,9 @@ def test_partitions_check_runs_on_the_frost_server_only(monkeypatch: pytest.Monk
     monkeypatch.setattr(sh, "run", lambda *cmd: "1" if cmd[0] == "docker" and "exec" in cmd else "")
     monkeypatch.setattr(sh, "STATE_FILE", tmp_path / "state")
     monkeypatch.setattr(sh, "PARTITION_STATUS", tmp_path / "partitions.json")
+    monkeypatch.setattr(sh, "RETENTION_STATUS", tmp_path / "retention.json")
+    monkeypatch.setattr(sh, "UPKEEP_CONF", tmp_path / "frost-upkeep.conf")
+    monkeypatch.setattr(sh, "KEEPLIST_CRON", tmp_path / "frost-keeplist-sync")
     monkeypatch.setattr(sh, "container_problems", lambda role, listing: [])
     commands: list[Any] = []
 
@@ -363,6 +366,8 @@ def test_partitions_check_runs_on_the_frost_server_only(monkeypatch: pytest.Monk
         sql_seen.append(sql)
         if sql == sh.PARTITION_QUERY:
             return _slices(48.6)
+        if sql == sh.RETENTION_QUERY:
+            return _catalog(schema=False)
         return "f"
 
     monkeypatch.setattr(sh, "run_sql", run_sql)
@@ -370,17 +375,297 @@ def test_partitions_check_runs_on_the_frost_server_only(monkeypatch: pytest.Monk
     monkeypatch.setattr(sh.time, "time", lambda: NOW)
     os.utime(tmp_path / "partitions.json", (NOW, NOW))
     found, _newest = sh.problems("frost")
-    assert found == [] and sql_seen == [sh.PARTITION_QUERY, sh.FUTURE_ROWS_QUERY]
+    assert found == [] and sql_seen == [sh.PARTITION_QUERY, sh.FUTURE_ROWS_QUERY, sh.RETENTION_QUERY]
     assert (["docker", "logs", "--since", "16m", "frost-frost-db-1"], 60) in commands
 
     def broken(sql: str) -> str:
         raise sh.subprocess.CalledProcessError(1, ["docker"])
 
     monkeypatch.setattr(sh, "run_sql", broken)
-    assert sh.problems("frost")[0] == ["partitions: check failed (CalledProcessError)"]
+    assert sh.problems("frost")[0] == ["partitions: check failed (CalledProcessError)",
+                                       "retention: check failed (CalledProcessError)"]
     sql_seen.clear()
     monkeypatch.setattr(sh, "run_sql", run_sql)
     monkeypatch.setattr(sh, "fetch_json", lambda url: GOOD if url.endswith("/health") else _fresh())
     monkeypatch.setattr(sh, "backup_problems", lambda now: [])
     monkeypatch.setattr(sh, "offsite_problems", lambda now: [])
     assert sh.problems("connector")[0] == [] and sql_seen == []
+
+
+# ---- Sensor.Community retention (plan Part B, 6.4) ----
+
+H = 3600.0
+
+
+def _catalog(schema: bool = True, retired: tuple[str, ...] = (), stage: tuple[str, ...] = (),
+             runs: tuple[dict[str, Any], ...] = (), triggers: tuple[str, ...] = ()) -> str:
+    """As RETENTION_QUERY prints it."""
+    return json.dumps({"schema": schema, "retired": list(retired), "stage": list(stage),
+                       "runs": list(runs), "triggers": list(triggers)})
+
+
+def _run(slice_: str, state: str, started_h: float = 1.0, swapped_h: float | None = None) -> dict[str, Any]:
+    """A geo_retention.runs row; the times are hours before NOW, as epoch seconds."""
+    return {"slice": slice_, "state": state, "started_at": NOW - started_h * H, "copied_at": None,
+            "swapped_at": None if swapped_h is None else NOW - swapped_h * H, "dropped_at": None, "undone_at": None}
+
+
+def _iso(hours_ago: float) -> str:
+    return dt.datetime.fromtimestamp(NOW - hours_ago * H, dt.UTC).isoformat()
+
+
+OK_STATUS = {"result": "OK", "command": "report", "slice": None, "message": "m", "first_run": _iso(500),
+             "last_progress": _iso(30)}
+
+
+def _retention(status: Any = OK_STATUS, catalog: str | None = None, age: float | None = 30.0,
+               auto_on: bool = False) -> list[str]:
+    return sh.retention_problems(status, age, _catalog() if catalog is None else catalog, NOW, auto_on)
+
+
+def test_retention_not_installed_is_silent():
+    """protects=installing this server_health.py before the retention job sends no mail; fails_when=a missing
+    status file or schema mails every 15 minutes before gate G2."""
+    assert _retention(status=None, catalog=_catalog(schema=False), age=None) == []
+    # schema created (G2) but the job not yet run, before automatic mode: still nothing to report
+    assert _retention(status=None, catalog=_catalog(), age=None) == []
+
+
+def test_retention_healthy_is_silent():
+    """protects=a normal week mails nothing, also with a copy, a swap and their change logs under way;
+    fails_when=the check cries wolf and gets ignored; no_claim=SKIP, NOOP and DRYRUN, which are normal."""
+    catalog = _catalog(retired=("OBS_20261222_retired_20270105",), stage=("OBS_20261229_keep", "OBS_OLD_undone_20270110"),
+                       runs=(_run("OBS_20261222", "swapped", 7 * 24, 7 * 24), _run("OBS_20261229", "copying", 2),
+                             _run("OBS_20261215", "dropped", 30 * 24, 22 * 24)),
+                       triggers=("OBS_20261222", "OBS_20261229"))
+    assert _retention(catalog=catalog) == []
+    for result in ("SKIP", "NOOP", "DRYRUN"):
+        assert _retention(status={**OK_STATUS, "result": result}, catalog=catalog, auto_on=True) == []
+
+
+def test_retention_fail_and_stop_are_reported():
+    """protects=a FAIL or STOP, and a FAIL that only SKIPs have followed, reach the mail with the job's message;
+    fails_when=the job stops for a classifier disagreement or a wrong keep list and nobody hears of it."""
+    failed = _retention(status={**OK_STATUS, "result": "FAIL", "command": "swap", "slice": "OBS_20261222",
+                                "message": "x" * 500})
+    assert failed == ["retention: frost-retention failed (swap OBS_20261222): " + "x" * 200]
+    assert _retention(status={**OK_STATUS, "result": "STOP", "command": "copy", "slice": None,
+                              "message": "classifiers disagree"}) == [
+        "retention: frost-retention stopped (copy): classifiers disagree"]
+    assert _retention(status={**OK_STATUS, "result": "SKIP", "unresolved": [
+            {"fail": "keep list changed", "slice": None, "command": None}]}) == [
+        "retention: frost-retention failed or stopped and no run of that week has cleared it since: "
+        "keep list changed"]
+
+
+def test_retention_forgotten_retired_slices_are_reported():
+    """protects=a retired slice nobody dropped (up to 52 GB held) is named after 15 days; fails_when=the phase 4
+    drop is forgotten and the disk fills; a table not named by the job is not ignored."""
+    # NOW is 2027-01-12 09:30Z: 2026-12-28 is 15 whole days ago, 2026-12-27 is 16. A week swapped by hand on
+    # Mon 12-28 after 09:45 is under 8 days old at the 01-05 run and is dropped at 01-12 09:45 (review H4)
+    assert _retention(catalog=_catalog(retired=("OBS_OLD_retired_20261229", "OBS_20261214_retired_20261228"))) == []
+    assert _retention(catalog=_catalog(retired=("OBS_OLD_retired_20261227", "OBS_20261208_retired_20261222"))) == [
+        "retention: retired slice OBS_OLD_retired_20261227 is 16 days old (limit 15; not dropped)",
+        "retention: retired slice OBS_20261208_retired_20261222 is 21 days old (limit 15; not dropped)",
+    ]
+    assert _retention(catalog=_catalog(retired=("OBS_OLD", "OBS_OLD_retired_20261399"))) == [
+        "retention: obs_retired holds OBS_OLD, not named <slice>_retired_<YYYYMMDD>",
+        "retention: obs_retired holds OBS_OLD_retired_20261399, not named <slice>_retired_<YYYYMMDD>",
+    ]
+
+
+def test_retention_stuck_copies_and_leftover_keepers_are_reported():
+    """protects=a copy that never reached its swap, and a keeper or undone slice left in obs_stage, are named;
+    fails_when=obs_stage holds a 50 GB keeper for weeks (it is in no backup) and nobody notices."""
+    assert _retention(catalog=_catalog(stage=("OBS_OLD_keep",), runs=(_run("OBS_OLD", "copied", 71),))) == []
+    assert _retention(catalog=_catalog(stage=("OBS_OLD_keep",), runs=(_run("OBS_OLD", "copied", 73),))) == [
+        "retention: OBS_OLD has been copied for 73 h since its copy began (limit 72)"]
+    assert _retention(catalog=_catalog(runs=(_run("OBS_OLD", "copying", 30),))) == [
+        "retention: OBS_OLD has been copying for 30 h since its copy began (limit 24)"]
+    assert _retention(catalog=_catalog(runs=(_run("OBS_OLD", "swapped", 30, 29),))) == []
+    leftovers = _retention(catalog=_catalog(
+        stage=("OBS_OLD_keep", "OBS_20261222_keep", "scratch", "OBS_20261229_undone_20261228", "OBS_X_undone_soon"),
+        runs=(_run("OBS_OLD", "swapped", 30, 29), _run("OBS_20261229", "undone", 400))))
+    assert leftovers == [
+        "retention: obs_stage holds OBS_OLD_keep with no copy under way (left behind)",
+        "retention: obs_stage holds OBS_20261222_keep with no copy under way (left behind)",
+        "retention: obs_stage holds scratch with no copy under way (left behind)",
+        "retention: obs_stage holds OBS_20261229_undone_20261228, 15 days old (limit 14)",
+        "retention: obs_stage holds OBS_X_undone_soon, of unknown age (limit 14)",
+    ]
+
+
+def test_retention_change_log_triggers_are_reported():
+    """protects=a retention_log trigger that outlives its slice's phase 4, or belongs to no copy or swap, is named;
+    fails_when=every insert into a slice keeps writing to geo_retention.changed for ever."""
+    swapped = _run("OBS_20261222", "swapped", 15 * 24, 14.5 * 24)
+    assert _retention(catalog=_catalog(runs=(swapped,), triggers=("OBS_20261222",))) == [
+        "retention: retention_log trigger on OBS_20261222, swapped 14.5 days ago (limit 14; old slice not dropped)"]
+    assert _retention(catalog=_catalog(runs=(_run("OBS_20261222", "swapped", 14 * 24, 13.9 * 24),),
+                                       triggers=("OBS_20261222",))) == []
+    orphans = _retention(catalog=_catalog(runs=(_run("OBS_20261215", "dropped", 30 * 24, 22 * 24),),
+                                          triggers=("OBS_20261215", "OBS_20261229")))
+    assert orphans == [
+        "retention: retention_log trigger on OBS_20261215, which has no copy or swap under way",
+        "retention: retention_log trigger on OBS_20261229, which has no copy or swap under way",
+    ]
+
+
+def test_retention_a_bad_or_missing_per_source_check_after_a_swap_is_reported():
+    """protects=a swapped week whose per-source check failed, or never ran, is seen before the drop;
+    fails_when=health ignores runs.counts.compare and the only alarm is the drop's STOP a week later."""
+    def swapped(compare: str | None, hours: float) -> dict[str, Any]:
+        return dict(_run("OBS_20261222", "swapped", started_h=hours + 1, swapped_h=hours), compare=compare)
+
+    assert _retention(catalog=_catalog(runs=(swapped("ok", 30),))) == []
+    assert _retention(catalog=_catalog(runs=(swapped("none", 2),))) == []  # the refresh may still run
+    late = _retention(catalog=_catalog(runs=(swapped("none", 7),)))
+    assert len(late) == 1 and "no per-source check" in late[0] and "refresh --slice OBS_20261222" in late[0]
+    bad = _retention(catalog=_catalog(runs=(swapped("bad", 1),)))
+    assert len(bad) == 1 and "per-source check of OBS_20261222 failed" in bad[0]
+    dropped = dict(swapped("bad", 300), state="dropped")
+    assert _retention(catalog=_catalog(runs=(dropped,))) == []
+
+
+def test_retention_an_unresolved_failure_names_its_week():
+    """protects=a failure of each week stays visible while other weeks succeed; fails_when=the slice is lost or one
+    week's failure replaces another's (review H1)."""
+    status = dict(OK_STATUS, unresolved=[
+        {"fail": "STOP: sync is fail", "slice": "OBS_20261222", "command": "drop"},
+        {"fail": "FAIL: undo failed", "slice": "OBS_20261229", "command": "undo"}])
+    found = _retention(status=status)
+    assert len(found) == 2
+    assert "of OBS_20261222 (drop)" in found[0] and "sync is fail" in found[0]
+    assert "of OBS_20261229 (undo)" in found[1] and "undo failed" in found[1]
+
+
+def test_retention_automatic_mode_needs_progress():
+    """protects=after gate G8 a job that stopped finishing runs (or never ran) is mailed within 8 days;
+    fails_when=automatic retention dies quietly and SC rows pile up again; no_claim=before G8 an idle job is normal."""
+    old = {**OK_STATUS, "result": "SKIP", "message": "pg_dump running", "last_progress": _iso(9 * 24)}
+    assert _retention(status=old) == []
+    assert _retention(status=old, auto_on=True) == [
+        "retention: frost-retention has not finished a run for 9.0 days (limit 8; last: SKIP: pg_dump running)"]
+    assert _retention(status={**OK_STATUS, "result": "SKIP", "last_progress": None}, auto_on=True) == [
+        "retention: automatic retention is on but frost-retention has never finished a run (last: SKIP)"]
+    assert _retention(status=None, age=None, auto_on=True) == [
+        f"retention: automatic retention is on but frost-retention has never run (no {sh.RETENTION_STATUS})"]
+    assert _retention(status=None, catalog=_catalog(schema=False), age=None, auto_on=True) == [
+        f"retention: automatic retention is on but frost-retention has never run (no {sh.RETENTION_STATUS})"]
+    assert _retention(status={**OK_STATUS, "last_progress": _iso(10 * 24)}, age=10 * 24, auto_on=True) == [
+        "retention: frost-retention last ran 10.0 days ago (limit 8)",
+        "retention: frost-retention has not finished a run for 10.0 days (limit 8; last: OK: m)"]
+    assert _retention(status={**OK_STATUS, "result": "SKIP", "last_progress": "yesterday"}, auto_on=True) == [
+        "retention: frost-retention status has an unreadable time: yesterday"]
+
+
+@pytest.mark.parametrize(("conf", "expected"), [
+    ("", False),
+    ("retention_execute=on\n", True),
+    ("  retention_execute = on   # since G8\n", True),
+    ("# retention_execute=on\n", False),
+    ("retention_execute=off\n", False),
+    ("retention_execute=on\nretention_execute=off\n", False),
+    ("other=on\nretention_execute=yes\n", False),
+])
+def test_retention_auto_on(conf: str, expected: bool):
+    """protects=automatic mode is read only from an uncommented retention_execute=on; fails_when=a commented or
+    other line switches the 8-day rule on (mail every 15 min) or off (a dead job unseen)."""
+    assert sh.retention_auto_on(conf) is expected
+
+
+def test_retention_query_is_read_only():
+    """protects=the health check never writes to FROST's database and reads only the catalog and geo_retention;
+    fails_when=an edit adds a write or a scan of OBSERVATIONS to a query that runs every 15 minutes."""
+    words = set(sh.RETENTION_QUERY.lower().replace("(", " ").replace(")", " ").replace(",", " ").split())
+    assert not words & {"insert", "update", "delete", "create", "drop", "alter", "truncate", "grant", "revoke"}
+    assert "observations" not in sh.RETENTION_QUERY.lower() and sh.RETENTION_QUERY.count(";") == 1
+
+
+def test_retention_check_runs_on_the_frost_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """protects=the frost role reads the status file, the conf and the catalog and reports what it finds;
+    fails_when=the check is never wired in, or the conf is ignored."""
+    monkeypatch.setattr(sh.shutil, "disk_usage", lambda path: type("U", (), {"free": int(100e9)})())
+    monkeypatch.setattr(sh, "run", lambda *cmd: "1")
+    monkeypatch.setattr(sh, "STATE_FILE", tmp_path / "state")
+    monkeypatch.setattr(sh, "container_problems", lambda role, listing: [])
+    monkeypatch.setattr(sh, "partition_problems", lambda *args, **kwargs: [])
+    monkeypatch.setattr(sh.subprocess, "run", lambda command, **kw: sh.subprocess.CompletedProcess(command, 0, "", ""))
+    monkeypatch.setattr(sh, "RETENTION_STATUS", tmp_path / "retention.json")
+    monkeypatch.setattr(sh, "UPKEEP_CONF", tmp_path / "frost-upkeep.conf")
+    monkeypatch.setattr(sh.time, "time", lambda: NOW)
+    monkeypatch.setattr(sh, "run_sql", lambda sql: _catalog() if sql == sh.RETENTION_QUERY else "[]")
+    assert sh.problems("frost")[0] == []
+    (tmp_path / "frost-upkeep.conf").write_text("retention_execute=on\n")
+    assert sh.problems("frost")[0] == [
+        f"retention: automatic retention is on but frost-retention has never run (no {tmp_path / 'retention.json'})"]
+    (tmp_path / "retention.json").write_text(json.dumps({**OK_STATUS, "result": "FAIL", "message": "boom"}))
+    os.utime(tmp_path / "retention.json", (NOW, NOW))
+    assert sh.problems("frost")[0] == ["retention: frost-retention failed (report): boom"]
+
+
+# ---- keep-list sync on server 1 (plan section 5) ----
+
+def _sync(tmp_path: Path, body: str | None, age_hours: float = 2.0) -> list[str]:
+    cron, status = tmp_path / "frost-keeplist-sync", tmp_path / "sync.json"
+    cron.write_text("0 9 * * * root /usr/local/sbin/frost-keeplist-sync\n")
+    if body is not None:
+        status.write_text(body)
+        os.utime(status, (NOW - age_hours * H, NOW - age_hours * H))
+    return sh.keeplist_problems(NOW, cron, status)
+
+
+def test_keeplist_not_installed_is_silent(tmp_path: Path):
+    """protects=a host without the sync does not mail; fails_when=every connector run reports the keep list."""
+    assert sh.keeplist_problems(NOW, tmp_path / "absent", tmp_path / "absent.json") == []
+
+
+def test_keeplist_healthy_is_silent(tmp_path: Path):
+    """protects=a daily sync that passes mails nothing; fails_when=the check cries wolf."""
+    assert _sync(tmp_path, json.dumps({"time": _iso(2), "result": "OK", "message": "12 stations"}), 35.0) == []
+
+
+def test_keeplist_problems_are_reported(tmp_path: Path):
+    """protects=a sync that failed, stopped, never ran or cannot be read is mailed; fails_when=a failed identity
+    check silently stops retention, or an old keep list is trusted."""
+    status = tmp_path / "sync.json"
+    assert _sync(tmp_path, None) == [f"keeplist: the keep-list sync is installed but has never run (no {status})"]
+    assert _sync(tmp_path, "{not json") == [f"keeplist: sync status {status} is unreadable"]
+    assert _sync(tmp_path, "[1]") == [f"keeplist: sync status {status} is unreadable"]
+    assert _sync(tmp_path, json.dumps({"result": "FAIL", "message": "y" * 300})) == [
+        "keeplist: the keep-list sync ended FAIL: " + "y" * 200]
+    assert _sync(tmp_path, json.dumps({"result": "OK", "message": "m"}), 37.0) == [
+        "keeplist: the keep-list sync last ran 37 h ago (limit 36)"]
+
+
+def test_keeplist_skip_is_fine_while_the_last_ok_is_recent(tmp_path: Path):
+    """protects=a SKIP (backup hours) mails nothing while the last OK is under 36 h old, and the
+    age of the last OK, not of the file, decides; fails_when=every manual run in the backup hours
+    mails, or a string of SKIPs hides a keep list that stopped being refreshed."""
+    status = tmp_path / "sync.json"
+    assert _sync(tmp_path, json.dumps({"result": "SKIP", "message": "m", "last_ok": _iso(20)})) == []
+    assert _sync(tmp_path, json.dumps({"result": "SKIP", "message": "m", "last_ok": _iso(40)})) == [
+        "keeplist: the keep-list sync last ended OK 40 h ago (limit 36; last: SKIP)"]
+    assert _sync(tmp_path, json.dumps({"result": "SKIP", "message": "m"})) == [
+        "keeplist: the keep-list sync has never ended OK (last: SKIP)"]
+    assert _sync(tmp_path, json.dumps({"result": "FAIL", "message": "x", "last_ok": _iso(40)})) == [
+        "keeplist: the keep-list sync ended FAIL: x",
+        "keeplist: the keep-list sync last ended OK 40 h ago (limit 36; last: FAIL)"]
+    assert _sync(tmp_path, json.dumps({"result": "SKIP", "message": "m", "last_ok": "soon"})) == [
+        f"keeplist: sync status {status} has an unreadable last_ok"]
+
+
+def test_keeplist_check_runs_on_the_connector_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """protects=the connector role runs the keep-list check; fails_when=it is never wired in."""
+    monkeypatch.setattr(sh.shutil, "disk_usage", lambda path: type("U", (), {"free": int(100e9)})())
+    monkeypatch.setattr(sh, "run", lambda *cmd: "")
+    monkeypatch.setattr(sh, "container_problems", lambda role, listing: [])
+    monkeypatch.setattr(sh, "fetch_json", lambda url: GOOD if url.endswith("/health") else _fresh())
+    monkeypatch.setattr(sh, "backup_problems", lambda now: [])
+    monkeypatch.setattr(sh, "offsite_problems", lambda now: [])
+    monkeypatch.setattr(sh, "KEEPLIST_CRON", tmp_path / "frost-keeplist-sync")
+    monkeypatch.setattr(sh, "KEEPLIST_STATUS", tmp_path / "sync.json")
+    assert sh.problems("connector")[0] == []
+    (tmp_path / "frost-keeplist-sync").write_text("x\n")
+    assert sh.problems("connector")[0] == [
+        f"keeplist: the keep-list sync is installed but has never run (no {tmp_path / 'sync.json'})"]
