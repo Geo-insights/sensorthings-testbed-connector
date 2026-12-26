@@ -12,6 +12,23 @@ under "After the #52 review", which change the login model of Phase 1.
 | `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
 | `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
 
+## 1.6.3: a value without a confirmed source is "low" at most (24 Dec 2026)
+
+From Iust's MCP test of 24 Dec 2026 (point 5). Code only; no data touched.
+
+- **`get_measure_detail`, `compare_measures`**: a value the miner extracted before 11 Dec 2026
+  (methodology `measure_miner_llm_extraction`) cites its run's first source, not its own, so
+  its source was already hidden. Its stored confidence was still shown and still ranked first:
+  the extensive green roof showed 40 dB of noise reduction (sound insulation of the roof, from a
+  stormwater manual) and 15 degrees of indoor cooling as "high". Such a value now counts, and
+  shows, as `low` at most. `estimated` stays `estimated`. measure_miner applies the same rule
+  (branch `fix/pick-uncited-mined-low`), so the value shown stays the value scored once the
+  goal scores are recomputed.
+- On production (read 24 Dec): 268 such rows, 249 of them above low; 18 shown values change on
+  13 measures (extensive green roof noise 40 -> 6 dB, Hamburg). The stored goal scores do not
+  change with this release: 12 of them on 8 measures would change on a recompute, which is
+  the owner's decision.
+
 ## 1.6.2: freshness by each source's own delay (24 Dec 2026)
 
 From Iust's MCP test of 24 Dec 2026 (points 3 and 4). Code only; no data touched.
