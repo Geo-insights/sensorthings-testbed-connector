@@ -171,8 +171,8 @@ key, and that is untested.
 Also avoid:
 
 - **02:15 UTC** — server 2's `frost-log-cleanup` (short, low risk).
-- **00:00 / 08:00 / 16:00 UTC** — server 1 restarts the monitoring container every 8 h. Don't
-  debug two outages at once.
+- **00:00 / 08:00 / 16:00 UTC** — until the Monitor is removed from server 1 (retirement decided
+  2026-12-26), server 1 restarts the monitoring container every 8 h. Don't debug two outages at once.
 - **Sunday ~03:10 UTC** — `e2scrub_all.timer` on both hosts.
 - **Around 06:12 UTC** — `apt-daily-upgrade.timer`. `unattended-upgrades` is enabled and many
   updates are pending, including `docker-ce 29.9.3 → 29.10.2` and `containerd.io 2.4.2 → 2.4.3`.
@@ -337,7 +337,7 @@ comes back with the host and you will forget to put it back.**
 | Consumer | Symptom during the window |
 |---|---|
 | Connector (server 1) | Pushes fail → breaker opens → observations to the DLQ, replayed after. No loss. §5 |
-| Platform API + web, monitoring | Read FROST's Postgres through `frost-db-tunnel.service` on server 1 (`ssh -N -L 0.0.0.0:15432`, `Restart=always`, 10 s). Monitor live view, latest values and charts error or are empty. The tunnel reconnects itself 10–40 s after the DB is back; whether the connection **pools** recover without a restart is UNKNOWN. |
+| Platform API + web (and monitoring until it is removed) | Read FROST's Postgres through `frost-db-tunnel.service` on server 1 (`ssh -N -L 0.0.0.0:15432`, `Restart=always`, 10 s). Monitor live view, latest values and charts error or are empty. The tunnel reconnects itself 10–40 s after the DB is back; whether the connection **pools** recover without a restart is UNKNOWN. |
 | `mcp.geo-insights.nl` | Down for the whole window — agents and the claude.ai connector get connection errors. Its breaker closes after one good request. OAuth state is in the `mcp_data` volume and survives. |
 | External API users (Geonovum testbed, basic-auth holders; anonymous read is off) | Hard errors. Who and how many: UNKNOWN. |
 | Server 1's backup / restore-test / offsite jobs | FAIL lines in the journal for any night server 2 is off. Correct behaviour, not a new fault. |
@@ -350,7 +350,7 @@ loop runs in production (`BACKGROUND_WORKERS`) was UNKNOWN. **Checked 2026-12-22
 `BACKGROUND_WORKERS=off` on `geo-insights-api-52` (platform staging, the only platform
 deployment), so the alert engine does not run at all and the tail risk does not apply.
 
-The legacy Monitor (`geo-insights-monitoring-1`) was retired on 2026-12-26; its alert loop was already off (`ALERTS_ENABLED=false`, `MAINTENANCE_ENABLED=false`, checked 2026-12-22).
+The legacy Monitor (`geo-insights-monitoring-1`): retirement decided 2026-12-26 (it leaves server 1 with the platform `infra/hetzner` change; see `deploy/README.md`); its alert loop was already off (`ALERTS_ENABLED=false`, `MAINTENANCE_ENABLED=false`, checked 2026-12-22).
 
 **2.6 — Make the two compose changes now, days early, not in the window.** They were first
 written as a step inside the window. That is wrong for the one that matters:
