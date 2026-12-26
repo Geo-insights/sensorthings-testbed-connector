@@ -76,7 +76,7 @@ rows, and these readers run into the database's 60 s `statement_timeout`:
 - the connector's restart seeding (`app/main.py`, `_SEED_NEWEST_OBSERVATION`): each page of
   500 Datastreams expands every Datastream's newest Observation;
 - the platform's latest values (`geo-insights-platform`, `apps/api/app/observations.py`,
-  `latest_many`) and monitoring's (`monitoring_module/services/frost_reads.py`):
+  `latest_many`) and (until its retirement) monitoring's (`monitoring_module/services/frost_reads.py`):
   `ORDER BY "PHENOMENON_TIME_START" DESC LIMIT 1` per Datastream.
 
 > **Since 2026-12-15 this is a *partitioned* index.** `"OBSERVATIONS"` is RANGE-partitioned

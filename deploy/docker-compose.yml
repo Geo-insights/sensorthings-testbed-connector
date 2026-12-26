@@ -10,7 +10,6 @@ services:
       - caddy_config:/config
     depends_on:
       - connector
-      - monitoring
       - mcp
     restart: unless-stopped
 
@@ -28,25 +27,6 @@ services:
       timeout: 10s
       retries: 3
       start_period: 30s
-
-  monitoring:
-    build:
-      context: ./monitoring_module
-      dockerfile: Dockerfile
-      args:
-        - VITE_SUPABASE_URL=${VITE_SUPABASE_URL}
-        - VITE_SUPABASE_ANON_KEY=${VITE_SUPABASE_ANON_KEY}
-        - VITE_QA_BYPASS=${VITE_QA_BYPASS}
-        - VITE_QA_USER=${VITE_QA_USER}
-        - VITE_QA_PASSWORD=${VITE_QA_PASSWORD}
-    env_file: ./monitoring.env
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8020/health')"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 60s
 
   mcp:
     build:

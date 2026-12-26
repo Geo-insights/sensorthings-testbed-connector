@@ -35,7 +35,7 @@ RECHECK_SECONDS = 120
 MIN_FREE_GB = {"frost": 20.0, "connector": 4.0}
 CONTAINERS = {
     "frost": ("frost-frost-db-1", "frost-frost-server-1", "frost-mcp-1", "frost-caddy-1"),
-    "connector": ("geo-insights-connector-1", "geo-insights-monitoring-1", "geo-insights-caddy-1"),
+    "connector": ("geo-insights-connector-1", "geo-insights-caddy-1"),
 }
 CONNECTOR_URL = "https://connector.geo-insights.nl"
 # Where frost-backup writes (connector host only). A dump that stops arriving is the one

@@ -23,7 +23,6 @@ PORT = 9000
 # Map repo names to deploy targets
 REPO_MAP = {
     "sensorthings-testbed-connector": "connector",
-    "monitoring_module": "monitoring",
 }
 
 

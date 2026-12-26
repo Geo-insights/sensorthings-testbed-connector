@@ -33,7 +33,7 @@ LOCK=/var/lock/frost-backup.lock
 KEEP_FULL=2
 KEEP_META=14
 # Refuse to start unless this much stays free on THIS host after the dump. Server 1 also runs
-# the connector, monitoring and platform staging, which needs room to load images. The figure
+# the connector and platform staging, which needs room to load images. The figure
 # matches MIN_FREE_GB["connector"] in server_health.py, so the backup preserves exactly the floor
 # this host already declares for itself rather than a second, stricter number nobody is told
 # about. (At 6 the Sunday run would have refused itself once the 627 MB PostGIS image landed.)
