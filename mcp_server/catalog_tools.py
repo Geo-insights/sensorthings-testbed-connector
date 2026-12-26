@@ -546,6 +546,19 @@ def _currency_band(q: PolicyRequirement) -> int:
     return 2 if q.validity_warning else 1
 
 
+# Where a rule goes within its issuer and validity band (owner, 2026-12-26): rules about measures
+# first, then conditions of a scheme or a kind of project, then rules not reviewed yet, and rules
+# about something that is no measure last. Rotterdam's 9 current rules (gmb-2024-170067) held 8
+# about other things (maintenance standards, budgets) ahead of its one rule about a measure.
+# Not reviewed (None) goes before other_activity: on production (2026-12-26) the 12,037 rules
+# without applies_to are nearly all in municipalities not reviewed yet, and of the 2,059 reviewed
+# rules 78% concern measures (measures, whole_scheme, project_type). No municipality has both
+# rules without applies_to and other_activity rules, so this choice changes no answer today.
+_APPLIES_TO_ORDER: dict[AppliesTo | None, int] = {
+    "measures": 0, "whole_scheme": 1, "project_type": 1, None: 2, "other_activity": 3,
+}
+
+
 async def get_policy_requirements(
     client: SupabaseReadClient,
     gemeente_code_or_name: str,
@@ -695,11 +708,14 @@ async def get_policy_requirements(
                 q.validity_warning = _possibly_expired_warning(siblings)
     requirements = [q for q in grouped.values() if level is None or q.issuer_level == level]
     # The municipality's own rules first, then those of other authorities; within each issuer
-    # the current rules first, so the limit cuts expired rules before current ones. The sort is
-    # stable, so within each band the order stays by type and newest document first (the read).
+    # the current rules first, so the limit cuts expired rules before current ones; within each
+    # validity band the rules about measures first (_APPLIES_TO_ORDER), so the limit cuts rules
+    # about other things before them, never a current rule for an expired one. The sort is
+    # stable, so within each of those the order stays by type and newest document first (the read).
     # Issuer before validity: Utrecht's 67 valid provincial rules would otherwise fill the
     # default 20 ahead of its 78 own rules (no end date); issuer_counts covers every issuer.
-    requirements.sort(key=lambda q: (_ISSUER_ORDER[q.issuer_level], _currency_band(q)))
+    requirements.sort(key=lambda q: (_ISSUER_ORDER[q.issuer_level], _currency_band(q),
+                                     _APPLIES_TO_ORDER[q.applies_to]))
     issuer_counts: dict[str, int] = {}
     for q in requirements:
         issuer_counts[q.issuer_level] = issuer_counts.get(q.issuer_level, 0) + 1

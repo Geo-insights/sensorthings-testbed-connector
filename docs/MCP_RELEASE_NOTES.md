@@ -12,6 +12,35 @@ under "After the #52 review", which change the login model of Phase 1.
 | `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
 | `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
 
+## 1.6.5: rules about measures first (26 Dec 2026)
+
+Seen live on 26 Dec 2026, after 1.6.4 was deployed: Rotterdam's (GM0599) first 9 rules, the
+current ones, are from gmb-2024-170067, and 8 of them are about other things (`applies_to`
+other_activity: maintenance standards, budgets, "Geen regel: ..." statements). Its one rule
+about a measure (natuurvriendelijke oevers) came 7th. Owner decision of the same day. Code only;
+no data touched.
+
+- **`get_policy_requirements`**: within each issuer and validity band (both unchanged, and still
+  first), rules are ordered by `applies_to`: measures, then whole_scheme and project_type, then
+  null (not reviewed), then other_activity. Within each of those the order is as before: by
+  type, newest document first. `applies_to` never moves an expired rule ahead of a current one,
+  or another authority's rule ahead of the municipality's own. Rotterdam now shows its oevers
+  rule first, then the 8 other current rules; the 11 expired rules shown after them (default
+  limit 20) are now all about measures (before: 8 of 11, with 2 other_activity and 1
+  whole_scheme).
+- other_activity rules are not dropped: without `measure_slug` they come last in their band,
+  with `measure_slug` they stay left out, as before. `expired_left_out`, `issuer_counts` and
+  `truncated` are unchanged, because the validity band still comes before `applies_to`.
+- Null before other_activity, checked on production: 12,015 of the 12,037 rules without
+  `applies_to` are in 17 municipalities with no reviewed rule or only one or two (Eindhoven
+  3,040, GM1724 1,403); of the 2,059 reviewed rules 78% concern measures (973 measures, 539
+  whole_scheme, 86 project_type, 461 other_activity). No municipality has both null and
+  other_activity rules, so this choice changes no answer today. Six gemeente codes (one is
+  UNKNOWN) mix null with measure or scheme rules: there the reviewed rules now come first
+  within a band.
+- Version 1.6.5 in `server.json`; the tools/list snapshot changes with the descriptions. Registry
+  publish: owner.
+
 ## 1.6.4: current policy rules first (26 Dec 2026)
 
 Seen live on 26 Dec 2026, after #97 was deployed: Rotterdam's answer (GM0599, default limit 20)

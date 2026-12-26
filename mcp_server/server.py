@@ -569,7 +569,9 @@ async def get_policy_requirements(
     says whether a rule is about the measures it names, a whole scheme, a kind of project or
     something that is no measure (activity names it); null means not reviewed. Within
     each issuer, current rules first: valid, then validity unknown, then probably or possibly
-    expired (validity_warning), then expired; within those, by type and newest document first.
+    expired (validity_warning), then expired; within each of those, rules about measures first,
+    then whole_scheme and project_type, then null, then other_activity; within those, by type
+    and newest document first.
     truncated=true means more are on record: raise limit, filter by measure_slug or by
     issuer_level; expired_left_out says how many of those left out have expired.
 
