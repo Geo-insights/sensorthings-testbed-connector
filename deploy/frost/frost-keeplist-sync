@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""Sends the project links that keep Sensor.Community stations to FROST's keep list (server 1 -> 2).
+
+    frost-keeplist-sync [--execute | --no-push] [--allow-fewer] [--now ISO8601] [--expected-ref REF]
+                        [--our-host HOST ...] [--foreign-host HOST ...]
+
+Plan: docs/designs/frost-partition-upkeep.md, section 5 (the keep list) and 6 (schedule,
+monitoring). Runs on server 1 (168.119.181.157), daily at 09:00 UTC from
+/etc/cron.d/frost-keeplist-sync. It:
+1. finds the reader's container in the compose project in /opt/geo-insights and runs
+   keeplist_read.py in it (script on stdin: the Supabase credentials never leave the container).
+   That is the legacy monitoring's container, or, once CONFIG_FILE names production_reader
+   (after the platform cutover), the production platform's api (api-prod). Both read the same
+   Supabase project and tables (monitoring.sensors, monitoring.frost_project_mappings): the
+   platform writes its links there too, in monitoring.sensors' metadata.frost_datastream_id;
+2. reads SENSOR_COMMUNITY_FULL_RATE_LOCATIONS from the connector service (that one variable);
+3. refuses (FAIL, nothing sent) when the links come from another Supabase project than
+   --expected-ref, a source cannot be read, the full-rate list is empty or not all numbers, or
+   the platform cutover date in CONFIG_FILE has come and no production reader is named there
+   (a deliberate switch: the legacy monitoring is retired at the Monitor cutover, so the reader
+   must move to api-prod, and the owner signs off the links read there, gate G3);
+4. sends the rows, base64-encoded, to geo_retention.apply_sync in FROST's database over SSH
+   (the key and options frost-backup uses), which checks every link against FROST and appends
+   the stations of good Sensor.Community links to geo_retention.keep_stations. A link naming
+   another FROST server than ours or FOREIGN_HOSTS fails the run (mismatch:unknown_server); so do
+   no legacy or platform links at all, or more than 10% fewer than the newest ok run, unless
+   --allow-fewer (after a person checked that the links really went).
+
+Without --execute it is a dry run: apply_sync runs inside BEGIN ... ROLLBACK, so the verdict is
+printed and nothing is stored, and no status is written. --no-push only reads the sources and
+prints counts (nothing goes to server 2). With --execute it commits and writes STATUS_FILE,
+which server_health.py reads (FAIL, or no OK for 36 h, is a problem).
+Exit 0 for OK/DRYRUN/SKIP, 1 for FAIL (dry runs too). Logs only counts, verdict counts, host
+names and the Supabase project ref; never an environment value other than the full-rate list.
+Standard library only: it runs on the host, outside the containers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+UTC = dt.UTC
+COMPOSE_DIR = Path("/opt/geo-insights")
+MONITORING_SERVICE = "monitoring"
+CONNECTOR_SERVICE = "connector"
+FULL_RATE_VAR = "SENSOR_COMMUNITY_FULL_RATE_LOCATIONS"
+# The Supabase project the legacy monitoring reads (public: mcp_server/config.py). Staging and
+# legacy monitoring share it until "staging step 8"; any other project is a FAIL.
+EXPECTED_REF = "upjxsqjnrnamsexrlkqx"
+# Server 2, reached the way frost-backup reaches it.
+REMOTE = "root@49.12.222.122"
+SSH_KEY = Path("/root/.ssh/id_hetzner")
+SSH_OPTIONS = (
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=20",
+    "-o",
+    "ServerAliveInterval=30",
+    "-o",
+    "ServerAliveCountMax=3",
+)
+DB_CONTAINER = "frost-frost-db-1"
+OUR_HOSTS = ("frost.geo-insights.nl",)
+# Other FROST servers links may name (verdict other_server): apply_sync keeps the SC station the
+# link's id resolves to on OUR server (the monitoring reads ours by id, owner 12-23), unchecked.
+# A host in neither list is a FAIL: a typo or a server nobody told this script about.
+FOREIGN_HOSTS = ("sta.wbd-rd.nl", "sta-server.collaborall.net")
+# key = value lines: platform_cutover (YYYY-MM-DD), production_reader (a name from
+# PRODUCTION_READERS). Missing file: DEFAULT_CUTOVER and no reader.
+CONFIG_FILE = Path("/etc/frost-keeplist.conf")
+DEFAULT_CUTOVER = dt.date(2027, 1, 18)
+# Where keeplist_read.py runs: (compose service, compose profile). Before a production reader is
+# named, the legacy monitoring. Production's platform api (geo-insights-platform,
+# infra/hetzner/docker-compose.yml: service api-prod, profile production) has DATABASE_URL for the
+# same Supabase project and psycopg2, so the same reader and ref check apply (owner, 12-23).
+LEGACY_READER: tuple[str, str | None] = (MONITORING_SERVICE, None)
+PRODUCTION_READERS: dict[str, tuple[str, str | None]] = {"api-prod": ("api-prod", "production")}
+MIN_FULLRATE_DS = 20  # 4 stations, 20 SC datastreams on 2026-12-23
+STATUS_FILE = Path("/var/lib/frost-keeplist/sync.json")
+READER = Path(__file__).resolve().parent / "keeplist_read.py"
+QUIET_START = dt.time(2, 45)  # plan 6.1: the backup hours
+QUIET_END = dt.time(6, 30)
+TIMEOUT = 120
+
+ROW_KEYS = (
+    "source",
+    "project_id",
+    "sensor_id",
+    "ds_id",
+    "claimed_thing_id",
+    "claimed_thing_name",
+    "claimed_location",
+    "claimed_server",
+    "claimed_source",
+)
+INT_KEYS = ("ds_id", "claimed_thing_id")
+HOST = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+REF = re.compile(r"[a-z0-9]{20}")
+
+
+class SyncError(Exception):
+    """A step failed: the run is FAIL and, before the push, nothing was sent."""
+
+
+# ------------------------------------------------------------------------------ pure helpers
+
+
+def in_quiet_hours(now: dt.datetime) -> bool:
+    t = now.astimezone(UTC).time()
+    return QUIET_START <= t < QUIET_END
+
+
+def error_text(stderr: str, limit: int = 300) -> str:
+    """psql's ERROR and DETAIL lines on one line, cut to ``limit``; without them, the end of
+    stderr (ssh, docker, the reader's one line)."""
+    keep = [" ".join(line.split()) for line in stderr.splitlines() if re.search(r"\b(ERROR|DETAIL):", line)]
+    return " | ".join(keep)[:limit] if keep else " ".join(stderr.split())[-limit:]
+
+
+def parse_full_rate(text: str) -> list[str]:
+    """The env list "75367,32961, 40024" as sorted unique station numbers; SyncError when it is
+    empty or holds anything but numbers."""
+    parts = [p.strip() for p in text.strip().split(",") if p.strip()]
+    if not parts:
+        raise SyncError(f"{FULL_RATE_VAR} is empty")
+    if not all(re.fullmatch(r"[0-9]+", p) for p in parts):
+        raise SyncError(f"{FULL_RATE_VAR} holds something that is not a station number")
+    return sorted(set(parts), key=int)
+
+
+def env_rows(locations: Sequence[str]) -> list[dict[str, Any]]:
+    return [dict(dict.fromkeys(ROW_KEYS), source="env", claimed_location=loc) for loc in locations]
+
+
+def check_reader_output(text: str) -> dict[str, Any]:
+    """keeplist_read.py's JSON, checked field by field; the rows are rebuilt with only the keys
+    apply_sync reads, and with the types it casts them to (a text where a bigint belongs would
+    abort the whole call)."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise SyncError("the link reader printed no JSON") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("rows"), list) or not isinstance(data.get("counts"), dict):
+        raise SyncError("the link reader printed an unexpected JSON shape")
+    rows: list[dict[str, Any]] = []
+    for raw in data["rows"]:
+        if not isinstance(raw, dict) or set(raw) - set(ROW_KEYS) or raw.get("source") not in ("legacy", "platform"):
+            raise SyncError("the link reader returned an unexpected row")
+        row = {k: raw.get(k) for k in ROW_KEYS}
+        for k in ROW_KEYS:
+            v = row[k]
+            ok = (v is None or (type(v) is int and v > 0)) if k in INT_KEYS else (v is None or isinstance(v, str))
+            if not ok:
+                raise SyncError(f"the link reader returned a row with a bad {k}")
+        rows.append(row)
+    counts = data["counts"]
+    for source in ("legacy", "platform"):
+        if counts.get(source) != sum(r["source"] == source for r in rows):
+            raise SyncError("the link reader's counts do not match its rows")
+    unreadable = counts.get("unreadable", 0)
+    if type(unreadable) is not int or unreadable < 0:
+        raise SyncError("the link reader returned a bad unreadable count")
+    for key in ("ref", "ref_other"):
+        if data.get(key) is not None and not (isinstance(data[key], str) and REF.fullmatch(data[key])):
+            raise SyncError(f"the link reader returned an unexpected {key}")
+    return {
+        "ref": data.get("ref"),
+        "ref_other": data.get("ref_other"),
+        "rows": rows,
+        "unreadable": unreadable,
+        "unlinked": counts.get("unlinked", 0),
+    }
+
+
+def check_ref(ref: str | None, other: str | None, expected: str, service: str = MONITORING_SERVICE) -> None:
+    if ref is None:
+        raise SyncError("cannot tell which Supabase project the links come from")
+    if other is not None:
+        raise SyncError(
+            f"the {service} container's DATABASE_URL ({ref}) and SUPABASE_URL ({other}) "
+            "name different Supabase projects"
+        )
+    if ref != expected:
+        raise SyncError(f"the links come from Supabase project {ref}, expected {expected}")
+
+
+def canonical(rows: Sequence[dict[str, Any]]) -> str:
+    """The rows as sent: sorted, keys sorted, ASCII; its sha256 tells runs apart."""
+    items = sorted(json.dumps(r, sort_keys=True, separators=(",", ":")) for r in rows)
+    return "[" + ",".join(items) + "]"
+
+
+def sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def lit(text: str) -> str:
+    """A SQL string literal (quotes doubled; standard_conforming_strings is set on)."""
+    if "\x00" in text:
+        raise ValueError("NUL in a SQL literal")
+    return "'" + text.replace("'", "''") + "'"
+
+
+def read_config(path: Path) -> dict[str, str]:
+    """CONFIG_FILE as a dict; {} when it does not exist. SyncError on a line that is not
+    ``key = value``, a key not known here, or a file that cannot be read."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SyncError(f"cannot read {path} ({type(exc).__name__})") from exc
+    config: dict[str, str] = {}
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        key, eq, value = (part.strip() for part in line.partition("="))
+        if not eq or key not in ("platform_cutover", "production_reader"):
+            raise SyncError(f"{path} line {number} is not platform_cutover = ... or production_reader = ...")
+        config[key] = value
+    return config
+
+
+def cutover_problem(config: dict[str, str], today: dt.date) -> str | None:
+    """Why this run must not read, or None: an unknown production_reader, or the cutover date
+    has come and none is named. Naming it is the deliberate switch to production's container."""
+    text = config.get("platform_cutover") or DEFAULT_CUTOVER.isoformat()
+    try:
+        cutover = dt.date.fromisoformat(text)
+    except ValueError:
+        return f"platform_cutover {text!r} in {CONFIG_FILE} is not a YYYY-MM-DD date"
+    reader = config.get("production_reader") or ""
+    if reader and reader not in PRODUCTION_READERS:
+        return f"production_reader {reader!r} in {CONFIG_FILE} is not a reader this script knows"
+    if today >= cutover and not reader:
+        return (
+            f"the platform cutover date {cutover} has come and no production reader is named in "
+            f"{CONFIG_FILE}: set production_reader = api-prod once production's api runs (or move "
+            "platform_cutover if the cutover moved)"
+        )
+    return None
+
+
+def reader_service(config: dict[str, str]) -> tuple[str, str | None]:
+    """(compose service, profile) the reader runs in: the named production reader, else the legacy
+    monitoring. Call after cutover_problem, which refuses a name not in PRODUCTION_READERS."""
+    name = config.get("production_reader") or ""
+    return PRODUCTION_READERS[name] if name else LEGACY_READER
+
+
+def sync_sql(
+    ref: str,
+    sha: str,
+    payload: str,
+    our_hosts: Sequence[str],
+    foreign_hosts: Sequence[str],
+    min_fullrate_ds: int,
+    execute: bool,
+    allow_fewer: bool = False,
+) -> str:
+    """The SQL sent to psql on stdin. The rows travel as base64, decoded in SQL, so no quoting
+    in a project id or Thing name can break out. A dry run wraps the call in BEGIN ... ROLLBACK;
+    --execute runs under psql --single-transaction and commits."""
+    b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+    hosts = ", ".join(lit(h) for h in our_hosts)
+    foreign = ", ".join(lit(h) for h in foreign_hosts)
+    lines = [] if execute else ["begin;"]
+    lines += [
+        "set local standard_conforming_strings = on;",
+        "set local statement_timeout = '60s';",
+        "set local lock_timeout = '5s';",
+        f"select geo_retention.apply_sync({lit(ref)}, {lit(sha)}, "
+        f"convert_from(decode({lit(b64)}, 'base64'), 'UTF8')::jsonb, "
+        f"array[{hosts}]::text[], array[{foreign}]::text[], {int(min_fullrate_ds)}, "
+        f"{'true' if allow_fewer else 'false'});",
+    ]
+    if not execute:
+        lines.append("rollback;")
+    return "\n".join(lines) + "\n"
+
+
+def parse_apply(stdout: str) -> dict[str, Any]:
+    """apply_sync's jsonb from psql -At output (command tags such as SET come on other lines)."""
+    for line in reversed(stdout.splitlines()):
+        if line.startswith("{"):
+            try:
+                out = json.loads(line)
+            except ValueError:
+                break
+            if isinstance(out, dict) and out.get("status") in ("ok", "fail"):
+                return out
+            break
+    raise SyncError("apply_sync returned no result")
+
+
+def verdict_summary(apply: dict[str, Any]) -> str:
+    keys = ("n_sc_ok", "n_non_sc", "n_other_server", "n_other_kept", "n_mismatch", "n_keep", "n_added", "fullrate_ds")
+    return ", ".join(f"{k[2:] if k.startswith('n_') else k} {apply.get(k)}" for k in keys)
+
+
+def mismatch_text(apply: dict[str, Any]) -> str:
+    m = apply.get("mismatches") or {}
+    return ", ".join(f"{k}={v}" for k, v in sorted(m.items())) if isinstance(m, dict) else ""
+
+
+# ---------------------------------------------------------------------------- side effects
+
+Runner = Callable[[Sequence[str], str], subprocess.CompletedProcess[str]]
+
+
+def _run(command: Sequence[str], stdin: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(list(command), input=stdin, capture_output=True, text=True, timeout=TIMEOUT)
+
+
+def compose(compose_dir: Path, *args: str, profile: str | None = None) -> list[str]:
+    return [
+        "docker",
+        "compose",
+        "--project-directory",
+        str(compose_dir),
+        "-f",
+        str(compose_dir / "docker-compose.yml"),
+        # a service in a profile is unknown to compose unless its profile is named
+        *(["--profile", profile] if profile else []),
+        *args,
+    ]
+
+
+def find_container(run: Runner, compose_dir: Path, service: str, profile: str | None = None) -> str:
+    r = run(compose(compose_dir, "ps", "-q", service, profile=profile), "")
+    ids = r.stdout.split()
+    if r.returncode != 0 or len(ids) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", ids[0]):
+        raise SyncError(
+            f"cannot find one running {service} container in {compose_dir} (exit {r.returncode}, {len(ids)} found)"
+        )
+    return ids[0]
+
+
+def read_links(run: Runner, container: str, reader: Path) -> dict[str, Any]:
+    try:
+        source = reader.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SyncError(f"cannot read {reader} ({type(exc).__name__})") from exc
+    r = run(["docker", "exec", "-i", container, "python3", "-"], source)
+    if r.returncode != 0:
+        # keeplist_read.py prints only an exception type and SQLSTATE there
+        raise SyncError(f"the link reader failed (exit {r.returncode}): {error_text(r.stderr, 200)}")
+    return check_reader_output(r.stdout)
+
+
+def read_full_rate(run: Runner, compose_dir: Path) -> list[str]:
+    # printenv with one name prints that one variable and nothing else
+    r = run(compose(compose_dir, "exec", "-T", CONNECTOR_SERVICE, "printenv", FULL_RATE_VAR), "")
+    if r.returncode == 1 and not r.stdout.strip():
+        raise SyncError(f"{FULL_RATE_VAR} is not set in the {CONNECTOR_SERVICE} container")
+    if r.returncode != 0:
+        raise SyncError(f"cannot read {FULL_RATE_VAR} from the {CONNECTOR_SERVICE} container (exit {r.returncode})")
+    return parse_full_rate(r.stdout)
+
+
+def remote_psql(remote: str, key: Path, container: str, execute: bool) -> list[str]:
+    """ssh to server 2 and psql in FROST's database container. The user and database are read
+    inside the container from its environment; the SQL goes in on stdin."""
+    inner = (
+        "exec psql -X -At -v ON_ERROR_STOP=1"
+        + (" --single-transaction" if execute else "")
+        + ' -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
+    )
+    return [
+        "ssh",
+        "-i",
+        str(key),
+        *SSH_OPTIONS,
+        remote,
+        shlex.join(["docker", "exec", "-i", container, "sh", "-c", inner]),
+    ]
+
+
+def push(run: Runner, command: Sequence[str], sql: str, execute: bool) -> dict[str, Any]:
+    try:
+        r = run(command, sql)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        late = "; it may still commit, the next run tells" if execute else ""
+        raise SyncError(f"{type(exc).__name__} sending the links{late}") from exc
+    if r.returncode == 255:
+        raise SyncError(f"ssh failed: {error_text(r.stderr, 200)}")
+    if r.returncode != 0:
+        what = "nothing stored" if r.returncode == 3 and "ERROR:" in r.stderr else "outcome unclear"
+        raise SyncError(f"psql exit {r.returncode} ({what}): {error_text(r.stderr)}")
+    return parse_apply(r.stdout)
+
+
+def write_status(path: Path, status: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".sync.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(status, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def read_status(path: Path) -> dict[str, Any]:
+    try:
+        previous = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return previous if isinstance(previous, dict) else {}
+
+
+def log(message: str) -> None:
+    print(f"frost-keeplist-sync: {message}", flush=True)
+
+
+def main(argv: Sequence[str], run: Runner | None = None, clock: Callable[[], dt.datetime] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="frost-keeplist-sync", description=(__doc__ or "").split("\n\n")[0])
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true", help="commit to the keep list and write the status")
+    mode.add_argument("--no-push", action="store_true", help="only read the sources and print counts")
+    ap.add_argument(
+        "--allow-fewer",
+        action="store_true",
+        help="accept no or >10%% fewer legacy + platform links than the newest ok run (after checking)",
+    )
+    ap.add_argument("--now", help="pretend it is this UTC time (dry runs only: it moves the cutover rule)")
+    ap.add_argument("--compose-dir", type=Path, default=COMPOSE_DIR)
+    ap.add_argument(
+        "--reader-container",
+        "--monitoring-container",
+        dest="reader_container",
+        help="container to run the reader in; default: the compose service of the reader in use "
+        "('monitoring', or production_reader's)",
+    )
+    ap.add_argument("--reader", type=Path, default=READER)
+    ap.add_argument("--expected-ref", default=EXPECTED_REF)
+    ap.add_argument(
+        "--our-host",
+        action="append",
+        dest="our_hosts",
+        help=f"a host name of this FROST server (repeatable; default {', '.join(OUR_HOSTS)})",
+    )
+    ap.add_argument(
+        "--foreign-host",
+        action="append",
+        dest="foreign_hosts",
+        help=f"another FROST server links may name (repeatable; default {', '.join(FOREIGN_HOSTS)})",
+    )
+    ap.add_argument("--min-fullrate-ds", type=int, default=MIN_FULLRATE_DS)
+    ap.add_argument("--config", type=Path, default=CONFIG_FILE)
+    ap.add_argument("--remote", default=REMOTE)
+    ap.add_argument("--ssh-key", type=Path, default=SSH_KEY)
+    ap.add_argument("--db-container", default=DB_CONTAINER)
+    ap.add_argument("--status-file", type=Path, default=STATUS_FILE)
+    args = ap.parse_args(argv)
+    run = run or _run
+    if args.now and args.execute:
+        # a pretend date would move the cutover rule and write a false finished time and last_ok
+        ap.error("--now is for dry runs only, not with --execute")
+    now = (
+        dt.datetime.fromisoformat(args.now.replace("Z", "+00:00"))
+        if args.now
+        else (clock or (lambda: dt.datetime.now(UTC)))()
+    ).astimezone(UTC)
+    our_hosts = [h.strip().lower() for h in (args.our_hosts or OUR_HOSTS)]
+    foreign_hosts = [h.strip().lower() for h in (args.foreign_hosts or FOREIGN_HOSTS)]
+    if set(our_hosts) & set(foreign_hosts):
+        ap.error("a host cannot be both ours and foreign")
+    for name, ok in [
+        *((h, HOST.fullmatch(h)) for h in (*our_hosts, *foreign_hosts)),
+        (args.db_container, NAME.fullmatch(args.db_container)),
+        (args.expected_ref, REF.fullmatch(args.expected_ref)),
+        *(
+            [(args.reader_container, NAME.fullmatch(args.reader_container))]
+            if args.reader_container
+            else []
+        ),
+    ]:
+        if not ok:
+            ap.error(f"refusing {name!r}")
+    status: dict[str, Any] = {
+        "time": now.isoformat(timespec="seconds"),
+        "execute": args.execute,
+        "allow_fewer": args.allow_fewer,
+        "supabase_ref": None,
+        "reader": None,
+        "counts": None,
+        "apply": None,
+    }
+
+    def finish(result: str, message: str) -> int:
+        status.update(result=result, message=message)
+        log(f"{result}: {message}")
+        if not args.execute:  # a dry run only prints: looking must not clear a FAIL
+            return 1 if result == "FAIL" else 0
+        previous = read_status(args.status_file)
+        status["first_run"] = previous.get("first_run") or status["time"]
+        status["last_ok"] = status["time"] if result == "OK" else previous.get("last_ok")
+        try:
+            write_status(args.status_file, status)
+        except OSError as exc:
+            log(f"cannot write {args.status_file}: {type(exc).__name__}")
+            return 1
+        return 1 if result == "FAIL" else 0
+
+    if in_quiet_hours(now):
+        return finish("SKIP", "02:45-06:30 UTC belongs to the backups")
+    try:
+        return finish(*_sync(args, run, now, our_hosts, foreign_hosts, status))
+    except SyncError as exc:  # raised only before anything was sent
+        return finish("FAIL", f"{exc}; nothing sent")
+    except Exception as exc:  # the type only: a message or traceback could carry a value
+        if status.pop("sending", None):
+            late = "; the links may have been sent, the next run tells"
+        else:
+            late = "; after the push (see apply)" if status["apply"] is not None else "; nothing sent"
+        return finish("FAIL", f"unexpected {type(exc).__name__}{late}")
+
+
+def _sync(
+    args: argparse.Namespace,
+    run: Runner,
+    now: dt.datetime,
+    our_hosts: Sequence[str],
+    foreign_hosts: Sequence[str],
+    status: dict[str, Any],
+) -> tuple[str, str]:
+    """One run up to its (result, message). A SyncError out of here means nothing was sent."""
+    config = read_config(args.config)
+    problem = cutover_problem(config, now.date())
+    if problem:
+        raise SyncError(problem)
+    service, profile = reader_service(config)
+    status["reader"] = service
+    container = args.reader_container or find_container(run, args.compose_dir, service, profile)
+    links = read_links(run, container, args.reader)
+    status["supabase_ref"] = links["ref"]
+    check_ref(links["ref"], links["ref_other"], args.expected_ref, service)
+    locations = read_full_rate(run, args.compose_dir)
+    rows = links["rows"] + env_rows(locations)
+    counts = {s: sum(r["source"] == s for r in rows) for s in ("legacy", "platform", "env")}
+    payload = canonical(rows)
+    sha = sha256(payload)
+    status.update(counts=counts, unreadable=links["unreadable"], payload_sha256=sha)
+    read_summary = (
+        f"{counts['legacy']} legacy, {counts['platform']} platform, {counts['env']} full-rate links "
+        f"({links['unreadable']} unreadable, {links['unlinked']} sensors without a link) "
+        f"from Supabase {links['ref']} via {service}"
+    )
+    log(f"read {read_summary}")
+    if args.no_push:
+        return ("FAIL" if links["unreadable"] else "DRYRUN"), f"{read_summary}; sha256 {sha[:12]}; not sent (--no-push)"
+
+    remote_host = args.remote.rpartition("@")[2]
+    command = remote_psql(args.remote, args.ssh_key, args.db_container, args.execute)
+    sql = sync_sql(links["ref"], sha, payload, our_hosts, foreign_hosts, args.min_fullrate_ds, args.execute, args.allow_fewer)
+    status["sending"] = True  # main's catch-all reads it (and drops it before the status is written)
+    try:
+        apply = push(run, command, sql, args.execute)
+    except SyncError as exc:
+        status.pop("sending")
+        return "FAIL", f"{exc} (to {remote_host})"
+    status.pop("sending")
+    status["apply"] = apply
+    log(
+        f"{remote_host} {'stored' if args.execute else 'checked (rolled back)'} run {apply.get('run_id')}: "
+        f"{apply.get('status')}; {verdict_summary(apply)}"
+    )
+    problems = []
+    if apply["status"] != "ok":
+        unknown = apply.get("unknown_servers") or []
+        problems.append(
+            f"apply_sync: {apply.get('reason') or 'fail'}"
+            + (f"; mismatches: {mismatch_text(apply)}" if mismatch_text(apply) else "")
+            + (f"; unknown servers: {', '.join(map(str, unknown))}" if isinstance(unknown, list) and unknown else "")
+        )
+    if links["unreadable"]:
+        problems.append(f"{links['unreadable']} link(s) the reader could not read")
+    sent = {"legacy": apply.get("n_legacy"), "platform": apply.get("n_platform"), "env": apply.get("n_env")}
+    if sent != counts:
+        problems.append(f"apply_sync counted {sent}, sent {counts}")
+    if problems:
+        return "FAIL", "; ".join(problems)
+    return (
+        "OK" if args.execute else "DRYRUN",
+        f"{read_summary}; {verdict_summary(apply)}"
+        + ("; fewer links accepted (--allow-fewer)" if args.allow_fewer else "")
+        + ("" if args.execute else "; rolled back"),
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

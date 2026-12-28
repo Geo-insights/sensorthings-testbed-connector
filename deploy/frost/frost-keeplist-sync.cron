@@ -1,0 +1,5 @@
+# /etc/cron.d/frost-keeplist-sync on server 1 (connector + monitoring). Install with the job:
+# deploy/frost/README.md (gate G2). Daily at 09:00 UTC, before the 09:30 partition job and the
+# Tuesday 09:45 retention run on server 2 (plan section 6.1).
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+0 9 * * * root /usr/local/sbin/frost-keeplist-sync --execute 2>&1 | logger -t frost-keeplist-sync

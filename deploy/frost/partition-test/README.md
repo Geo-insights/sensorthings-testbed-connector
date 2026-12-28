@@ -13,6 +13,10 @@ The plan is [`docs/designs/frost-partition-upkeep.md`](../../../docs/designs/fro
 | `load.py` | Write and read load with a timing for each request (test 4). |
 | `summarize.py` | Per-kind p50 and maximum times, plus the requests that overlapped the DDL. |
 | `reset.sql` | Undoes a top-up: drops every slice from 2027-01-19 on and puts `OBS_FUTURE` back at 2027-01-19. |
+| `retention_seed.sql` | Part B: reshapes the seeded entities into production's names: four full-rate Sensor.Community stations with 20 datastreams, 22 other SC stations, and KNMI and Ohnics Things. |
+| `retention_sync_test.sql` | Part B: tests `apply_sync`, `sign_off` and the keep-list guard in one transaction that is rolled back. |
+| `retention_rehearsal_sync.sql` | Part B: a committed keep list of 6 stations and its sign-off, standing in for `frost-keeplist-sync`. |
+| `retention_verify.sql` | Part B: checks a swapped slice independently of `frost-retention`'s own checks. |
 
 ## Running it
 
@@ -38,6 +42,24 @@ sleep 30; python deploy/frost/frost-partitions --execute --now 2027-01-12T09:30Z
 wait; python deploy/frost/partition-test/summarize.py "$S/run.jsonl" DDL_START DDL_END   # epoch seconds
 # back to the 12-22 layout for the next run
 docker exec -i frost-parttest-db psql -X -U sensorthings -d sensorthings < deploy/frost/partition-test/reset.sql
+```
+
+**Retention (Part B).** After `layout.sql`, load the schema and a keep list. Every step is a dry run until you add `--execute`. Use `--now` to make a slice old enough: a week can go 35 days after it ends. `--now` always needs `--rehearsal` (dry runs too), and `--rehearsal` is refused on production's container `frost-frost-db-1`; without them the job ends with FAIL, so a pretend date can never change production. The keep-list age check always uses the real clock, so the sync must be from the last 36 hours.
+
+```bash
+P="docker exec -i frost-parttest-db psql -X -U sensorthings -d sensorthings"
+$P < deploy/frost/partition-test/retention_seed.sql
+$P < deploy/frost/retention/schema.sql
+$P -v ON_ERROR_STOP=1 < deploy/frost/partition-test/retention_sync_test.sql   # 34 checks print ok; rolled back
+$P < deploy/frost/partition-test/retention_rehearsal_sync.sql                  # ok, 6
+R="python deploy/frost/frost-retention --container frost-parttest-db --frost-container frost-parttest-server \
+   --status-file $S/retention.json --state-dir $S --lock-file $S/lock --conf $S/upkeep.conf --data-path $S --rehearsal"
+$R report --slice OBS_20261222 --now 2027-02-03T10:00Z
+$R copy   --slice OBS_20261222 --now 2027-02-03T10:00Z --execute    # load.py may run meanwhile
+$R swap   --slice OBS_20261222 --now 2027-02-03T10:00Z --execute
+$P -v slice=OBS_20261222 -v retired=OBS_20261222_retired_20270203 < deploy/frost/partition-test/retention_verify.sql
+$R undo   --slice OBS_20261222 --now 2027-02-03T11:00Z --execute    # or: drop --now 2027-02-12T10:00Z --execute
+$R clean  --slice OBS_20261222 --now 2027-02-03T11:00Z --execute
 ```
 
 When you are done, run `docker compose -f deploy/frost/partition-test/docker-compose.yml stop`. Do not use `down -v` unless you want to seed and lay out the stack again.
@@ -83,3 +105,39 @@ Runs 1–3 used wrong dates (a year early, into OBS_OLD) and are not counted. Ru
 **Backups (test 11).** The exact remote command `frost-backup` builds was run here, with rows in both `obs_stage` and `obs_retired`:
 - **meta:** 70 KB, with neither schema and no observation rows;
 - **full:** 80 MB, with `obs_retired` and without `obs_stage`.
+
+## Retention results (2026-12-23, on a laptop)
+
+The keep list was 6 stations (`retention_rehearsal_sync.sql`). Every step below ran with `--execute` while `load.py` wrote into the week being swapped, apart from where noted.
+
+| Step | Slice | Result |
+|------|-------|--------|
+| report | OBS_20261222 | keep 83,886 rows, remove 230,805 (73 %) from 220 SC datastreams at 20 stations |
+| copy | OBS_20261222 | OK in 9 s; 100 changed rows caught up |
+| swap | OBS_20261222 | 660 rows caught up beforehand; transaction 0.42 s; time-range refresh 2.8 s; per-source counts equal |
+| undo | OBS_20261222 | transaction 0.69 s; every row back, with the old names, FKs and triggers; change log empty |
+| drop | OBS_20261222 | NOOP on day 1 ("drop waits 8 days"); on day 9 the FKs, the table and the change log were dropped |
+| report, copy | OBS_OLD | keep 544,129, remove 1,497,609; copy OK in 11 s |
+| swap, undo | OBS_OLD | swap 0.31 s with the grant (`geo_insights_api_ro=r`) and `obs_old_range` CHECK carried over and no row missing; undo restored 2,041,738 rows and the identity column |
+| copy cut short | OBS_20261229 | `auto` and `copy` FAIL until `clean`; `clean` left nothing behind |
+| swap, verify, undo | OBS_20261229 | without load; `retention_verify.sql` all 0; undo and clean OK |
+| second round, after the review fixes | OBS_20261229 | without load: report, copy (82,965 of 311,111 rows kept), swap (per-source counts equal), `retention_verify.sql` all 0 |
+| drop with a newly kept station | OBS_20261229 | station 10025 of the drop list added to `keep_stations`: drop STOP "run undo", nothing changed. Removing it without `geo_retention.allow_remove = on` was refused; with it, the next drop was OK |
+
+`retention_verify.sql` after the swap under load: no kept row missing, no time range wrong, no kept datastream without rows. The new slice held 384 rows of removed datastreams. All of them arrived after the swap, and every one was logged for the next run.
+
+**Load.** Two runs of `load.py`, 6,271 requests in all, none failed. The writes' median stayed at 63 ms. Requests of 5 to 7 s came only in the first seconds of load 1, while FROST warmed up and before any copy. One pause of about 1.5 s, at the second-round swap and drop, held every kind of request for that moment.
+
+**Locks (PostgreSQL 16).** These are added to what Part A measured:
+- adding an FK as `NOT VALID` takes SHARE ROW EXCLUSIVE on the table it points to;
+- `VALIDATE` takes ROW SHARE and SHARE UPDATE EXCLUSIVE;
+- `CREATE TRIGGER` takes SHARE ROW EXCLUSIVE;
+- `DROP TRIGGER` takes ACCESS EXCLUSIVE;
+- dropping an FK of a detached table takes ACCESS EXCLUSIVE on `DATASTREAMS`. The job takes that lock first, in its lock loop.
+
+**`retention_sync_test.sql`.** It runs `apply_sync` against the seeded database and rolls everything back. It checks:
+- the verdicts: good SC links, links of other sources, a link to another server, and each of the nine mismatch kinds (a Thing, location or source that disagrees, a datastream or Thing that does not exist, an empty link, a station id that is not a number or not in FROST). A failed sync still keeps its good stations, and the sign-off then refuses;
+- a host in neither the list of our servers nor the foreign one is `mismatch:unknown_server` and fails the run (the host is lower-cased first);
+- a run with no legacy or platform links fails, and so does one more than 10 % below the newest OK run, unless `allow_fewer`; an accepted smaller run becomes the new baseline;
+- fewer full-rate datastreams than the minimum fail, with the reason in the result;
+- `keep_stations` is append-only: delete, rename and truncate are refused unless `geo_retention.allow_remove = on`.

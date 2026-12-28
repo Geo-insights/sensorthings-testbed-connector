@@ -1,0 +1,6 @@
+# /etc/cron.d/frost-retention on server 2 (FROST). Install with the job: deploy/frost/README.md.
+# Tuesdays at 09:45 UTC, after the 09:30 partition job. Until gate G8 this records a dry run of the
+# next due week (status file only); after G8 (retention_execute = on in /etc/frost-upkeep.conf) it
+# drops retired weeks past 8 days, or copies and swaps the next week. Never OBS_OLD.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+45 9 * * 2 root /usr/local/sbin/frost-retention auto --record 2>&1 | logger -t frost-retention
