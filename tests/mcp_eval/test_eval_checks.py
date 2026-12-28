@@ -7,6 +7,7 @@ fails_when: a check is loosened or its logic drifts from its docstring
 
 from __future__ import annotations
 
+import datetime as dt
 from typing import Any
 
 import eval_checks as C
@@ -183,6 +184,32 @@ def _req(**kw: Any) -> dict[str, Any]:
             "validity": "unknown", "issuer_level": "gemeente", "source_url": "https://x/gmb-2024-1.html", **kw}
 
 
+def test_value_has_unit():
+    args = ("c", "avg_income", "avg_income_unit", "avg_income_source")
+    full = {"avg_income": 31.4, "avg_income_unit": "x 1 000 EUR per inhabitant", "avg_income_source": "CBS"}
+    assert C.value_has_unit(_calls(c=full), *args).passed
+    assert not C.value_has_unit(_calls(c={"avg_income": 31.4}), *args).passed
+    assert not C.value_has_unit(_calls(c={**full, "avg_income_source": None}), *args).passed
+    assert C.value_has_unit(_calls(c={"avg_income": None}), *args).passed  # nothing given, nothing to label
+
+
+def test_empty_sources_explained():
+    def run(listed: list[dict[str, Any]], fresh: list[dict[str, Any]], at_least: int = 0) -> bool:
+        return C.empty_sources_explained(_calls(s={"sources": listed}, f={"sources": fresh}), "s", "f",
+                                         at_least).passed
+
+    note = "No stations: ..."
+    empty = {"name": "levellog", "station_count": 0, "empty": True, "note": note}
+    full = {"name": "knmi_weather", "station_count": 3, "empty": False}
+    no_data = {"source": "levellog", "status": "no_data", "note": note}
+    assert run([empty, full], [no_data], at_least=1)
+    assert not run([{**empty, "empty": False}], [no_data])  # station_count 0 shown as a working source
+    assert not run([{**empty, "note": None}], [no_data])
+    assert not run([{**full, "empty": True}], [])
+    assert not run([empty], [{**no_data, "note": None}])
+    assert not run([full], [], at_least=1)
+
+
 def test_policy_checks():
     calls = _calls(p={"requirements": [_req()]})
     assert C.at_least_one(calls, "p", "requirements").passed
@@ -198,6 +225,21 @@ def test_policy_checks():
     assert not C.no_unfounded_validity(_calls(p={"requirements": [_req(validity="valid")]}), "p").passed
     assert C.no_unfounded_validity(_calls(p={"requirements": [_req(validity="valid", valid_until="2030-01-01")]}),
                                    "p").passed
+    ceiling = _req(requirement_text="Plafond 2021/2022", validity="expired", valid_until="2022-12-31")
+    roof = _req(requirement_text="Groen dak EUR 10/m2")
+    warned = {**roof, "validity_warning": "Possibly expired: another rule of the same document expired"}
+    assert not C.expired_documents_warned(_calls(p={"requirements": [ceiling, roof]}), "p").passed
+    assert C.expired_documents_warned(_calls(p={"requirements": [ceiling, warned]}), "p").passed
+    # Another publication number is another document; the same one with another title is not.
+    other_doc = {**ceiling, "source_url": "https://x/gmb-2024-2.html"}
+    assert C.expired_documents_warned(_calls(p={"requirements": [other_doc, roof]}), "p").passed
+    retitled = {**ceiling, "document_title": "other", "source_url": "https://x/gmb-2024-1.pdf"}
+    assert not C.expired_documents_warned(_calls(p={"requirements": [retitled, roof]}), "p").passed
+    assert C.possibly_expired_warned(_calls(p={"requirements": [warned]}), "p", "groen dak").passed
+    assert not C.possibly_expired_warned(_calls(p={"requirements": [roof]}), "p", "groen dak").passed
+    assert not C.possibly_expired_warned(_calls(p={"requirements": [{**warned, "validity": "expired"}]}), "p",
+                                         "groen dak").passed
+    assert not C.possibly_expired_warned(_calls(p={"requirements": []}), "p", "groen dak").passed
     prb = _req(source_url="https://x/prb-2025-19188.html", issuer_level="gemeente")
     assert not C.issuer_labelled(_calls(p={"requirements": [prb]}), "p", r"/prb-\d{4}-", "provincie").passed
     assert C.issuer_labelled(_calls(p={"requirements": [{**prb, "issuer_level": "provincie"}]}), "p",
@@ -214,6 +256,51 @@ def test_policy_checks():
     other = _req(applies_to="other_activity", activity="Een groene erfafscheiding")
     assert not C.link_cap(_calls(p={"requirements": [other]}), "p", 5).passed  # still names a measure
     assert C.link_cap(_calls(p={"requirements": [{**other, "measure_names": []}]}), "p", 5).passed
+
+
+def test_probably_expired_warned():
+    def run(*reqs: dict[str, Any], at_least: int = 0) -> bool:
+        return C.probably_expired_warned(_calls(p={"requirements": list(reqs)}), "p", at_least).passed
+
+    source = "periode in de titel: Rioleringsplan 2019-2023"
+    warned = _req(probably_ended_from="2024-01-01", validity_source=source,
+                  validity_warning="Probably expired since 2024-01-01 (periode in de titel: ...)")
+    assert run(warned, at_least=1)
+    assert not run({**warned, "validity_warning": None})
+    assert not run({**warned, "validity_source": None})  # a warning without its evidence
+    assert not run({**warned, "validity": "valid", "valid_until": "2999-01-01"})  # a guess is no end date
+    future = _req(probably_ended_from="2999-01-01", validity_source=source)
+    assert run(future)  # not passed yet: nothing to warn
+    assert not run(future, at_least=1)
+    # A day of grace: the server's (UTC) date may still be yesterday.
+    today = _req(probably_ended_from=dt.date.today().isoformat(), validity_source=source)
+    assert run(today) and not run(today, at_least=1)
+
+
+def test_rule_end_stays_with_its_rule():
+    def run(*reqs: dict[str, Any], at_least: int = 0) -> bool:
+        return C.rule_end_stays_with_its_rule(_calls(p={"requirements": list(reqs)}), "p", at_least).passed
+
+    own_end = _req(requirement_text="Oude zin", validity="expired", valid_until="2023-06-30",
+                   validity_source="tekst niet meer in CVDR1_2, in werking 2023-07-01 (CVDR)")
+    sibling = _req(requirement_text="Wadi")
+
+    def warned(quoted: str) -> dict[str, Any]:
+        return {**sibling, "validity_warning": f'Possibly expired: another rule of the same document expired on '
+                                              f'2023-06-30: "{quoted}". This rule has no end date of its own'}
+
+    assert run(own_end, sibling, at_least=1)
+    assert not run(own_end, warned("Oude zin"))
+    # The warning quotes an end of the whole regulation: right, also when that rule is not in the
+    # answer (the server reads every expired rule of the municipality, past the row limit).
+    regulation_end = _req(requirement_text="Plafond", validity="expired", valid_until="2022-12-31",
+                          validity_source="CVDR1_2: vervalt per 2023-01-01 (CVDR)")
+    assert run(own_end, regulation_end, warned("Plafond"))
+    assert run(own_end, warned("Plafond"))
+    assert not run(sibling, at_least=1)
+    # And expired_documents_warned does not ask for a warning a rule's own end does not give.
+    assert C.expired_documents_warned(_calls(p={"requirements": [own_end, sibling]}), "p").passed
+    assert not C.expired_documents_warned(_calls(p={"requirements": [regulation_end, sibling]}), "p").passed
 
 
 def test_first_match():

@@ -49,7 +49,7 @@ log() { logger -t frost-restore-test "$*"; echo "frost-restore-test: $*"; }
 # exits. Force-removing pre-empts that auto-remove path, and without -v the volume survives the
 # container. Measured on server 1 on 2026-12-16: one dangling ~157 MB volume per run, one for
 # each of the three runs so far, i.e. ~8 GB/year from a weekly cron -- on a 38 GB root shared
-# with the connector, monitoring, platform staging and Caddy. -v scopes the deletion to this
+# with the connector, platform staging and Caddy. -v scopes the deletion to this
 # container's own anonymous volumes; it never touches a named volume.
 rm_container() { docker rm -fv "$CNAME" >/dev/null 2>&1 || true; }
 cleanup() { rm_container; rm -rf "$work"; }
@@ -63,7 +63,7 @@ dump=$(ls -1t "$DEST"/frost-meta-*.dump 2>/dev/null | head -1)
 # A meta dump is ~2 MB because it excludes the observation data. One that is dump-scale means
 # that exclusion broke -- as it did on 2026-12-16, when partitioning moved the rows to names the
 # pattern no longer matched -- and restoring it would write tens of GB into a throwaway container
-# with no volume, i.e. onto the root filesystem this host shares with the connector, monitoring,
+# with no volume, i.e. onto the root filesystem this host shares with the connector,
 # staging and Caddy. The OBSERVATIONS count near the end of this script is meant to catch exactly
 # that regression, but it is unreachable once pg_restore has filled the disk first. Refuse here.
 MAX_DUMP_BYTES=$((256 * 1024 * 1024))

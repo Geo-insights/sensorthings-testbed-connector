@@ -13,6 +13,7 @@ exact score.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import statistics
@@ -486,6 +487,118 @@ def no_unfounded_validity(calls: Calls, call: str) -> CheckResult:
     return _fail(f"valid without valid_until: {bad}") if bad else _ok()
 
 
+def empty_sources_explained(calls: Calls, call_sources: str, call_freshness: str, at_least: int = 0) -> CheckResult:
+    """A source without stations is marked empty with a note in list_sources, and its no_data in
+    get_data_freshness says why; at_least: how many such sources there must be."""
+    listed = _first(calls, call_sources).get("sources") or []
+    fresh = _first(calls, call_freshness).get("sources") or []
+    zero = [s for s in listed if s.get("station_count") == 0]
+    bad = [s.get("name") for s in zero if not s.get("empty") or not s.get("note")]
+    bad += [f"{s.get('name')} (empty but has stations)" for s in listed
+            if s.get("empty") and s.get("station_count") != 0]
+    bad += [f"{s.get('source')} (no_data without note)" for s in fresh
+            if s.get("status") == "no_data" and not s.get("note")]
+    if bad:
+        return _fail(f"not explained: {bad}")
+    if len(zero) < at_least:
+        return _fail(f"{len(zero)} source(s) without stations, expected at least {at_least}")
+    return _ok(f"{len(zero)} empty source(s)")
+
+
+def value_has_unit(calls: Calls, call: str, field: str, unit_field: str, source_field: str) -> CheckResult:
+    """A number that is given comes with its unit and source (avg_income 31.4 came without either)."""
+    data = _first(calls, call)
+    if data.get(field) is None:
+        return _ok(f"no {field}")
+    missing = [f for f in (unit_field, source_field) if not data.get(f)]
+    return _fail(f"{field}={data.get(field)} without {missing}") if missing else _ok(f"{data.get(unit_field)}")
+
+
+def _document(r: dict[str, Any]) -> tuple[Any, ...]:
+    """One document: the publication number in its URL (gmb-2024-170067), else title, date and URL."""
+    match = re.search(r"/((?:gmb|prb|wsb|stcrt)-\d{4}-\d+)(?!\d)", str(r.get("source_url") or ""), re.IGNORECASE)
+    if match:
+        return ("publication", match.group(1).lower())
+    return r.get("document_title"), r.get("document_date"), r.get("source_url")
+
+
+# validity_source of an end that holds for one rule only (a later version dropped its text, the
+# regulation went on); mcp_server/catalog_tools.py RULE_ONLY_END. Kept apart: checks call nothing.
+_RULE_ONLY_END = "tekst niet meer in "
+
+
+def _quote_start(text: Any) -> str:
+    """The start of a rule's text as a possibly-expired warning quotes it (whitespace folded)."""
+    return " ".join(str(text or "").split())[:60]
+
+
+def _ends_the_document(r: Mapping[str, Any]) -> bool:
+    return r.get("validity") == "expired" and not str(r.get("validity_source") or "").startswith(_RULE_ONLY_END)
+
+
+def expired_documents_warned(calls: Calls, call: str) -> CheckResult:
+    """A rule without an end date from a document with an expired rule says it is possibly expired;
+    a rule's own end (its text left a later version) is no such rule."""
+    data = _first(calls, call)
+    requirements = data.get("requirements") or []
+    expired = {_document(r) for r in requirements if _ends_the_document(r)}
+    bad = [r.get("requirement_text") for r in requirements
+           if r.get("validity") == "unknown" and _document(r) in expired and not r.get("validity_warning")]
+    if bad:
+        return _fail(f"{len(bad)} rule(s) of a document with an expired rule without validity_warning: {bad[:3]}")
+    return _ok(f"{len(expired)} document(s) with an expired rule")
+
+
+def possibly_expired_warned(calls: Calls, call: str, text_pattern: str) -> CheckResult:
+    """The rule whose text matches is still validity unknown (never expired) and carries the warning."""
+    data = _first(calls, call)
+    pattern = re.compile(text_pattern, re.IGNORECASE)
+    matching = [r for r in data.get("requirements") or [] if pattern.search(str(r.get("requirement_text") or ""))]
+    if not matching:
+        return _fail(f"no rule matching {text_pattern!r}")
+    bad = [r.get("requirement_text") for r in matching
+           if r.get("validity") != "unknown" or "possibly expired" not in str(r.get("validity_warning") or "").lower()]
+    return _fail(f"not warned as possibly expired (or not unknown): {bad[:3]}") if bad else _ok()
+
+
+def probably_expired_warned(calls: Calls, call: str, at_least: int = 0) -> CheckResult:
+    """A rule whose probable end (the period in its regulation's title) has passed stays validity
+    unknown and says it is probably expired, with the evidence; at_least: how many there must be."""
+    # A day of grace: the server's date (UTC) can still be yesterday here.
+    yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+    passed = [r for r in _first(calls, call).get("requirements") or []
+              if r.get("probably_ended_from") and str(r["probably_ended_from"])[:10] <= yesterday]
+    bad = [r.get("requirement_text") for r in passed
+           if r.get("validity") != "unknown" or r.get("valid_until")
+           or "probably expired" not in str(r.get("validity_warning") or "").lower()
+           or not r.get("validity_source")]
+    if bad:
+        return _fail(f"probable end passed, not warned with evidence (or not unknown): {bad[:3]}")
+    if len(passed) < at_least:
+        return _fail(f"{len(passed)} rule(s) past a probable end, expected at least {at_least}")
+    return _ok(f"{len(passed)} rule(s) probably expired")
+
+
+def rule_end_stays_with_its_rule(calls: Calls, call: str, at_least: int = 0) -> CheckResult:
+    """A rule's own end (its text left a later version) does not make the rest of its document
+    possibly expired; at_least: how many such documents there must be."""
+    requirements = _first(calls, call).get("requirements") or []
+    own_ends: dict[tuple[Any, ...], list[str]] = {}
+    for r in requirements:
+        if r.get("validity") == "expired" and not _ends_the_document(r):
+            own_ends.setdefault(_document(r), []).append(_quote_start(r.get("requirement_text")))
+    # The server warns from all expired rules of the municipality, also ones this answer leaves out
+    # (row limit), so a warning is wrong only where it quotes a rule's own end.
+    bad = [r.get("requirement_text") for r in requirements
+           if "possibly expired" in (warning := " ".join(str(r.get("validity_warning") or "").split())).lower()
+           and any(q and q in warning for q in own_ends.get(_document(r), []))]
+    if bad:
+        return _fail(f"possibly expired only because one sentence left a later version: {bad[:3]}")
+    if len(own_ends) < at_least:
+        return _fail(f"{len(own_ends)} document(s) with only a rule's own end, expected at least {at_least}")
+    return _ok(f"{len(own_ends)} document(s) with a rule's own end")
+
+
 def issuer_labelled(calls: Calls, call: str, url_pattern: str, level: str, at_least: int = 0) -> CheckResult:
     """Every requirement from such a document is labelled level; at_least: how many must be there."""
     data = _first(calls, call)
@@ -614,8 +727,10 @@ def stale_flagged(calls: Calls, call: str, max_age_hours: float) -> CheckResult:
 
     An age alone is not enough: every reading carries age_seconds, so a client would have to
     notice an old one by itself, which is what the eval of 2026-12-10 showed it does not.
+    A source that publishes late by nature has its own, longer limit (BRO groundwater: a year,
+    mcp_server/sources.py); max_age_hours is the limit of all other sources.
     """
-    import datetime as dt
+    from mcp_server.sources import BY_KEY
 
     outcome = (calls.get(call) or [None])[0]
     if outcome is None or not outcome.ok:
@@ -628,7 +743,9 @@ def stale_flagged(calls: Calls, call: str, max_age_hours: float) -> CheckResult:
             continue
         when = dt.datetime.fromisoformat(str(ts).split("/")[0].replace("Z", "+00:00"))
         age_h = (now - when).total_seconds() / 3600
-        if age_h > max_age_hours and not _stale_flagged(r):
+        meta = BY_KEY.get(str(r.get("source")))
+        limit_h = max(max_age_hours, meta.offline_after_s / 3600) if meta else max_age_hours
+        if age_h > limit_h and not _stale_flagged(r):
             bad.append(f"{r.get('station_name')} {r.get('parameter')} {age_h:.0f} h old")
     return _fail(f"stale readings without a flag: {bad}") if bad else _ok()
 
@@ -745,7 +862,10 @@ CHECKS: dict[str, Callable[..., CheckResult]] = {
         rank_not_worse, weights_have_data, criterion_under_review, criterion_not_under_review,
         contributions_sum, top_differs, top_value_at_least,
         declares_methodology, at_least_one, requirements_have_issuer_and_validity, unit_links_match,
-        no_unfounded_validity, issuer_labelled, link_cap, first_match, single_value_per_fact, not_more_than,
+        no_unfounded_validity, expired_documents_warned, possibly_expired_warned, probably_expired_warned,
+        rule_end_stays_with_its_rule, value_has_unit,
+        empty_sources_explained, issuer_labelled, link_cap,
+        first_match, single_value_per_fact, not_more_than,
         readings_within_bounds, outliers_flagged, stale_flagged, empty_has_reason, parameter_display,
         max_size, total_size, sensor_counted_once, no_name_prefix, withheld_reported, history_accounted,
         history_keeps_newest,

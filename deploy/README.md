@@ -1,6 +1,27 @@
 # Hetzner VPS Deployment
 
-Runs the sensorthings-testbed-connector and monitoring-module on a single Hetzner CX22 VPS behind Caddy (auto-TLS).
+Runs the sensorthings-testbed-connector on a single Hetzner CX22 VPS behind Caddy (auto-TLS).
+
+> `docker-compose.yml`, `Caddyfile`, `deploy.sh`, `webhook.py` and `setup-server.sh` in this folder are a stale copy of the server-1 setup; the live ones are in the geo-insights-platform repo, `infra/hetzner`. `server_health.py` and `frost/` are the live sources of the tools installed by hand on the servers (see Warnings and the frost README): editing them changes nothing on a host until you install them again.
+>
+> The legacy Monitor (monitor.geo-insights.nl, monitoring_module): retirement decided 2026-12-26; it is gone from this copy, and leaves server 1 with the platform `infra/hetzner` change. Rollout order is in "Retiring the Monitor" below.
+
+## Retiring the Monitor (rollout order)
+
+Retirement was decided 2026-12-26. Order matters:
+
+1. Merge this change. Nothing changes on server 1 yet: the files above are not what it runs.
+2. Install `server_health.py` from `main` on server 1, before the container goes away. The installed copy still lists `geo-insights-monitoring-1`, so removing the container first makes Healthchecks.io email a /fail every 15 minutes. Do not install it from an unmerged branch.
+   ```bash
+   install -m 755 server_health.py /usr/local/sbin/server-health
+   server-health connector --dry-run
+   ```
+   Installing main's version also switches on the offsite-backup check and the FROST-only disk floor.
+3. Land and deploy the platform `infra/hetzner` change that drops the `monitoring` service and the `monitor.geo-insights.nl` Caddy block, then reload Caddy and remove the container.
+4. Keep `/opt/geo-insights/monitoring.env` and `/opt/geo-insights/.env` on server 1 until the platform deploy scripts stop reading them (`deploy-staging.sh` refuses with MONITORING_URL_MISSING without SUPABASE_URL in `monitoring.env`; `deploy-production.sh` exits 5 when BACKGROUND_WORKERS=on and it is missing, and runs `docker compose ps -q monitoring`). Remove `monitoring.env` only after that platform change is deployed.
+5. Host-side leftovers: the root crontab line `0 */8 * * * ... docker compose restart monitoring`; the GitHub webhook on the monitoring_module repo (posts to :9000). Archive the monitoring_module repo, do not delete it: its `migrations/011` and `012` are the only source of the two production pg_cron jobs.
+6. After step 3 is live, the owner removes the DNS A record for monitor.geo-insights.nl, and by hand removes `https://monitor.geo-insights.nl/**` and `https://monitor.geo-insights.nl/app/**` from the Supabase Auth redirect allowlist.
+7. Later, at a recreate: the dead names `MONITORING_PUSH_URL` and `MONITORING_PUSH_KEY` can leave server-1 `connector.env` (the code no longer reads them).
 
 ## Quick Start
 
@@ -11,7 +32,6 @@ bash setup-server.sh
 # Then as geo user:
 cd /opt/geo-insights
 nano connector.env    # paste env vars from Render
-nano monitoring.env   # paste env vars from Render
 docker compose up -d
 ```
 
@@ -19,13 +39,12 @@ docker compose up -d
 
 | File | Purpose |
 |------|---------|
-| `docker-compose.yml` | Caddy + connector + monitoring |
+| `docker-compose.yml` | Caddy + connector |
 | `Caddyfile` | Reverse proxy with auto Let's Encrypt |
 | `deploy.sh` | Pull + build + restart (webhook or manual) |
 | `webhook.py` | GitHub push webhook listener (port 9000) |
 | `setup-server.sh` | Initial server provisioning |
 | `connector.env` | Connector env vars (not committed) |
-| `monitoring.env` | Monitoring env vars (not committed) |
 | `frost/` | FROST's database (other server): the index `OBS_DS_PHENTIME`, see below |
 
 ## Manual Deploy
@@ -39,7 +58,6 @@ ssh geo@<IP> "cd /opt/geo-insights && ./deploy.sh"
 ```bash
 # Health checks
 curl https://connector.geo-insights.nl/health
-curl https://monitor.geo-insights.nl/health
 
 # Source freshness
 curl https://connector.geo-insights.nl/connector/freshness

@@ -58,7 +58,9 @@ class PerformanceParam(BaseModel):
     value_min: float | None = None
     value_max: float | None = None
     unit: str | None = None
-    confidence: str | None = None
+    confidence: str | None = Field(
+        default=None, description="high, medium, literature_coefficient, low or estimated. A value whose source "
+                                  "the catalogue cannot confirm counts as low at most")
     region: str | None = Field(default=None, description="Where the value was measured or published (NL, US, ...)")
     source: str | None = Field(
         default=None, description="Title of the source. Null when the value has several (see other_values) or the "
@@ -194,6 +196,33 @@ class PolicyRequirement(BaseModel):
             "gives no end date. Do not present an unknown subsidy as open: check the source"
         ),
     )
+    probably_ended_from: str | None = Field(
+        default=None,
+        description=(
+            "Set on a rule with validity unknown whose regulation has no proven end but a probable one: "
+            "the first day after the period its title names (e.g. Stedelijk Waterplan 2019-2023), or the "
+            "day a later version that keeps none of its rules came into force. Once it has passed, "
+            "validity_warning says the rule is probably expired; validity_source gives the evidence"
+        ),
+    )
+    validity_source: str | None = Field(
+        default=None,
+        description=(
+            "Where valid_until or probably_ended_from comes from, in Dutch: the article that ends the "
+            "regulation (gelezen), its version in the official regulations database (CVDR), a later "
+            "version that no longer has this rule's text, or the period in its title. Cite it with the date"
+        ),
+    )
+    validity_warning: str | None = Field(
+        default=None,
+        description=(
+            "Set on a rule with validity unknown that is probably or possibly expired, with the reason. "
+            "Probably expired: the period in its regulation's title has passed (probably_ended_from). "
+            "Possibly expired: another rule of the same document has expired (e.g. the scheme's subsidy "
+            "ceiling for 2021/2022). validity stays unknown, because the rule has no end date of its own. "
+            "Mention it whenever you show the rule, and do not present it as open"
+        ),
+    )
     issuer_level: IssuerLevel = Field(
         default="unknown",
         description=(
@@ -212,7 +241,11 @@ class PolicyResult(BaseModel):
                                                                        "(None: every issuer)")
     requirements: list[PolicyRequirement] = Field(
         description="The municipality's own rules (issuer_level gemeente) first, then those of other "
-                    "authorities (provincie, waterschap, rijk, unknown); within each, by type and newest first")
+                    "authorities (provincie, waterschap, rijk, unknown). Within each, current rules first: "
+                    "validity valid, then unknown, then unknown with a validity_warning (probably or possibly "
+                    "expired), then expired. Within each of those, by applies_to: measures, then whole_scheme "
+                    "and project_type, then null (not reviewed), then other_activity; within those, by type and "
+                    "newest document first")
     issuer_counts: dict[str, int] = Field(
         default_factory=dict,
         description="Requirements found per issuer_level, before limit: how many are the municipality's own "
@@ -222,6 +255,17 @@ class PolicyResult(BaseModel):
         default=False,
         description="More requirements are on record than were returned: raise limit or filter by measure_slug",
     )
+    expired_left_out: int | None = Field(
+        default=0,
+        description="How many of the requirements left out by limit have expired (validity expired). When it "
+                    "equals the number left out (issuer_counts added up, minus count), every rule not shown "
+                    "has expired: say so rather than suggest a higher limit for current rules. None when more "
+                    "rules are on record than could be read (then the left-out rules are not all known)",
+    )
+    validity_note: str | None = Field(
+        default=None,
+        description="Set when the check for possibly expired rules could not run: then a rule with validity "
+                    "unknown and no validity_warning may still be possibly expired. Say so")
     last_updated: str | None = None
 
 
@@ -509,7 +553,18 @@ class ContextSummary(BaseModel):
     overweight_pct: float | None = None
     leefbaarometer_fysiek: float | None = None
     woz_value: float | None = None
-    avg_income: float | None = None
+    avg_income: float | None = Field(
+        default=None,
+        description="Average personal income per inhabitant of the buurt, in thousands of euro (see "
+                    "avg_income_unit): 31.4 is EUR 31,400",
+    )
+    avg_income_unit: str | None = Field(
+        default=None, description="The unit of avg_income, as CBS gives it; null when avg_income is null")
+    avg_income_source: str | None = Field(
+        default=None,
+        description="The CBS table avg_income comes from and its year (2023 or 2024: which one is not known "
+                    "per buurt here); null when avg_income is null",
+    )
     last_updated: str | None = None
 
 

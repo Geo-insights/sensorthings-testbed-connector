@@ -70,7 +70,7 @@ def test_golden_question(offline_results: dict[str, dict[str, list[Outcome]]], q
 
 def test_questions_file_is_well_formed() -> None:
     questions = load_questions()
-    assert len(questions) == 10
+    assert len(questions) == 11
     ids = [c["id"] for q in questions for c in q["checks"]]
     assert len(ids) == len(set(ids)), "check ids must be unique"
     for q in questions:

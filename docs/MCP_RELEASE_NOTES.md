@@ -12,6 +12,104 @@ under "After the #52 review", which change the login model of Phase 1.
 | `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
 | `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
 
+## 1.6.5: rules about measures first (26 Dec 2026)
+
+Seen live on 26 Dec 2026, after 1.6.4 was deployed: Rotterdam's (GM0599) first 9 rules, the
+current ones, are from gmb-2024-170067, and 8 of them are about other things (`applies_to`
+other_activity: maintenance standards, budgets, "Geen regel: ..." statements). Its one rule
+about a measure (natuurvriendelijke oevers) came 7th. Owner decision of the same day. Code only;
+no data touched.
+
+- **`get_policy_requirements`**: within each issuer and validity band (both unchanged, and still
+  first), rules are ordered by `applies_to`: measures, then whole_scheme and project_type, then
+  null (not reviewed), then other_activity. Within each of those the order is as before: by
+  type, newest document first. `applies_to` never moves an expired rule ahead of a current one,
+  or another authority's rule ahead of the municipality's own. Rotterdam now shows its oevers
+  rule first, then the 8 other current rules; the 11 expired rules shown after them (default
+  limit 20) are now all about measures (before: 8 of 11, with 2 other_activity and 1
+  whole_scheme).
+- other_activity rules are not dropped: without `measure_slug` they come last in their band,
+  with `measure_slug` they stay left out, as before. `expired_left_out`, `issuer_counts` and
+  `truncated` are unchanged, because the validity band still comes before `applies_to`.
+- Null before other_activity, checked on production: 12,015 of the 12,037 rules without
+  `applies_to` are in 17 municipalities with no reviewed rule or only one or two (Eindhoven
+  3,040, GM1724 1,403); of the 2,059 reviewed rules 78% concern measures (973 measures, 539
+  whole_scheme, 86 project_type, 461 other_activity). No municipality has both null and
+  other_activity rules, so this choice changes no answer today. Six gemeente codes (one is
+  UNKNOWN) mix null with measure or scheme rules: there the reviewed rules now come first
+  within a band.
+- Version 1.6.5 in `server.json`; the tools/list snapshot changes with the descriptions. Registry
+  publish: owner.
+
+## 1.6.4: current policy rules first (26 Dec 2026)
+
+Seen live on 26 Dec 2026, after #97 was deployed: Rotterdam's answer (GM0599, default limit 20)
+held only expired rules. Code only; no data touched.
+
+- **`get_policy_requirements`**: within each issuer (the municipality's own rules still first),
+  current rules come first: `validity` valid, then unknown, then unknown with a
+  `validity_warning` (probably or possibly expired), then expired. Within each of those the order
+  is as before: by type, newest document first. Before, the type order alone decided, and
+  `incentive` sorts before `mandate`: Rotterdam's 31 expired 2020/2021 subsidy rules came before
+  its 9 rules of 2024 (no end date), so the 20 shown were 15 expired rules of 2021 and 5 of 2020.
+  Now the 9 come first, then 11 of the 2021 rules.
+- **New in the answer**: `expired_left_out`, how many of the rules the limit left out have
+  expired. Rotterdam: 30 left out, all 30 expired. It is `null` when the read hit its cap of
+  1,000 rows (then rules that were never read, current ones too, are not counted; five
+  municipalities hit the cap today). `issuer_counts` and `truncated` are unchanged.
+- When the check for possibly expired rules cannot run (`validity_note` set), a rule that is
+  really possibly expired has no `validity_warning` and is sorted with the other unknown rules.
+- Issuer before validity, checked on production: Utrecht (GM0344) has 67 valid provincial rules
+  and 78 of its own without an end date. Validity first would fill the default 20 with the
+  province's rules. No municipality has expired rules of its own next to current rules of
+  another authority, so the issuer order hides no current rule today.
+- The database read keeps its order (type, newest document) and its cap of 1,000 rows.
+  Ordering it by `valid_until` was checked and not done: nulls first would cut Eindhoven's
+  (GM0772) 10 valid rows behind its 4,374 rows without an end date; nulls last would read GM1724's
+  1,208 expired rows before its 435 rows without one (rows, not rules: one rule has a row per
+  linked measure).
+- Version 1.6.4 in `server.json`; the tools/list snapshot changes with the descriptions and the
+  new output field. Registry publish: owner.
+
+## 1.6.3: a value without a confirmed source is "low" at most (24 Dec 2026)
+
+From Iust's MCP test of 24 Dec 2026 (point 5). Code only; no data touched.
+
+- **`get_measure_detail`, `compare_measures`**: a value the miner extracted before 11 Dec 2026
+  (methodology `measure_miner_llm_extraction`) cites its run's first source, not its own, so
+  its source was already hidden. Its stored confidence was still shown and still ranked first:
+  the extensive green roof showed 40 dB of noise reduction (sound insulation of the roof, from a
+  stormwater manual) and 15 degrees of indoor cooling as "high". Such a value now counts, and
+  shows, as `low` at most. `estimated` stays `estimated`. measure_miner applies the same rule
+  (branch `fix/pick-uncited-mined-low`), so the value shown stays the value scored once the
+  goal scores are recomputed.
+- On production (read 24 Dec): 268 such rows, 249 of them above low; 18 shown values change on
+  13 measures (extensive green roof noise 40 -> 6 dB, Hamburg). The stored goal scores do not
+  change with this release: 12 of them on 8 measures would change on a recompute, which is
+  the owner's decision.
+
+## 1.6.2: freshness by each source's own delay (24 Dec 2026)
+
+From Iust's MCP test of 24 Dec 2026 (points 3 and 4). Code only; no data touched.
+
+- **`get_data_freshness`**: a source is judged by its normal delay (`mcp_server/sources.py`),
+  not by one 1-hour/24-hour rule. Fresh within: 1 hour for KNMI, Sensor.Community, Ohnics and
+  TGV; 3 hours for Luchtmeetnet and Meet je Stad; 6 hours for Samen Meten and Levellog;
+  90 days for BRO groundwater. Offline after 24 hours, BRO after 365 days. Each entry now
+  carries `fresh_within_seconds`, `offline_after_seconds` and, for slow sources, `delay_note`.
+  Before, Luchtmeetnet and Samen Meten read stale an hour after their last value, which is
+  normal for them.
+- **The latest date, however old.** A source with nothing in the last 24 hours is looked up
+  in its Datastreams (`phenomenonTime`, which FROST keeps as the span of the observations;
+  at most 6 pages of 1,000, no Observations query). Before, Kafka (last value 27 Nov) and
+  BRO (488 stations, newest level 9 Dec) showed `latest_observation: null`, as if FROST held
+  nothing. Checked on production 24 Dec: a page takes about 0.05 s.
+- **`get_latest_readings`**: the `stale` flag uses the source's offline limit, so a BRO level
+  of a few weeks is no longer flagged; one older than a year is. The empty-result message
+  names a source's last date when it is offline.
+- Version 1.6.2 in `server.json`; the tools/list snapshot changes with the descriptions and
+  the new output fields. Registry publish: owner.
+
 ## 1.6.1: category permeable_surfaces (17 Dec 2026)
 
 Fix 15 of the Provincie Zuid-Holland walkthrough, owner decisions of 17 Dec 2026. Platform

@@ -5,7 +5,6 @@
 # Usage:
 #   ./deploy.sh              # pull + build + restart all
 #   ./deploy.sh connector    # rebuild only the connector
-#   ./deploy.sh monitoring   # rebuild only the monitoring module
 
 set -euo pipefail
 
@@ -18,9 +17,6 @@ echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) Deploy started (service=$SERVICE)"
 # Pull latest code
 if [ "$SERVICE" = "all" ] || [ "$SERVICE" = "connector" ]; then
     git -C sensorthings-testbed-connector pull --ff-only
-fi
-if [ "$SERVICE" = "all" ] || [ "$SERVICE" = "monitoring" ]; then
-    git -C monitoring_module pull --ff-only
 fi
 # The MCP server runs on the FROST host, not here: see deploy/README.md.
 
@@ -38,7 +34,7 @@ docker image prune -f
 
 echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) Deploy complete"
 
-# Health check. Ports 8010/8020 are not published on the host (only Caddy's
+# Health check. Port 8010 is not published on the host (only Caddy's
 # 80/443 are), so curling localhost always failed and every deploy printed FAIL.
 # Read the container's own Docker healthcheck (GET /health inside the container,
 # every 30 s after a 30-60 s start period) and wait until it settles.
@@ -63,7 +59,4 @@ check_health() {
 }
 if [ "$SERVICE" = "all" ] || [ "$SERVICE" = "connector" ]; then
     check_health connector
-fi
-if [ "$SERVICE" = "all" ] || [ "$SERVICE" = "monitoring" ]; then
-    check_health monitoring
 fi

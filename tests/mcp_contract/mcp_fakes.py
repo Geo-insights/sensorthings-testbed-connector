@@ -117,7 +117,8 @@ THINGS = [
 ]
 
 # Sources that sent an observation in the last 24 hours. sensor_community has a station
-# but nothing recent (offline); the other known sources have no stations here (no_data).
+# whose last observation is 3 days old (offline, with that date); the other known sources
+# have no stations here (no_data).
 RECENT_SOURCES = {"luchtmeetnet", "knmi_weather"}
 
 # (datastream id, thing id, observed property display name, unit symbol)
@@ -312,6 +313,12 @@ def _frost_handler(request: httpx.Request) -> httpx.Response:
         if source is not None:
             src_things = {t["@iot.id"] for t in THINGS if t["properties"]["source"] == source}
             rows = [r for r in rows if r[1] in src_things]
+        if params.get("$select") == "phenomenonTime":
+            # The freshness fallback: each datastream's observation span. Every fake datastream
+            # last reported 3 days ago (the recent sources answer from Observations first).
+            skip = int(params.get("$skip", "0"))
+            span = f"{_now_iso(30 * 24 * 60)}/{_now_iso(3 * 24 * 60)}"
+            return httpx.Response(200, json={"value": [{"phenomenonTime": span} for _ in rows][skip:]})
         expand = params.get("$expand", "")
         n_obs = 0 if "Observations" not in expand else (1 if "$top=1;" in expand else 3)
         out = [_datastream_row(*r, n_obs=n_obs) for r in rows]

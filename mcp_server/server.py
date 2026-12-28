@@ -487,9 +487,12 @@ async def get_latest_readings(
 async def get_data_freshness(ctx: Context | None = None) -> FreshnessResult:
     """Check how recent each source's newest observation is.
 
-    Per source: latest_observation, age_seconds and a status: "fresh" (under 1 hour old),
-    "stale" (under 24 hours), "offline" (nothing in the last 24 hours), "no_data" (no
-    stations) or "unreachable" (the query for that source failed or timed out). One
+    Per source: latest_observation (however old), age_seconds and a status judged by that
+    source's normal delay: "fresh" (younger than fresh_within_seconds, e.g. 1 hour for live
+    sensors, 6 hours for Samen Meten, 90 days for BRO groundwater, which owners deliver
+    months late), "stale" (later than normal), "offline" (older than offline_after_seconds,
+    24 hours for most sources), "no_data" (no stations) or "unreachable" (the query for
+    that source failed or timed out). delay_note says why a source is late by nature. One
     failing source is reported as unreachable; it does not fail the call.
 
     Use it when readings come back empty or old, or to check source health.
@@ -565,8 +568,12 @@ async def get_policy_requirements(
     then those of the province, water board or state; issuer_counts gives the split. applies_to
     says whether a rule is about the measures it names, a whole scheme, a kind of project or
     something that is no measure (activity names it); null means not reviewed. Within
-    each, by type and newest document first. truncated=true means more are on record: raise
-    limit, filter by measure_slug or by issuer_level.
+    each issuer, current rules first: valid, then validity unknown, then probably or possibly
+    expired (validity_warning), then expired; within each of those, rules about measures first,
+    then whole_scheme and project_type, then null, then other_activity; within those, by type
+    and newest document first.
+    truncated=true means more are on record: raise limit, filter by measure_slug or by
+    issuer_level; expired_left_out says how many of those left out have expired.
 
     Premium tool: needs a premium account or an organization API key on API Pro.
     """

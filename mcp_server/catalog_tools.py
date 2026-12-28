@@ -52,7 +52,7 @@ from mcp_server.catalog_schemas import (
     UnitPrice,
 )
 from mcp_server.performance import performance_params, range_text
-from mcp_server.supabase_client import SupabaseReadClient
+from mcp_server.supabase_client import SupabaseCircuitOpen, SupabaseReadClient
 from mcp_server.validation import (
     CATEGORIES,
     GOALS,
@@ -414,14 +414,149 @@ def _applies_to(row: Mapping[str, Any]) -> AppliesTo | None:
     return cast("AppliesTo", stored) if isinstance(stored, str) and stored in APPLIES_TO else None
 
 
-def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
-    if not valid_until:
-        return "unknown"
+def _date(value: object) -> datetime.date | None:
+    """A date column (2026-12-31, or a timestamp that starts with one); None when empty or unreadable."""
+    if not value:
+        return None
     try:
-        end = datetime.date.fromisoformat(str(valid_until)[:10])
+        return datetime.date.fromisoformat(str(value)[:10])
     except ValueError:
+        return None
+
+
+def _validity(valid_until: str | None, today: datetime.date) -> Literal["valid", "expired", "unknown"]:
+    end = _date(valid_until)
+    if end is None:
         return "unknown"
     return "valid" if end >= today else "expired"
+
+
+def _text(value: object) -> str | None:
+    """A text column on one line; None when empty."""
+    return (" ".join(str(value).split()) or None) if value else None
+
+
+def _probably_expired_warning(probably_ended_from: object, source: object, today: datetime.date) -> str | None:
+    """Why a rule without an end date is probably expired: its own evidence (the period in the title
+    of its regulation has passed), set by the policy scope review (measure_miner reports/policy_scope)
+    only where no end date could be proven. None until that day comes."""
+    start = _date(probably_ended_from)
+    if start is None or start > today:
+        return None
+    evidence = _text(source) or "no evidence recorded"
+    return (f"Probably expired since {start.isoformat()} ({evidence}). No end date is on record, so validity "
+            "stays unknown; check the source before presenting it as open.")
+
+
+# The publication number in an official URL (gmb-2024-170067): one document, whatever the title or
+# URL form (.html, .pdf) of a row.
+_PUBLICATION_RE = re.compile(r"/((?:gmb|prb|wsb|stcrt)-\d{4}-\d+)(?!\d)", re.IGNORECASE)
+
+
+def _document_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    """One published document: its publication number when the URL holds one, else the title,
+    date and URL that also group a rule's rows."""
+    url = row.get("source_url")
+    match = _PUBLICATION_RE.search(url) if isinstance(url, str) else None
+    if match:
+        return ("publication", match.group(1).lower())
+    return row.get("document_title"), row.get("document_date"), url
+
+
+# Columns of the expired-rules read: only what the warning names, and where the end comes from.
+_EXPIRED_SELECT = "requirement_text,document_title,document_date,source_url,valid_until"
+_WARNING_QUOTE_CHARS = 120
+
+# validity_source of an end that holds for one rule only: a later version of the regulation no
+# longer has the rule's text, while the regulation itself goes on (measure_miner
+# computation/policy_validity.py, rule_end; its test pins this wording). Such an end says nothing
+# about the document's other rules, so it never makes them possibly expired.
+RULE_ONLY_END = "tekst niet meer in "
+
+
+def _ends_the_document(row: Mapping[str, Any]) -> bool:
+    """Whether an expired rule says something about its document's other rules."""
+    return not str(row.get("validity_source") or "").startswith(RULE_ONLY_END)
+
+
+async def _expired_by_document(
+    client: SupabaseReadClient, gemeente_code: str, today: datetime.date, *, with_source: bool,
+) -> dict[tuple[Any, ...], list[Mapping[str, Any]]] | None:
+    """Every expired rule of the municipality, per document, whatever measure or issuer it has.
+
+    A read of its own: the main read may be narrowed to one measure (!inner), one issuer or the
+    row cap, and the expired rule of a document (a 2021/2022 subsidy ceiling) is often linked to
+    no measure or another one. None when the read fails (e.g. before mcp_04 adds valid_until):
+    the answer then says its rules were not checked. with_source: the table has validity_source
+    (the main read, select *, shows it); before the scope review adds it there are no rule-only ends.
+    """
+    params = {
+        "select": _EXPIRED_SELECT + (",validity_source" if with_source else ""),
+        "gemeente_code": f"eq.{gemeente_code}",
+        "valid_until": f"lt.{today.isoformat()}",
+        "order": "valid_until.desc",
+        "limit": str(_POLICY_ROW_CAP),
+    }
+    if with_source:
+        # Rule-only ends are left out by the database too, so they do not use up the row cap.
+        params["or"] = f'(validity_source.is.null,validity_source.not.like."{RULE_ONLY_END}*")'
+    try:
+        rows = await client.get("measure_policy_context", params=params)
+    except (httpx.HTTPError, SupabaseCircuitOpen) as exc:
+        logger.warning("get_policy_requirements: expired-rules read failed for %s: %s",
+                       gemeente_code, type(exc).__name__)
+        return None
+    by_document: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
+    for r in rows or []:
+        # The filter is re-checked here: a rule counts only if it has really expired, and only
+        # when its end is not one of that rule alone.
+        if _validity(r.get("valid_until"), today) == "expired" and _ends_the_document(r):
+            by_document.setdefault(_document_key(r), []).append(r)
+    return by_document
+
+
+def _possibly_expired_warning(expired: list[Mapping[str, Any]]) -> str:
+    """Why a rule without an end date is possibly expired: the latest-ending expired rule of its document."""
+    last = max(expired, key=lambda r: str(r.get("valid_until") or ""))
+    text = " ".join(str(last.get("requirement_text") or "").split())
+    if len(text) > _WARNING_QUOTE_CHARS:
+        text = text[:_WARNING_QUOTE_CHARS - 1].rstrip() + "…"
+    others = f" (and {len(expired) - 1} other expired rule(s))" if len(expired) > 1 else ""
+    return (f"Possibly expired: another rule of the same document expired on {str(last['valid_until'])[:10]}: "
+            f"\"{text}\"{others}. This rule has no end date of its own, so its validity stays unknown; "
+            "check the source before presenting it as open.")
+
+
+VALIDITY_NOT_CHECKED = (
+    "Validity not checked: the expired rules of this municipality could not be read just now, so a rule "
+    "with validity unknown and no validity_warning may belong to a document whose other rules have "
+    "expired (it would carry validity_warning). Do not present any of them as open; check the source.")
+
+
+def _currency_band(q: PolicyRequirement) -> int:
+    """Where a rule goes within its issuer: valid, unknown, probably/possibly expired, expired.
+
+    Rotterdam (2026-12-26) listed its 2020 and 2021 subsidy rules, all expired, before its 2024
+    ones (no end date): incentive sorts before mandate, so the limit of 20 held only expired rules.
+    """
+    if q.validity == "valid":
+        return 0
+    if q.validity == "expired":
+        return 3
+    return 2 if q.validity_warning else 1
+
+
+# Where a rule goes within its issuer and validity band (owner, 2026-12-26): rules about measures
+# first, then conditions of a scheme or a kind of project, then rules not reviewed yet, and rules
+# about something that is no measure last. Rotterdam's 9 current rules (gmb-2024-170067) held 8
+# about other things (maintenance standards, budgets) ahead of its one rule about a measure.
+# Not reviewed (None) goes before other_activity: on production (2026-12-26) the 12,037 rules
+# without applies_to are nearly all in municipalities not reviewed yet, and of the 2,059 reviewed
+# rules 78% concern measures (measures, whole_scheme, project_type). No municipality has both
+# rules without applies_to and other_activity rules, so this choice changes no answer today.
+_APPLIES_TO_ORDER: dict[AppliesTo | None, int] = {
+    "measures": 0, "whole_scheme": 1, "project_type": 1, None: 2, "other_activity": 3,
+}
 
 
 async def get_policy_requirements(
@@ -475,6 +610,9 @@ async def get_policy_requirements(
     params: dict[str, str] = {
         "select": "*,bgi_measures(name,slug)",
         "gemeente_code": f"eq.{gemeente_code}",
+        # Not by valid_until (checked on production 2026-12-26): nulls first would cut Eindhoven's
+        # 10 valid rows behind its 4,374 without an end date, nulls last would read GM1724's 1,208
+        # expired rows before its 435 without one. Current rules go first after the read (below).
         "order": "requirement_type,document_date.desc",
         # One rule comes back once per linked measure, so limit counts requirements after
         # grouping (below), not rows: count and truncated used to disagree (19, truncated).
@@ -528,6 +666,9 @@ async def get_policy_requirements(
                 grouped[key].measure_names.append(measure)
             continue
         valid_until = r.get("valid_until")
+        validity = _validity(valid_until, today)
+        # Only a rule without a proven end can be probably expired (the scope review never sets both).
+        probably_ended_from = _date(r.get("probably_ended_from")) if validity == "unknown" else None
         grouped[key] = PolicyRequirement(
             requirement_type=r["requirement_type"],
             requirement_text=r["requirement_text"],
@@ -544,18 +685,46 @@ async def get_policy_requirements(
             quantitative_value=r.get("quantitative_value"),
             quantitative_unit=r.get("quantitative_unit"),
             valid_until=valid_until,
-            validity=_validity(valid_until, today),
+            validity=validity,
+            probably_ended_from=probably_ended_from.isoformat() if probably_ended_from else None,
+            validity_source=_text(r.get("validity_source")),
+            validity_warning=(_probably_expired_warning(probably_ended_from, r.get("validity_source"), today)
+                              if probably_ended_from else None),
             issuer_level=row_issuer_level(r),
         )
+    # A rule without an end date in a document whose other rule has expired is possibly expired.
+    # Decided on every rule of the document (a read of its own), before the issuer filter and limit.
+    # A rule that is probably expired on its own evidence (above) keeps that warning.
+    unknown = [q for q in grouped.values() if q.validity == "unknown" and q.validity_warning is None]
+    checked = True
+    if unknown:
+        expired = await _expired_by_document(client, gemeente_code, today,
+                                             with_source=any("validity_source" in r for r in rows))
+        checked = expired is not None
+        for q in unknown:
+            document = _document_key({"document_title": q.document_title, "document_date": q.document_date,
+                                      "source_url": q.source_url})
+            if siblings := (expired or {}).get(document):
+                q.validity_warning = _possibly_expired_warning(siblings)
     requirements = [q for q in grouped.values() if level is None or q.issuer_level == level]
-    # The municipality's own rules first, then those of other authorities; the sort is
-    # stable, so within each issuer the order stays by type and newest document first.
-    requirements.sort(key=lambda q: _ISSUER_ORDER[q.issuer_level])
+    # The municipality's own rules first, then those of other authorities; within each issuer
+    # the current rules first, so the limit cuts expired rules before current ones; within each
+    # validity band the rules about measures first (_APPLIES_TO_ORDER), so the limit cuts rules
+    # about other things before them, never a current rule for an expired one. The sort is
+    # stable, so within each of those the order stays by type and newest document first (the read).
+    # Issuer before validity: Utrecht's 67 valid provincial rules would otherwise fill the
+    # default 20 ahead of its 78 own rules (no end date); issuer_counts covers every issuer.
+    requirements.sort(key=lambda q: (_ISSUER_ORDER[q.issuer_level], _currency_band(q),
+                                     _APPLIES_TO_ORDER[q.applies_to]))
     issuer_counts: dict[str, int] = {}
     for q in requirements:
         issuer_counts[q.issuer_level] = issuer_counts.get(q.issuer_level, 0) + 1
     truncated = rows_cut or len(requirements) > limit
+    # Not counted when the read was cut: rules never read (current ones too) would be missing,
+    # and "every rule not shown has expired" could be false.
+    expired_left_out = None if rows_cut else sum(q.validity == "expired" for q in requirements[limit:])
     requirements = requirements[:limit]
+    not_checked = not checked and any(q.validity == "unknown" and q.validity_warning is None for q in requirements)
 
     return PolicyResult(
         gemeente_code=gemeente_code,
@@ -565,6 +734,8 @@ async def get_policy_requirements(
         issuer_counts=issuer_counts,
         count=len(requirements),
         truncated=truncated,
+        expired_left_out=expired_left_out,
+        validity_note=VALIDITY_NOT_CHECKED if not_checked else None,
         # When the requirements were extracted from their documents (document_date is per rule).
         last_updated=_latest(r.get("extracted_at") for r in rows),
     )
@@ -1259,6 +1430,18 @@ async def rank_measures(
     )
 
 
+# avg_income in geo_context.buurt_indicators is CBS "Gemiddeld inkomen per inwoner", loaded as is
+# (scripts/build_cbs_buurt_indicators_sql.py, factor 1.0). CBS gives its unit as "x 1 000 euro" in
+# both tables (DataProperties of 85984NED and 85618NED, checked 2026-12-22). The year per buurt is
+# in buurt_indicators.source, which mcp_context_at does not return.
+AVG_INCOME_UNIT = "x 1 000 EUR per inhabitant"
+AVG_INCOME_SOURCE = (
+    "CBS Kerncijfers wijken en buurten, 'Gemiddeld inkomen per inwoner': the arithmetic mean personal "
+    "income per person in private households. From 85984NED (2024, provisional figures) where CBS has "
+    "it, else 85618NED (2023): 2023 or 2024, which one is not known per buurt here."
+)
+
+
 async def get_context_summary(
     client: SupabaseReadClient,
     lat: float,
@@ -1279,6 +1462,7 @@ async def get_context_summary(
     # EPSG:28992 table and queried geo_context, which REST does not expose.
     rows = await client.rpc("mcp_context_at", params={"p_lat": lat, "p_lon": lon})
     row: dict[str, Any] = rows[0] if isinstance(rows, list) and rows else {}
+    has_income = row.get("avg_income") is not None
 
     return ContextSummary(
         buurt_code=row.get("buurt_code"),
@@ -1295,6 +1479,8 @@ async def get_context_summary(
         leefbaarometer_fysiek=row.get("leefbaarometer_fysiek"),
         woz_value=row.get("woz_value"),
         avg_income=row.get("avg_income"),
+        avg_income_unit=AVG_INCOME_UNIT if has_income else None,
+        avg_income_source=AVG_INCOME_SOURCE if has_income else None,
     )
 
 

@@ -21,6 +21,11 @@ class SourceInfo(BaseModel):
     source_attribution: str
     available: bool = Field(default=True, description="False when this source could not be queried just now")
     error: str | None = None
+    empty: bool = Field(
+        default=False,
+        description="True when the source has no stations at all (station_count 0): it is registered here but "
+                    "has nothing to read, anywhere. Do not present it as a working source")
+    note: str | None = Field(default=None, description="Why the source is empty, in words; null when it is not")
 
 
 class SourcesResult(BaseModel):
@@ -48,7 +53,8 @@ class ParametersResult(BaseModel):
 
 class ReadingFlag(BaseModel):
     code: Literal["stale", "outlier", "below_zero"] = Field(
-        description="stale: older than 24 hours, not a current value. outlier: far from the official "
+        description="stale: older than its source's offline limit (24 hours for most sources, a year "
+                    "for BRO groundwater, see get_data_freshness), not a current value. outlier: far from the official "
                     "stations (or, without one nearby, the other sensors) within the radius; it may be a "
                     "real local peak, but do not present it as typical. below_zero: an official station's "
                     "value just below zero, within its measurement uncertainty: report it as about zero")
@@ -157,11 +163,23 @@ class ReadingsResult(BaseModel):
 class FreshnessEntry(BaseModel):
     source: str
     source_attribution: str
-    latest_observation: str | None = None
+    latest_observation: str | None = Field(
+        default=None, description="Time of the source's newest observation, however old; null when it has "
+                                  "none at all")
     age_seconds: int | None = None
-    status: str = Field(description="One of: fresh (latest reading <1h old), stale (<24h), offline (nothing in "
-                                    "the last 24h), no_data (no stations), unreachable (query failed or timed out)")
+    status: str = Field(description="One of: fresh (latest reading younger than fresh_within_seconds: on "
+                                     "time for this source), stale (later than normal, younger than "
+                                     "offline_after_seconds), offline (older than that, or stations without "
+                                     "any observation), no_data (no stations), unreachable (query failed or "
+                                     "timed out)")
+    fresh_within_seconds: int | None = Field(
+        default=None, description="This source's normal delay: up to this age a reading is on time (1 hour "
+                                  "for live sensors, longer for sources that publish late)")
+    offline_after_seconds: int | None = Field(
+        default=None, description="Past this age the source counts as offline (24 hours for most sources)")
+    delay_note: str | None = Field(default=None, description="Why this source publishes late, when it does")
     error: str | None = None
+    note: str | None = Field(default=None, description="With status no_data: why, in words")
 
 
 class FreshnessResult(BaseModel):

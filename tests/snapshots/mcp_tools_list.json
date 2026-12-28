@@ -487,7 +487,32 @@
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "description": "Average personal income per inhabitant of the buurt, in thousands of euro (see avg_income_unit): 31.4 is EUR 31,400"
+        },
+        "avg_income_unit": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The unit of avg_income, as CBS gives it; null when avg_income is null"
+        },
+        "avg_income_source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The CBS table avg_income comes from and its year (2023 or 2024: which one is not known per buurt here); null when avg_income is null"
         },
         "last_updated": {
           "anyOf": [
@@ -514,7 +539,7 @@
   {
     "name": "get_data_freshness",
     "title": "Check Data Freshness",
-    "description": "Check how recent each source's newest observation is.\n\n    Per source: latest_observation, age_seconds and a status: \"fresh\" (under 1 hour old),\n    \"stale\" (under 24 hours), \"offline\" (nothing in the last 24 hours), \"no_data\" (no\n    stations) or \"unreachable\" (the query for that source failed or timed out). One\n    failing source is reported as unreachable; it does not fail the call.\n\n    Use it when readings come back empty or old, or to check source health.\n    ",
+    "description": "Check how recent each source's newest observation is.\n\n    Per source: latest_observation (however old), age_seconds and a status judged by that\n    source's normal delay: \"fresh\" (younger than fresh_within_seconds, e.g. 1 hour for live\n    sensors, 6 hours for Samen Meten, 90 days for BRO groundwater, which owners deliver\n    months late), \"stale\" (later than normal), \"offline\" (older than offline_after_seconds,\n    24 hours for most sources), \"no_data\" (no stations) or \"unreachable\" (the query for\n    that source failed or timed out). delay_note says why a source is late by nature. One\n    failing source is reported as unreachable; it does not fail the call.\n\n    Use it when readings come back empty or old, or to check source health.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -538,7 +563,8 @@
                   "type": "null"
                 }
               ],
-              "default": null
+              "default": null,
+              "description": "Time of the source's newest observation, however old; null when it has none at all"
             },
             "age_seconds": {
               "anyOf": [
@@ -552,8 +578,44 @@
               "default": null
             },
             "status": {
-              "description": "One of: fresh (latest reading <1h old), stale (<24h), offline (nothing in the last 24h), no_data (no stations), unreachable (query failed or timed out)",
+              "description": "One of: fresh (latest reading younger than fresh_within_seconds: on time for this source), stale (later than normal, younger than offline_after_seconds), offline (older than that, or stations without any observation), no_data (no stations), unreachable (query failed or timed out)",
               "type": "string"
+            },
+            "fresh_within_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "This source's normal delay: up to this age a reading is on time (1 hour for live sensors, longer for sources that publish late)"
+            },
+            "offline_after_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Past this age the source counts as offline (24 hours for most sources)"
+            },
+            "delay_note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Why this source publishes late, when it does"
             },
             "error": {
               "anyOf": [
@@ -565,6 +627,18 @@
                 }
               ],
               "default": null
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "With status no_data: why, in words"
             }
           },
           "required": [
@@ -822,7 +896,7 @@
         "ReadingFlag": {
           "properties": {
             "code": {
-              "description": "stale: older than 24 hours, not a current value. outlier: far from the official stations (or, without one nearby, the other sensors) within the radius; it may be a real local peak, but do not present it as typical. below_zero: an official station's value just below zero, within its measurement uncertainty: report it as about zero",
+              "description": "stale: older than its source's offline limit (24 hours for most sources, a year for BRO groundwater, see get_data_freshness), not a current value. outlier: far from the official stations (or, without one nearby, the other sensors) within the radius; it may be a real local peak, but do not present it as typical. below_zero: an official station's value just below zero, within its measurement uncertainty: report it as about zero",
               "enum": [
                 "stale",
                 "outlier",
@@ -1373,7 +1447,8 @@
                   "type": "null"
                 }
               ],
-              "default": null
+              "default": null,
+              "description": "high, medium, literature_coefficient, low or estimated. A value whose source the catalogue cannot confirm counts as low at most"
             },
             "region": {
               "anyOf": [
@@ -1895,7 +1970,7 @@
   {
     "name": "get_policy_requirements",
     "title": "Get Municipality Policy Requirements",
-    "description": "Get the BGI policy requirements published for a Dutch municipality.\n\n    Extracted from Officiele Bekendmakingen (official government publications): what is\n    required, recommended or subsidized, with document titles, dates, amounts and source\n    URLs. Each rule has an issuer_level: the municipality's own rules (gemeente) come first,\n    then those of the province, water board or state; issuer_counts gives the split. applies_to\n    says whether a rule is about the measures it names, a whole scheme, a kind of project or\n    something that is no measure (activity names it); null means not reviewed. Within\n    each, by type and newest document first. truncated=true means more are on record: raise\n    limit, filter by measure_slug or by issuer_level.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
+    "description": "Get the BGI policy requirements published for a Dutch municipality.\n\n    Extracted from Officiele Bekendmakingen (official government publications): what is\n    required, recommended or subsidized, with document titles, dates, amounts and source\n    URLs. Each rule has an issuer_level: the municipality's own rules (gemeente) come first,\n    then those of the province, water board or state; issuer_counts gives the split. applies_to\n    says whether a rule is about the measures it names, a whole scheme, a kind of project or\n    something that is no measure (activity names it); null means not reviewed. Within\n    each issuer, current rules first: valid, then validity unknown, then probably or possibly\n    expired (validity_warning), then expired; within each of those, rules about measures first,\n    then whole_scheme and project_type, then null, then other_activity; within those, by type\n    and newest document first.\n    truncated=true means more are on record: raise limit, filter by measure_slug or by\n    issuer_level; expired_left_out says how many of those left out have expired.\n\n    Premium tool: needs a premium account or an organization API key on API Pro.\n    ",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2110,6 +2185,42 @@
               ],
               "type": "string"
             },
+            "probably_ended_from": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Set on a rule with validity unknown whose regulation has no proven end but a probable one: the first day after the period its title names (e.g. Stedelijk Waterplan 2019-2023), or the day a later version that keeps none of its rules came into force. Once it has passed, validity_warning says the rule is probably expired; validity_source gives the evidence"
+            },
+            "validity_source": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Where valid_until or probably_ended_from comes from, in Dutch: the article that ends the regulation (gelezen), its version in the official regulations database (CVDR), a later version that no longer has this rule's text, or the period in its title. Cite it with the date"
+            },
+            "validity_warning": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Set on a rule with validity unknown that is probably or possibly expired, with the reason. Probably expired: the period in its regulation's title has passed (probably_ended_from). Possibly expired: another rule of the same document has expired (e.g. the scheme's subsidy ceiling for 2021/2022). validity stays unknown, because the rule has no end date of its own. Mention it whenever you show the rule, and do not present it as open"
+            },
             "issuer_level": {
               "default": "unknown",
               "description": "Who issued the document: the catalogue's own issuer_level, else its official publication type: gemeente (gmb-, the municipality's own rule), provincie (prb-), waterschap (wsb-), rijk (stcrt-); unknown when neither says. Present rules of other authorities as such, not as the municipality's own",
@@ -2160,7 +2271,7 @@
           "description": "The issuer_level filter, as given (None: every issuer)"
         },
         "requirements": {
-          "description": "The municipality's own rules (issuer_level gemeente) first, then those of other authorities (provincie, waterschap, rijk, unknown); within each, by type and newest first",
+          "description": "The municipality's own rules (issuer_level gemeente) first, then those of other authorities (provincie, waterschap, rijk, unknown). Within each, current rules first: validity valid, then unknown, then unknown with a validity_warning (probably or possibly expired), then expired. Within each of those, by applies_to: measures, then whole_scheme and project_type, then null (not reviewed), then other_activity; within those, by type and newest document first",
           "items": {
             "$ref": "#/$defs/PolicyRequirement"
           },
@@ -2180,6 +2291,30 @@
           "default": false,
           "description": "More requirements are on record than were returned: raise limit or filter by measure_slug",
           "type": "boolean"
+        },
+        "expired_left_out": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 0,
+          "description": "How many of the requirements left out by limit have expired (validity expired). When it equals the number left out (issuer_counts added up, minus count), every rule not shown has expired: say so rather than suggest a higher limit for current rules. None when more rules are on record than could be read (then the left-out rules are not all known)"
+        },
+        "validity_note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set when the check for possibly expired rules could not run: then a rule with validity unknown and no validity_warning may still be possibly expired. Say so"
         },
         "last_updated": {
           "anyOf": [
@@ -2689,6 +2824,23 @@
                 }
               ],
               "default": null
+            },
+            "empty": {
+              "default": false,
+              "description": "True when the source has no stations at all (station_count 0): it is registered here but has nothing to read, anywhere. Do not present it as a working source",
+              "type": "boolean"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Why the source is empty, in words; null when it is not"
             }
           },
           "required": [

@@ -7,7 +7,8 @@ fixed rule (measure_miner computation/performance_pick.py, measure_miner#37); th
 applies the same rule, so the value shown is the value scored:
 
 1. rows without any number are dropped;
-2. the highest confidence wins (CONFIDENCE_ORDER);
+2. the highest confidence wins (CONFIDENCE_ORDER); a mined row from before the citation fix
+   (see _MINED_CITATIONS_HOLD_FROM) counts as "low" at most;
 3. among those, rows measured in the Netherlands win;
 4. among those, the rows added to the catalogue last win (by day: one extraction run counts as
    one date);
@@ -40,6 +41,9 @@ CONFIDENCE_ORDER: tuple[str, ...] = ("high", "medium", "literature_coefficient",
 # up to the last one, of 2026-11-13, has exactly one source). A grass-paver
 # cooling of 3.9 degrees cites a page that holds no temperature. So the citation of an older
 # mined row is not shown; the pick rule still reads its country, as the goal scores do.
+# Its confidence was the extractor's own judgement of a sentence nobody can now find, so such a
+# row counts, and is shown, as "low" at most (Iust's MCP test 2026-12-24: 40 dB of noise
+# reduction and 15 degrees of indoor cooling showed as "high" without a source).
 _MINED = "measure_miner_llm_extraction"
 _MINED_CITATIONS_HOLD_FROM = "2026-12-11"
 _NL_LABELS = frozenset({"NL", "NETHERLANDS", "THE NETHERLANDS", "NEDERLAND"})
@@ -107,6 +111,13 @@ def classify_cooling(value: float | None, target: str | None, excerpt: str | Non
     return "air"
 
 
+def uncited_confidence(confidence: str | None) -> str | None:
+    """The confidence of a mined row whose source is not certain: "low" unless it was lower already."""
+    if confidence in CONFIDENCE_ORDER and _rank(confidence) < _rank("low"):
+        return "low"
+    return confidence
+
+
 def _row(raw: Mapping[str, Any]) -> _Row:
     unit = raw.get("parameter_units") or {}
     conditions = raw.get("conditions")
@@ -119,7 +130,8 @@ def _row(raw: Mapping[str, Any]) -> _Row:
     row = _Row(
         key=raw["parameter_key"], display_name=unit.get("display_name"), unit=unit.get("unit_symbol"),
         typical=_number(raw.get("value_typical")), low=_number(raw.get("value_min")),
-        high=_number(raw.get("value_max")), confidence=raw.get("confidence"),
+        high=_number(raw.get("value_max")),
+        confidence=raw.get("confidence") if cited else uncited_confidence(raw.get("confidence")),
         region=region or (country if cited else None), source=_text(evidence.get("title")) if cited else None,
         dutch=any(label is not None and label.upper() in _NL_LABELS for label in (region, country)),
         day=day, row_id=str(raw.get("id") or ""),

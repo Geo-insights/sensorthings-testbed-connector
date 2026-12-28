@@ -151,6 +151,43 @@ def test_a_mined_row_from_before_the_citation_fix_names_no_source():
     assert (p.region, p.source) == ("Philadelphia, USA", "4.2 Porous Surfaces")
 
 
+def mined_row(value: float, confidence: str, **kwargs: Any) -> dict[str, Any]:
+    return {**row(value, confidence, **kwargs), "methodology": "measure_miner_llm_extraction"}
+
+
+def test_an_uncited_mined_value_counts_and_shows_as_low_at_most():
+    # Iust's MCP test 2026-12-24: the extensive green roof's noise rows on production. 40 dB
+    # (sound insulation of the roof build-up, from a stormwater manual) was "high" without a
+    # source and beat Hamburg's 6 dB; as two "low" rows the later one wins.
+    noise = "noise_reduction_db"
+    rows = [
+        mined_row(40.0, "high", key=noise, region="CA", title="Design criteria for green roofs", day="2026-10-15"),
+        mined_row(6, "medium", key=noise, low=5, high=46, region="DE", title="Hamburg Leitfaden", day="2026-10-26"),
+    ]
+    [p] = performance_params(rows)
+    assert (p.value_typical, p.confidence, p.decided_by, p.source) == (6, "low", "latest", None)
+    assert [(o.value_typical, o.confidence) for o in p.other_values] == [(40.0, "low")]
+
+
+@pytest.mark.parametrize(("stored", "shown"), [
+    ("high", "low"), ("medium", "low"), ("literature_coefficient", "low"), ("low", "low"),
+    ("estimated", "estimated"), (None, None), ("unknown", "unknown"),
+])
+def test_uncited_confidence(stored, shown):
+    [p] = performance_params([mined_row(3.0, stored)])
+    assert p.confidence == shown
+
+
+def test_a_cited_value_keeps_its_confidence_and_beats_an_uncited_one():
+    # Mined after the citation fix, or not mined at all: the stored confidence stands.
+    later = mined_row(2.0, "high", day="2026-12-20")
+    entered = row(9.0, "medium", country="NL", title="MVP estimates")
+    [p] = performance_params([later, mined_row(5.0, "high")])
+    assert (p.value_typical, p.confidence, p.decided_by) == (2.0, "high", "confidence")
+    [p] = performance_params([entered, mined_row(5.0, "high")])
+    assert (p.value_typical, p.confidence, p.decided_by) == (9.0, "medium", "confidence")
+
+
 def test_bad_embeds_and_numbers_do_not_break_the_answer():
     bad = {"parameter_key": KEY, "value_typical": "20.5", "conditions": "x", "measure_evidence": [],
            "parameter_units": None}
