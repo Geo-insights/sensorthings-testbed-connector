@@ -28,13 +28,13 @@ import pytest
 FROST = Path(__file__).resolve().parents[1] / "deploy" / "frost"
 REF = "upjxsqjnrnamsexrlkqx"
 OTHER_REF = "abcdefghijklmnopqrst"
-SECRET = "hunter2-s3cr3t"
+SECRET = "test-secret"
 POOLER_URL = f"postgresql://postgres.{REF}:{SECRET}@aws-0-eu-central-1.pooler.supabase.com:6543/postgres"
 ENV = {
     "DATABASE_URL": POOLER_URL,
     "SUPABASE_URL": f"https://{REF}.supabase.co",
     "SUPABASE_SERVICE_KEY": "sb-secret-" + SECRET,
-    "SMTP_PASSWORD": "mail-" + SECRET,
+    "SMTP_PASSWORD": SECRET,
 }
 FULL_RATE = "75367,32961,40024,88723"
 
