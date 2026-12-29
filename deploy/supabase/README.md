@@ -83,8 +83,9 @@ How every migration behaves:
   suspended MVP backend (`compute_location_multipliers`) read this table.
 - **Distances to green, park and water stay empty.** CBS leaves them empty in its proximity
   tables (86134NED for 2024, and every edition back to 2020). They need another source,
-  for example our own distances to BGT/Top10NL green. The MCP server reads `dist_green_km`;
-  the MVP loader wrote `dist_public_green_km`.
+  for example our own distances to BGT/Top10NL green. Since 1.6.6 (#72) the MCP server no
+  longer offers them: a source also has to add them back to `ContextSummary` and
+  `get_context_summary`. The MVP loader wrote `dist_public_green_km`.
 - **Health and Leefbaarometer per buurt** are not loaded: CBS health figures exist per
   municipality only (Gezondheidsmonitor), and Leefbaarometer is a grid.
 - **The policy miner** (item 5) no longer needs its own copy of the rule: mcp_04 puts it in

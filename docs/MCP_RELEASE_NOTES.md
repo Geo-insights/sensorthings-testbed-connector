@@ -20,7 +20,7 @@ of `get_context_summary`**, so a client that reads one of these keys no longer f
 | Field | Buurten with a value, of 14,574 (#72, 14 Dec 2026) |
 |---|---|
 | `dist_green_km`, `dist_park_km`, `dist_water_km` | 0: no source |
-| `good_health_pct`, `overweight_pct` | 16, repeating a regional figure (the database half, geo-insights-platform#229, has since run on production) |
+| `good_health_pct`, `overweight_pct` | 16, repeating a regional figure (since handled in the database by geo-insights-platform#229) |
 | `leefbaarometer_fysiek` | 15 |
 | `last_updated` | never filled: `mcp_context_at` does not return it |
 
