@@ -546,12 +546,6 @@ class ContextSummary(BaseModel):
     gemeente_code: str | None = None
     gemeente_name: str | None = None
     population_density: float | None = None
-    dist_green_km: float | None = None
-    dist_park_km: float | None = None
-    dist_water_km: float | None = None
-    good_health_pct: float | None = None
-    overweight_pct: float | None = None
-    leefbaarometer_fysiek: float | None = None
     woz_value: float | None = None
     avg_income: float | None = Field(
         default=None,
@@ -565,7 +559,6 @@ class ContextSummary(BaseModel):
         description="The CBS table avg_income comes from and its year (2023 or 2024: which one is not known "
                     "per buurt here); null when avg_income is null",
     )
-    last_updated: str | None = None
 
 
 class ComparisonEntry(BaseModel):

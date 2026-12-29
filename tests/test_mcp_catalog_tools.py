@@ -16,7 +16,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from mcp_server import catalog_tools, ranking
-from mcp_server.catalog_schemas import APPLIES_TO
+from mcp_server.catalog_schemas import APPLIES_TO, ContextSummary
 
 
 def _measure(i: int, *, heat: int | None = None, completeness: float = 50.0) -> dict:
@@ -725,6 +725,12 @@ async def test_rank_measures_blank_code_is_an_error_not_the_first_municipality()
     client.rpc.assert_not_called()
 
 
+_CONTEXT_FIELDS_GONE = {
+    "dist_green_km", "dist_park_km", "dist_water_km", "good_health_pct", "overweight_pct",
+    "leefbaarometer_fysiek", "last_updated",
+}
+
+
 @pytest.mark.asyncio
 async def test_context_summary_maps_the_buurt_row():
     client = AsyncMock()
@@ -741,7 +747,10 @@ async def test_context_summary_maps_the_buurt_row():
     client.get.assert_not_called()
     assert result.buurt_code == "BU05990110"
     assert result.gemeente_name == "Rotterdam"
-    assert result.dist_water_km == pytest.approx(0.1)
+    assert result.woz_value == 310.0
+    # #72: the function still returns these; the server offers none of them
+    assert not _CONTEXT_FIELDS_GONE & result.model_dump().keys()
+    assert not _CONTEXT_FIELDS_GONE & ContextSummary.model_json_schema()["properties"].keys()
 
 
 @pytest.mark.asyncio

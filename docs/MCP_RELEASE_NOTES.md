@@ -12,6 +12,23 @@ under "After the #52 review", which change the login model of Phase 1.
 | `mcp/phase2-schemas` | Described arguments with limits, enums and examples; outside_coverage; output schema for get_measure_detail; limit on get_policy_requirements; version from server.json; new instructions |
 | `mcp/phase3-reliability` | Stateless HTTP, breaker per source, TTL caches, outage tests, staging files, k6 script, sqlalchemy path removed |
 
+## 1.6.6: only figures get_context_summary can deliver (29 Dec 2026)
+
+The connector half of #72 (platform issue geo-insights-platform#256). **Removed from the answer
+of `get_context_summary`**, so a client that reads one of these keys no longer finds it:
+
+| Field | Buurten with a value, of 14,574 (#72, 14 Dec 2026) |
+|---|---|
+| `dist_green_km`, `dist_park_km`, `dist_water_km` | 0: no source |
+| `good_health_pct`, `overweight_pct` | 16, repeating a regional figure (the database half, geo-insights-platform#229, has since run on production) |
+| `leefbaarometer_fysiek` | 15 |
+| `last_updated` | never filled: `mcp_context_at` does not return it |
+
+- The tool's description no longer names them.
+- `bgi_catalog.mcp_context_at` is unchanged and still returns its columns; the server ignores them.
+- Version 1.6.6 in `server.json`; the tools/list snapshot changes with the description and the
+  output schema. Not deployed.
+
 ## 1.6.5: rules about measures first (26 Dec 2026)
 
 Seen live on 26 Dec 2026, after 1.6.4 was deployed: Rotterdam's (GM0599) first 9 rules, the
