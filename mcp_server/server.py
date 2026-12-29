@@ -655,12 +655,6 @@ async def get_context_summary(lat: Lat, lon: Lon, ctx: Context | None = None) ->
     population density (about 95% of buurten), WOZ value (88%) and average income (81%).
     Useful before recommending BGI measures for a place. Points at sea or abroad return
     outside_coverage.
-
-    Not delivered yet, so null almost everywhere: dist_green_km, dist_park_km and
-    dist_water_km have no source at all. good_health_pct, overweight_pct and
-    leefbaarometer_fysiek are filled for 16 of 14,574 buurten, and the two health figures
-    there are the municipality's own figure repeated for each of its buurten, not a
-    measurement of that buurt: never report them as a neighbourhood fact.
     """
     return await _run(
         "get_context_summary", ctx,
